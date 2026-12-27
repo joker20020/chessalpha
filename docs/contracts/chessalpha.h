@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v2 - design draft. See native/include/chessalpha.h for shipped symbols.
+/* ChessAlpha ABI v3 - design draft. See native/include/chessalpha.h for shipped symbols.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 2u
+#define CA_ABI_VERSION 3u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
 typedef struct ca_job ca_job;
@@ -73,11 +73,12 @@ CA_API int32_t CA_CALL ca_game_destroy(ca_game *game);
  */
 CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
                                        uint64_t capacity, uint64_t *needed);
+CA_API int32_t CA_CALL ca_game_evaluate(const ca_game*, char*, uint64_t, uint64_t*);
 CA_API int32_t CA_CALL ca_game_perft(const ca_game *game, uint32_t depth, uint32_t divide,
                                     char *dst, uint64_t capacity, uint64_t *needed);
 
-/* A search copies the current game. Other job kinds pass NULL for game.
- * Job kinds: search, selfplay, annotate, arena. Progress is polled, never
+/* Search and annotate copy the current game. Future selfplay and arena jobs
+ * will pass NULL for game. Progress is polled, never
  * delivered by callbacks into the interpreter.
  */
 CA_API int32_t CA_CALL ca_job_submit(ca_runtime *runtime, const ca_game *game,

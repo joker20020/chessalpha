@@ -50,6 +50,7 @@ inline int material(char pc, bool xq) {
 
 template<bool X>
 int evaluate(const Position<X>& p) {
+    if (p.has_network()) return int(std::round(std::clamp(p.neural_score(),-20000.f,20000.f)));
     using Pos=Position<X>;
     int value=0;
     for (int i=0; i<Pos::S; ++i) {

@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--divide", action="store_true", help="report counts per root move")
     parser.add_argument("--search", type=int, metavar="DEPTH", help="search with Alpha-Beta")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--nnue", type=Path, help="CA-NNUE v1 deployment weights")
     parser.add_argument("--time-ms", type=int, default=0)
     parser.add_argument("--nodes", type=int, default=0)
     parser.add_argument("--no-lmr", action="store_true")
@@ -30,7 +31,9 @@ def main():
     try:
         fen = args.fen_file.read_text(encoding="utf-8-sig").strip() if args.fen_file else args.fen
         with (
-            Runtime(threads=args.threads) as runtime,
+            Runtime(
+                threads=args.threads, models={args.variant: args.nnue} if args.nnue else {}
+            ) as runtime,
             runtime.game(args.variant, start=fen, moves=args.moves) as game,
         ):
             for _ in range(args.undo):

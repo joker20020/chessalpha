@@ -362,7 +362,12 @@ onUnmounted(() => {
             <Settings2 />
           </button>
         </div>
-        <div class="sub">Alpha-Beta · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒</div>
+        <div class="sub" :title="game.model_id">
+          Alpha-Beta · {{ game.model_id === "classical-v1" ? "基础评估" : "NNUE" }} · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒
+        </div>
+        <div v-if="report?.model_id && report.model_id !== game.model_id" class="sub">
+          历史分析 · {{ report.model_id }}
+        </div>
         <div class="metrics">
           <div>
             <label>局面分</label

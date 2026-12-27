@@ -47,6 +47,9 @@ def exercise(t):
     except InvokeError as err:
         assert "PERMISSION_DENIED" in str(err)
     assert t.js("document.querySelectorAll('[data-square]').length") == 90
+    if os.getenv("CHESSALPHA_XIANGQI_NNUE"):
+        assert state()["model_id"].startswith("xiangqi-v1-")
+        wait("document.querySelector('.analysis').textContent.includes('NNUE')")
     assert t.js(
         "document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight"
     )
@@ -117,6 +120,9 @@ def exercise(t):
     wait("/[a-h][1-8][a-h][1-8]/.test(document.querySelector('#pv').textContent)")
     wait("!!document.querySelector('#analyze')")
     assert state()["analysis"]["depth"] > 0
+    assert state()["analysis"]["model_id"] == state()["model_id"]
+    if os.getenv("CHESSALPHA_CHESS_NNUE"):
+        assert state()["model_id"].startswith("chess-v1-")
     old_version = state()["version"]
     t.js("setTimeout(()=>location.reload(),50)")
     t.wait(lambda: t.app.state["studio"].version > old_version, description="reload disconnect")

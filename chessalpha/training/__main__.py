@@ -1,0 +1,64 @@
+"""Prepare games, train NNUE or export a checkpoint."""
+
+import argparse
+import json
+from pathlib import Path
+
+from .data import prepare
+
+
+def report(data):
+    print(json.dumps(data, allow_nan=False), flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    data = commands.add_parser("prepare", help="annotate JSON, JSONL or desktop SQLite games")
+    fit = commands.add_parser("train", help="fit a network and save a checkpoint")
+    out = commands.add_parser("export", help="export and verify CA-NNUE v1")
+    for p in (data, fit):
+        p.add_argument("variant", choices=["chess", "xiangqi"])
+        p.add_argument("--threads", type=int, default=2)
+        p.add_argument("--seed", type=int, default=42)
+    data.add_argument("source", type=Path)
+    data.add_argument("output", type=Path)
+    data.add_argument("--depth", type=int, default=3, help="0 uses results only")
+    data.add_argument("--teacher", type=Path)
+    data.add_argument("--valid", type=float, default=0.1, help="validation game fraction")
+    fit.add_argument("shard", type=Path)
+    fit.add_argument("checkpoint", type=Path)
+    fit.add_argument("--batch", type=int, default=256)
+    fit.add_argument("--epochs", type=int, default=10, help="target total epochs")
+    fit.add_argument("--lr", type=float, default=0.003)
+    fit.add_argument("--beta", type=float, default=0.7)
+    fit.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    fit.add_argument("--resume", action="store_true")
+    fit.add_argument("--save-every", type=int, default=0, help="also save every N optimizer steps")
+    fit.add_argument(
+        "--save-epochs", type=int, default=1, help="save every N epochs and at completion"
+    )
+    out.add_argument("checkpoint", type=Path)
+    out.add_argument("output", type=Path)
+    args = vars(cli.parse_args())
+    mode = args.pop("command")
+    try:
+        if mode == "prepare":
+            summary = prepare(**args)
+            summary["games"] = len(summary["games"])
+            report(summary)
+        else:
+            from .nnue import export_checkpoint, train
+
+            if mode == "train":
+                train(**args, progress=report)
+            else:
+                report(export_checkpoint(**args))
+    except ImportError as exc:
+        cli.error(f"install the train or cuda dependency group ({exc})")
+    except (OSError, KeyError, RuntimeError, ValueError, TypeError) as exc:
+        cli.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

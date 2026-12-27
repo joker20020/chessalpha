@@ -1,4 +1,5 @@
 #pragma once
+#include "../inference/nnue.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -70,7 +71,39 @@ public:
         "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1" :
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
-    explicit Position(std::string_view fen = "startpos") { load(fen == "startpos" ? start : fen); }
+    explicit Position(std::string_view fen = "startpos",nnue::Model weights={})
+        : model(std::move(weights)) {
+        load(fen == "startpos" ? start : fen);
+        if (model) {
+            nnue::indices(*this); // Also checks the v1 piece limit.
+            accumulators.push_back(model->full(*this));
+        }
+    }
+    std::string model_id() const { return model ? model->id() : "classical-v1"; }
+    bool has_network() const { return bool(model); }
+    float neural_score(bool refresh=false) const {
+        if (!model) throw std::logic_error("no NNUE for this variant");
+        if (refresh) return model->score(model->full(*this),st.black);
+        return model->score(accumulators.back(),st.black);
+    }
+    float acc_error() const {
+        auto expected=model->full(*this);
+        float error=0;
+        for (int b=0;b<2;++b)
+            for (unsigned i=0;i<nnue::Width;++i)
+                error=std::max(error,std::abs(expected[b][i]-accumulators.back()[b][i]));
+        return error;
+    }
+    // Search needs all repetition history but never undoes pre-root moves.
+    Position fork() const {
+        Position child(Scratch{});
+        child.board=board;
+        child.st=st;
+        child.history=history;
+        child.model=model;
+        if (model) child.accumulators.push_back(accumulators.back());
+        return child;
+    }
     bool operator==(const Position&) const = default;
     const State& state() const { return st; }
     char piece(int i) const { return board[i]; }
@@ -123,6 +156,8 @@ private:
     std::array<char, S> board{};
     State st;
     std::vector<Undo> history;
+    nnue::Model model;
+    std::vector<nnue::Accumulator> accumulators;
 
     static bool inside(int x, int y) { return unsigned(x)<W && unsigned(y)<H; }
     static bool palace(int x, int y, bool b) {
@@ -169,6 +204,10 @@ void Position<X>::make(Move m) {
     int cap = capture_square(m);
     char pc = board[m.from], taken = board[cap];
     history.push_back({st,m,pc,taken});
+    if (model) {
+        try { accumulators.push_back(accumulators.back()); }
+        catch (...) { history.pop_back(); throw; }
+    }
     st.key ^= metadata();
     put(m.from,0);
     if (m.en_passant) put(cap,0);
@@ -187,13 +226,16 @@ void Position<X>::make(Move m) {
     st.full += st.black;
     st.black = !st.black;
     st.check = attacked(st.king[st.black],st.black);
+    if (model) model->update(accumulators.back(),*this,history.back());
     st.key ^= metadata();
     assert(st.key == recompute());
 }
 
 template<bool X>
 void Position<X>::unmake() {
-    if (history.empty()) throw std::logic_error("no move to undo");
+    if (history.empty() || (model && accumulators.size()<=1))
+        throw std::logic_error("no move to undo");
+    if (model) accumulators.pop_back();
     auto [previous,m,pc,taken] = history.back();
     history.pop_back();
     st = previous;

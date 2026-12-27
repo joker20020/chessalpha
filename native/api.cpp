@@ -2,6 +2,7 @@
 #include "include/chessalpha.h"
 #include "core/position.hpp"
 #include "runtime/scheduler.hpp"
+#include "pipeline/dataset.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -12,10 +13,19 @@
 using Json = nlohmann::json;
 using Board = std::variant<ca::Chess,ca::Xiangqi>;
 
+static Board fork_board(const Board& b) {
+    return std::visit([](const auto& p)->Board { return p.fork(); },b);
+}
+
 struct ca_runtime {
-    std::atomic<unsigned> games{0}, jobs{0};
+    std::atomic<unsigned> games{0}, jobs{0}, datasets{0};
+    ca::nnue::Model chess,xiangqi;
     ca::Scheduler scheduler;
     explicit ca_runtime(int threads):scheduler(threads) {}
+};
+struct ca_dataset {
+    ca_runtime* parent;
+    ca::Dataset reader;
 };
 struct ca_job {
     ca_runtime* parent;
@@ -43,6 +53,8 @@ int protect(F action) noexcept {
         return CA_OK;
     } catch (ApiError e) {
         return fail(e.status,e.what);
+    } catch (const ca::nnue::ModelError& e) {
+        return fail(CA_MODEL,e.what());
     } catch (const Json::exception&) {
         return fail(CA_INVALID,"invalid JSON or field type");
     } catch (const std::invalid_argument& e) {
@@ -95,7 +107,7 @@ Json snapshot(Pos& p) {
     char hash[17];
     std::snprintf(hash,sizeof hash,"%016llx",static_cast<unsigned long long>(p.state().key));
     return {{"schema",1},{"variant",Pos::variant},{"rules",Pos::rules},
-            {"fen",p.fen()},{"turn",p.state().black?"b":"w"},{"in_check",p.state().check},
+            {"model_id",p.model_id()},{"fen",p.fen()},{"turn",p.state().black?"b":"w"},{"in_check",p.state().check},
             {"hash",hash},{"ply",p.ply()},{"last_move",p.last_move()},
             {"legal_moves",std::move(legal)},{"result",result.score},{"reason",result.reason}};
 }
@@ -109,15 +121,24 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
     return protect([&] {
         require(out,"null output");
         *out=nullptr;
-        auto j=parse(raw,{"threads"});
-        *out=new ca_runtime(limit(j,"threads",1,1,32));
+        auto j=parse(raw,{"threads","models"});
+        auto r=std::make_unique<ca_runtime>(limit(j,"threads",1,1,32));
+        if (j.contains("models")) {
+            require(j.at("models").is_object(),"expected model paths");
+            for (auto& [name,path]:j.at("models").items()) {
+                require(name=="chess" || name=="xiangqi","unknown model variant");
+                (name=="chess"?r->chess:r->xiangqi)=
+                    std::make_shared<ca::nnue::Network>(path.get<std::string>(),name=="xiangqi");
+            }
+        }
+        *out=r.release();
     });
 }
 
 int32_t CA_CALL ca_runtime_destroy(ca_runtime* r) {
     return protect([&] {
         require(r,"null runtime");
-        if (r->games || r->jobs) throw ApiError{CA_STATE,"close games and jobs before runtime"};
+        if (r->games || r->jobs || r->datasets) throw ApiError{CA_STATE,"close games, jobs and datasets before runtime"};
         delete r;
     });
 }
@@ -131,8 +152,8 @@ int32_t CA_CALL ca_game_create(ca_runtime* r,const char* raw,ca_game** out) {
         auto name=j.at("variant").get<std::string>();
         auto fen=j.value("start",std::string("startpos"));
         require(name=="chess" || name=="xiangqi","invalid variant");
-        auto game=std::make_unique<ca_game>(r, name=="chess" ? Board(ca::Chess(fen))
-                                                           : Board(ca::Xiangqi(fen)));
+        auto game=std::make_unique<ca_game>(r, name=="chess" ? Board(ca::Chess(fen,r->chess))
+                                                           : Board(ca::Xiangqi(fen,r->xiangqi)));
         std::visit([&](auto& p) {
             require(j.value("rules",std::string(p.rules))==p.rules,"invalid rules for variant");
             if (j.contains("moves")) {
@@ -170,8 +191,59 @@ int32_t CA_CALL ca_game_undo(ca_game* g) {
 int32_t CA_CALL ca_game_snapshot(const ca_game* g,char* dst,uint64_t size,uint64_t* needed) {
     return protect([&] {
         require(g && needed && (dst || !size),"invalid snapshot argument");
-        auto copy=g->board;
+        auto copy=fork_board(g->board);
         write_json(std::visit([](auto& p){ return snapshot(p); }, copy),dst,size,needed);
+    });
+}
+
+int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(g && needed && (dst || !size),"invalid evaluation argument");
+        std::visit([&](const auto& p) {
+            Json data={{"indices",ca::nnue::indices(p)},{"model_id",p.model_id()}};
+            if (p.has_network()) {
+                data["score"]=p.neural_score();
+                data["full"]=p.neural_score(true);
+                data["acc_error"]=p.acc_error();
+            }
+            write_json(data,dst,size,needed);
+        },g->board);
+    });
+}
+
+int32_t CA_CALL ca_dataset_open(ca_runtime* r,const char* raw,ca_dataset** out) {
+    return protect([&] {
+        require(out,"null dataset output");
+        *out=nullptr;
+        require(r,"null runtime");
+        auto j=parse(raw,{"path","variant","split","seed","beta","cursor"});
+        require(j.at("seed").is_number_unsigned() && j.at("seed")<=UINT32_MAX,"invalid seed");
+        *out=new ca_dataset{r,ca::Dataset(j)};
+        ++r->datasets;
+    });
+}
+
+int32_t CA_CALL ca_dataset_next(ca_dataset* d,ca_tensor* buffers,uint32_t count,uint32_t* rows) {
+    return protect([&] {
+        require(d && rows,"invalid dataset argument");
+        *rows=0;
+        *rows=d->reader.next(buffers,count);
+        if (!*rows) throw ApiError{CA_END,"end of dataset"};
+    });
+}
+
+int32_t CA_CALL ca_dataset_cursor(const ca_dataset* d,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(d && needed && (dst || !size),"invalid cursor argument");
+        write_json(d->reader.cursor(),dst,size,needed);
+    });
+}
+
+int32_t CA_CALL ca_dataset_close(ca_dataset* d) {
+    return protect([&] {
+        require(d,"null dataset");
+        --d->parent->datasets;
+        delete d;
     });
 }
 
@@ -181,12 +253,15 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         *out=nullptr;
         require(r && g && g->parent==r,"invalid game owner");
         auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
-                          "tt","ordering","pvs","lmr","quiescence"});
-        require(j.at("kind")=="search" && j.value("mode","ab")=="ab","expected AB search");
+                          "tt","ordering","pvs","lmr","quiescence","moves"});
+        bool annotate=j.at("kind")=="annotate";
+        require(annotate ? j.at("moves").is_array() && !j.contains("time_ms") && !j.contains("nodes")
+                         : !j.contains("moves"),"invalid annotation options");
+        require((annotate || j.at("kind")=="search") && j.value("mode","ab")=="ab","expected AB search");
         ca::Options opt;
         int max=r->scheduler.capacity();
         opt.threads=limit(j,"threads",max,1,max);
-        opt.depth=limit(j,"depth",4,1,64);
+        opt.depth=limit(j,"depth",4,annotate?0:1,64);
         opt.time_ms=limit(j,"time_ms",0,0,3600000);
         opt.max_nodes=limit(j,"nodes",0,0,2000000000);
         opt.tt=j.value("tt",true);
@@ -194,7 +269,9 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         opt.ordering=j.value("ordering",true);
         opt.lmr=j.value("lmr",true);
         opt.quiescence=j.value("quiescence",true);
-        auto task=std::make_shared<ca::Task>(g->board,opt,j.value("request_id",""));
+        auto task=std::make_shared<ca::Task>(fork_board(g->board),opt,j.value("request_id",""));
+        task->annotate=annotate;
+        if (annotate) task->moves=j.at("moves").get<std::vector<std::string>>();
         auto job=std::make_unique<ca_job>(r,task);
         r->scheduler.submit(task);
         ++r->jobs;
@@ -210,12 +287,18 @@ int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t s
         auto& b=t.budget;
         auto& v=t.report;
         *state=t.state;
-        write_json({{"schema",1},{"request_id",t.id},{"depth",v.depth},{"score",v.score},
+        Json report={{"schema",1},{"model_id",t.evaluator},{"request_id",t.id},{"depth",v.depth},{"score",v.score},
                     {"bestmove",v.pv.empty() ? "" : v.pv[0]},{"pv",v.pv},
                     {"elapsed_ms",t.state==CA_RUNNING ? b.elapsed() : v.elapsed},
                     {"nodes",b.nodes.load()},{"qnodes",b.quiet_nodes.load()},
                     {"tt_hits",b.hits.load()},{"reductions",b.reductions.load()},
-                    {"threads",b.opt.threads},{"stop_reason",v.reason}},dst,size,needed);
+                    {"threads",b.opt.threads},{"stop_reason",v.reason}};
+        if (t.annotate && t.state==CA_DONE) {
+            report["scores"]=t.scores;
+            report["inputs"]=t.inputs;
+            report["result"]=t.final_result;
+        }
+        write_json(report,dst,size,needed);
     });
 }
 
@@ -250,7 +333,7 @@ int32_t CA_CALL ca_game_perft(const ca_game* g,uint32_t depth,uint32_t divide,
     return protect([&] {
         require(g && needed && (dst || !size),"invalid perft argument");
         require(depth<=6 && divide<=1,"perft depth 0..6 and divide 0..1 required");
-        auto copy=g->board;
+        auto copy=fork_board(g->board);
         std::visit([&](auto& p) {
             uint64_t nodes=0;
             Json counts=Json::object();

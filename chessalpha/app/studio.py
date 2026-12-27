@@ -1,5 +1,6 @@
 """One serialized game session. Native jobs own their snapshot until drained."""
 
+import os
 from threading import RLock, Thread, current_thread
 from uuid import uuid4
 
@@ -18,7 +19,12 @@ def path(tree, cursor):
 class Studio:
     def __init__(self, db, emit=lambda data: None):
         self.lock = RLock()
-        self.runtime = Runtime(threads=8)
+        models = {
+            v: file
+            for v in ("chess", "xiangqi")
+            if (file := os.getenv(f"CHESSALPHA_{v.upper()}_NNUE"))
+        }
+        self.runtime = Runtime(threads=8, models=models)
         self.records = Records(db)
         self.emit = emit
         self.version = self.seq = 0

@@ -1,6 +1,7 @@
 export type Variant = "chess" | "xiangqi"
 export type Config = { threads: number; depth: number; time_ms: number; lmr: boolean }
 export type Report = {
+  model_id?: string
   score: number
   depth: number
   pv: string[]
@@ -13,6 +14,7 @@ export type Report = {
   config: Config
 }
 export type Snapshot = {
+  model_id: string
   seq: number
   version: number
   variant: Variant

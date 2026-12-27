@@ -12,3 +12,6 @@ desktop/src-serpens/isolation/
 desktop/src-serpens/sdk/
 *.sqlite3*
 *.tsbuildinfo
+*.pt
+*.nnue
+*.cashard

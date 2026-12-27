@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v2 - M2. Game calls on the same handle must be serialized.
+/* ChessAlpha ABI v3 - M3. Game calls on the same handle must be serialized.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 2u
+#define CA_ABI_VERSION 3u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
 typedef struct ca_job ca_job;
@@ -35,6 +35,23 @@ enum ca_status {
     CA_INVALID = -1, CA_BAD_VERSION = -2, CA_STATE = -3,
     CA_IO = -4, CA_MODEL = -5, CA_INTERNAL = -6
 };
+typedef struct ca_dataset ca_dataset;
+enum ca_dtype {
+    CA_U8 = 1, CA_I32 = 2, CA_F32 = 3
+};
+
+/* CPU-only, contiguous, native alignment. No pointer survives dataset_next.
+ * The first dimension is batch capacity. Unused dimensions are set to 1.
+ * Ordered buffers and dimensions are specified in docs/training.md.
+ */
+typedef struct ca_tensor {
+    void *data;
+    uint64_t byte_capacity;
+    uint32_t dtype;
+    uint32_t rank;
+    uint32_t shape[4];
+} ca_tensor;
+
 CA_API uint32_t CA_CALL ca_abi_version(void);
 /* Borrowed thread-local UTF-8 diagnostic until next regular API call. */
 CA_API const char *CA_CALL ca_last_error(void);
@@ -55,6 +72,8 @@ CA_API int32_t CA_CALL ca_game_destroy(ca_game *game);
 CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
                                        uint64_t capacity, uint64_t *needed);
 
+/* Diagnostic feature indices and full / incremental FP32 scores. */
+CA_API int32_t CA_CALL ca_game_evaluate(const ca_game*, char*, uint64_t, uint64_t*);
 /* Count legal continuations (depth 0..6), ignoring draw adjudication.
  * When divide == 1, include a count per root move. Same buffer rules as snapshot.
  */
@@ -66,6 +85,18 @@ CA_API int32_t CA_CALL ca_job_poll(const ca_job*, uint32_t*, char*, uint64_t, ui
 CA_API int32_t CA_CALL ca_job_cancel(ca_job*);
 CA_API int32_t CA_CALL ca_job_wait(ca_job*, uint32_t timeout_ms);
 CA_API int32_t CA_CALL ca_job_destroy(ca_job*);
+CA_API int32_t CA_CALL ca_dataset_open(ca_runtime *runtime, const char *config_json,
+                                      ca_dataset **out);
+/* Validate all buffer shapes, byte capacities, types and counts before writing.
+ * CA_END means no samples remain. A final partial batch returns CA_OK.
+ */
+CA_API int32_t CA_CALL ca_dataset_next(ca_dataset *dataset, ca_tensor *buffers,
+                                      uint32_t count, uint32_t *rows_written);
+/* Opaque, versioned iterator state for checkpoint/resume via config_json. */
+CA_API int32_t CA_CALL ca_dataset_cursor(const ca_dataset *dataset, char *dst,
+                                        uint64_t capacity, uint64_t *needed);
+CA_API int32_t CA_CALL ca_dataset_close(ca_dataset *dataset);
+
 #ifdef __cplusplus
 }
 #endif

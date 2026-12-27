@@ -21,12 +21,19 @@ struct Task {
     Board root;
     Budget budget;
     std::string id;
+    const std::string evaluator;
+    bool annotate=false;
+    std::vector<std::string> moves;
+    std::vector<int> scores;
+    std::vector<Key> inputs;
+    std::string final_result;
     std::mutex mutex;
     std::condition_variable done;
     unsigned state=CA_QUEUED;
     Report report;
-    Task(const Board& board,Options opt,std::string request):
-        root(board),budget{opt},id(std::move(request)) {}
+    Task(Board board,Options opt,std::string request):
+        root(std::move(board)),budget{opt},id(std::move(request)),
+        evaluator(std::visit([](const auto& p){return p.model_id();},root)) {}
 
     void cancel() {
         std::lock_guard lock(mutex);
@@ -114,7 +121,7 @@ class Scheduler {
                         auto n=next.fetch_add(1);
                         if (n>=order.size()) break;
                         auto i=order[n];
-                        auto p=root;
+                        auto p=root.fork();
                         p.make(moves[i]);
                         scores[i]=-engines[index]->negamax(p,d-1,1,-INF,INF,lines[i]);
                     }
@@ -137,6 +144,34 @@ class Scheduler {
         return "depth";
     }
 
+    template<class Pos>
+    std::string annotate(Task& task,Pos& p) {
+        // Only complete iterations are eligible as teacher labels.
+        // Include the last position for FEN-only records and truncated games.
+        for (size_t i=0;;++i) {
+            if (task.budget.cancelled) return "cancelled";
+            auto outcome=p.adjudicate(p.legal());
+            if (outcome.over() && i<task.moves.size())
+                throw std::invalid_argument("moves after terminal position");
+            if (!outcome.over()) {
+                if (task.budget.opt.depth>0) {
+                    auto reason=search(task,p);
+                    if (reason!="depth") return reason;
+                }
+                auto key=nnue::input_key(p);
+                std::lock_guard lock(task.mutex);
+                if (task.budget.opt.depth>0) task.scores.push_back(task.report.score);
+                task.inputs.push_back(key);
+            }
+            if (i==task.moves.size()) {
+                std::lock_guard lock(task.mutex);
+                task.final_result=outcome.score;
+                return "annotated";
+            }
+            p.play(task.moves[i]);
+        }
+    }
+
     void run() {
         for (;;) {
             std::shared_ptr<Task> task;
@@ -157,7 +192,11 @@ class Scheduler {
             }
             std::string reason;
             unsigned state=CA_DONE;
-            try { reason=std::visit([&](auto& p){ return search(t,p); },t.root); }
+            try {
+                reason=std::visit([&](auto& p){ return t.annotate ? annotate(t,p) : search(t,p); },t.root);
+                if (t.annotate && reason!="annotated") state=CA_FAILED;
+            }
+            catch (const std::invalid_argument&) { state=CA_FAILED; reason="invalid game record"; }
             catch (...) { state=CA_FAILED; reason="internal"; }
             std::lock_guard lock(t.mutex);
             t.state=t.budget.cancelled ? unsigned(CA_CANCELLED) : state;

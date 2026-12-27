@@ -9,7 +9,7 @@ from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 BUFFER_SMALL = 1
 
 
@@ -19,6 +19,35 @@ class EngineError(RuntimeError):
 
 class VersionError(EngineError):
     """The library or request has an incompatible version."""
+
+
+class ModelError(EngineError):
+    """The deployment model is incompatible or corrupt."""
+
+
+class Tensor(C.Structure):
+    _fields_ = [
+        ("data", C.c_void_p),
+        ("byte_capacity", C.c_uint64),
+        ("dtype", C.c_uint32),
+        ("rank", C.c_uint32),
+        ("shape", C.c_uint32 * 4),
+    ]
+
+    @classmethod
+    def from_cpu(cls, tensor):
+        if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.requires_grad:
+            raise ValueError("expected writable contiguous CPU tensor")
+        dtype = {"torch.int32": 2, "torch.float32": 3}.get(str(tensor.dtype))
+        if not dtype or tensor.ndim > 4 or any(n > 0xFFFFFFFF for n in tensor.shape):
+            raise ValueError("invalid batch type or dimensions")
+        return cls(
+            tensor.data_ptr(),
+            tensor.numel() * tensor.element_size(),
+            dtype,
+            tensor.ndim,
+            (*tensor.shape, *([1] * (4 - tensor.ndim))),
+        )
 
 
 class StateError(EngineError):
@@ -46,6 +75,11 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_game_play": [handle, string],
         "ca_game_undo": [handle],
         "ca_game_snapshot": [handle, *output],
+        "ca_game_evaluate": [handle, *output],
+        "ca_dataset_open": [handle, string, C.POINTER(handle)],
+        "ca_dataset_next": [handle, C.POINTER(Tensor), C.c_uint32, C.POINTER(C.c_uint32)],
+        "ca_dataset_cursor": [handle, *output],
+        "ca_dataset_close": [handle],
         "ca_game_perft": [handle, C.c_uint32, C.c_uint32, *output],
         "ca_job_submit": [handle, handle, string, C.POINTER(handle)],
         "ca_job_poll": [handle, C.POINTER(C.c_uint32), *output],
@@ -62,7 +96,9 @@ def load_library(path=None, *, expected=ABI_VERSION):
 
 def _check(dll, status):
     if status:
-        error = {-1: ValueError, -2: VersionError, -3: StateError}.get(status, EngineError)
+        error = {-1: ValueError, -2: VersionError, -3: StateError, -5: ModelError}.get(
+            status, EngineError
+        )
         raise error(dll.ca_last_error().decode("utf-8", "replace"))
 
 
@@ -72,7 +108,7 @@ class _Resource:
         self._handle = handle
         self._lock = RLock()
         # A game keeps its runtime alive through native destruction.
-        self._cleanup = finalize(self, _Resource._release, destroy, handle, owner)
+        self._cleanup = finalize(self, type(self)._release, destroy, handle, owner)
 
     @staticmethod
     def _release(destroy, handle, owner):
@@ -111,10 +147,11 @@ class _Resource:
 
 
 class Runtime(_Resource):
-    def __init__(self, library=None, *, threads=1):
+    def __init__(self, library=None, *, threads=1, models=None):
         dll = load_library(library)
         handle = C.c_void_p()
-        config = json.dumps({"schema": 1, "threads": threads}).encode()
+        paths = {k: os.fspath(v) for k, v in (models or {}).items()}
+        config = json.dumps({"schema": 1, "threads": threads, "models": paths}).encode()
         _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
         self._destroy = dll.ca_runtime_destroy
         self._own(dll, handle, self._destroy)
@@ -124,6 +161,44 @@ class Runtime(_Resource):
         if rules is not None:
             config["rules"] = rules
         return Game(self, config)
+
+    def dataset(self, path, variant, *, split="train", seed=0, beta=0.7, cursor=None):
+        cfg = {
+            "schema": 1,
+            "path": os.fspath(path),
+            "variant": variant,
+            "split": split,
+            "seed": seed,
+            "beta": beta,
+        }
+        if cursor is not None:
+            cfg["cursor"] = cursor
+        return Dataset(self, cfg)
+
+
+class Dataset(_Resource):
+    def __init__(self, runtime, config):
+        dll = runtime._dll
+        handle = C.c_void_p()
+        with runtime._lock:
+            _check(
+                dll,
+                dll.ca_dataset_open(runtime._open(), json.dumps(config).encode(), C.byref(handle)),
+            )
+            self._destroy = dll.ca_dataset_close
+            self._own(dll, handle, self._destroy, runtime)
+
+    def cursor(self):
+        return self._read(self._dll.ca_dataset_cursor)
+
+    def read_into(self, indices, targets):
+        buffers = (Tensor * 2)(Tensor.from_cpu(indices), Tensor.from_cpu(targets))
+        n = C.c_uint32()
+        with self._lock:
+            status = self._dll.ca_dataset_next(self._open(), buffers, 2, C.byref(n))
+            if status != 2:
+                _check(self._dll, status)
+        return n.value
 
 
 class Game(_Resource):
@@ -150,6 +225,13 @@ class Game(_Resource):
     def snapshot(self):
         return self._read(self._dll.ca_game_snapshot)
 
+    def evaluate(self):
+        return self._read(self._dll.ca_game_evaluate)
+
+    def annotate(self, moves, *, depth=4, **options):
+        with self._lock:
+            return Job(self, dict(moves=list(moves), depth=depth, **options), kind="annotate")
+
     def search(self, **options):
         with self._lock:
             return Job(self, options)
@@ -163,11 +245,11 @@ class Game(_Resource):
 class Job(_Resource):
     """A snapshot search. Closing an unfinished job cancels and drains it."""
 
-    def __init__(self, game, options):
+    def __init__(self, game, options, kind="search"):
         runtime = game._runtime
         dll = runtime._dll
         handle = C.c_void_p()
-        data = json.dumps(dict(schema=1, kind="search", **options)).encode()
+        data = json.dumps(dict(schema=1, kind=kind, **options)).encode()
         _check(dll, dll.ca_job_submit(runtime._open(), game._open(), data, C.byref(handle)))
         self._readers = 0
         self._destroy = dll.ca_job_destroy
