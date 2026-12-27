@@ -1,0 +1,36 @@
+{"start":"startpos","seats":["AB","PUCT"],"result":"*"}
+{"start":"startpos","seats":["PUCT","AB"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["AB","PUCT"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["PUCT","AB"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["AB","PUCT"],"result":"1-0"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["PUCT","AB"],"result":"1/2-1/2"}
+{"start":"startpos","seats":["AB","B"],"result":"*"}
+{"start":"startpos","seats":["B","AB"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["AB","B"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B","AB"],"result":"*"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["AB","B"],"result":"1-0"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B","AB"],"result":"1/2-1/2"}
+{"start":"startpos","seats":["AB","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","AB"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["AB","B+D"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B+D","AB"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["AB","B+D"],"result":"1-0"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B+D","AB"],"result":"1/2-1/2"}
+{"start":"startpos","seats":["PUCT","B"],"result":"*"}
+{"start":"startpos","seats":["B","PUCT"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["PUCT","B"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B","PUCT"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["PUCT","B"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B","PUCT"],"result":"*"}
+{"start":"startpos","seats":["PUCT","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","PUCT"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["PUCT","B+D"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B+D","PUCT"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["PUCT","B+D"],"result":"*"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B+D","PUCT"],"result":"1/2-1/2"}
+{"start":"startpos","seats":["B","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","B"],"result":"*"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B","B+D"],"result":"1/2-1/2"}
+{"start":"8/4k3/8/2p5/3P4/5K2/8/8 w - - 0 1","seats":["B+D","B"],"result":"*"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B","B+D"],"result":"1/2-1/2"}
+{"start":"7k/8/5KQ1/8/8/8/8/8 w - - 0 1","seats":["B+D","B"],"result":"*"}

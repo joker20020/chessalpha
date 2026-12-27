@@ -3,8 +3,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from chessalpha.app.studio import Studio
+from chessalpha.app.training import Trainer
 from chessalpha.training import corpus, data, league, registry, settings
 
 
@@ -20,6 +22,38 @@ class Management(unittest.TestCase):
         return self.studio.dispatch(
             action, {"version": self.studio.version, "variant": "chess", **p}
         )
+
+    def test_installed_training_component(self):
+        with patch.object(league, "ROOT", self.root), patch(
+            "chessalpha.app.training.subprocess.Popen"
+        ) as launch:
+            (self.root / "manifest.json").write_text("{}")
+            (self.root / "runtime").mkdir()
+            (self.root / "runtime/python.exe").touch()
+            trainer = Trainer(self.path)
+            params = {"variant": "chess"}
+            self.assertEqual(trainer.component, "missing")
+            with self.assertRaisesRegex(ValueError, "安装训练组件"):
+                trainer.dispatch("start", {**params, "kind": "nnue"})
+            launch.return_value.poll.return_value = None
+            self.assertTrue(trainer.dispatch("install", params)["installing"])
+            launch.assert_called_once_with(
+                [str(self.root / "Maintenance.exe"), "--components"], cwd=self.root
+            )
+            with self.assertRaises(ValueError):
+                trainer.dispatch("install", params)
+            launch.return_value.poll.return_value = 0
+            folder = self.root / "trainer"
+            folder.mkdir()
+            (folder / "flavor.txt").write_text("cpu")
+            self.assertEqual(trainer.component, "missing")
+            (folder / "python.exe").touch()
+            self.assertEqual(trainer.component, "cpu")
+            with self.assertRaisesRegex(ValueError, "CUDA"):
+                trainer.dispatch("start", {**params, "kind": "nnue", "options": {"device": "cuda"}})
+            (folder / "flavor.txt").write_text("cuda")
+            self.assertEqual(trainer.component, "cuda")
+            self.assertFalse((self.home / "jobs").exists() and list((self.home / "jobs").iterdir()))
 
     def test_recycle_saved_game_excludes_training(self):
         self.call("new")

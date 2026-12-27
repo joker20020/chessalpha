@@ -88,14 +88,14 @@ group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索�
 group(
     "并行与批推理",
     PLAY,
-    ("active", "并发局数", 4, 1, 32),
+    ("active", "并发局数", 2, 1, 32),
     ("workers_per_tree", "每树线程 · 0 自动分配", 0, 0, 32),
     ("write_queue", "待写入队列 · 局", 4, 1, 256),
 )
 group(
     "并行与批推理",
     TREE,
-    ("inference_batch", "批推理上限 · 0 自动", 0, 0, 128),
+    ("inference_batch", "批推理上限 · 0 自动", 4, 0, 128),
     ("batch_us", "组批等待 · 微秒", 0, 0, 100000),
     ("queue_size", "推理队列容量", 64, 1, 4096),
 )

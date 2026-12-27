@@ -40,7 +40,7 @@ uv run --locked --group train python -m chessalpha.training.league --variant che
 
 ## 搜索与评测
 
-- **并行和推理**　`--threads 8 --active 4 --workers-per-tree 0`。每树线程为 0 时按搜索线程总数除以并发局数向下取整。并发局数不能超过每轮局数，总分配不能超过搜索线程数。`--write-queue 4` 按局计。`--inference-batch 0 --batch-us 0 --queue-size 64` 控制 ONNX 推理批上限、等待微秒和请求队列。自动批大小为线程数与 8 中的较小值，评测还限制在单方评测线程数以内。无权重引导阶段不使用策略网络推理。
+- **并行和推理**　`--threads 8 --active 2 --workers-per-tree 0`。每树线程为 0 时按搜索线程总数除以并发局数向下取整。并发局数不能超过每轮局数，总分配不能超过搜索线程数。`--write-queue 4` 按局计。`--inference-batch 4 --batch-us 0 --queue-size 64` 控制 ONNX 推理批上限、等待微秒和请求队列。手动设批上限为 0 时启用自动模式，批大小为线程数与 8 中的较小值，评测还限制在单方评测线程数以内。无权重引导阶段不使用策略网络推理。
 - **MCTS**　`--cpuct 1.5 --tree-mb 128 --virtual-visits --virtual-loss 1`。内存按树计。自博弈探索使用 `--noise 0.25 --alpha 0.3 --temperature 1 --temperature-plies 20`。评测不加噪声。`--seed 42` 是基础种子，任务 ID、轮次、局号及并行调度也会影响结果。
 - **B 战术叶搜索**　`--ab-nodes 100000 --leaf-nodes 512 --leaf-depth 2 --leaf-mix 0.35 --disagreement 0.35`。可分别关闭被将、吃子或升变、将军机会和估值分歧触发器，使用 `--no-on-check`、`--no-on-capture`、`--no-on-threat`、`--no-on-disagreement`。
 - **Alpha-Beta**　默认开启置换表、排序、PVS、静态搜索和 LMR。用 `--no-tt`、`--no-ordering`、`--no-pvs`、`--no-quiescence`、`--no-lmr` 单独关闭。可调 `--tt-entries 65536 --q-depth 8 --lmr-depth 3 --lmr-after 3 --lmr-reduction 1`。置换表条目按搜索线程计。教师、叶搜索和复核共用这些选项。

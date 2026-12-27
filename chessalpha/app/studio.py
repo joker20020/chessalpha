@@ -65,7 +65,7 @@ class Studio:
                     models[v] = files["nnue"]
                 if "policy" in files:
                     policies[v] = files["policy"]
-            runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4)
+            runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4, batch_us=0)
         game = runtime.game(variant, start=start)
         if runtime is not self.runtime:
             self.runtime, self.policies = runtime, policies

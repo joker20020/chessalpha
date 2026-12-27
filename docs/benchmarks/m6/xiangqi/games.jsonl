@@ -1,0 +1,36 @@
+{"start":"startpos","seats":["AB","PUCT"],"result":"*"}
+{"start":"startpos","seats":["PUCT","AB"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["AB","PUCT"],"result":"1-0"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["PUCT","AB"],"result":"0-1"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["AB","PUCT"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["PUCT","AB"],"result":"1-0"}
+{"start":"startpos","seats":["AB","B"],"result":"*"}
+{"start":"startpos","seats":["B","AB"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["AB","B"],"result":"1-0"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B","AB"],"result":"0-1"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["AB","B"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B","AB"],"result":"1-0"}
+{"start":"startpos","seats":["AB","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","AB"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["AB","B+D"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B+D","AB"],"result":"0-1"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["AB","B+D"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B+D","AB"],"result":"1-0"}
+{"start":"startpos","seats":["PUCT","B"],"result":"*"}
+{"start":"startpos","seats":["B","PUCT"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["PUCT","B"],"result":"1-0"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B","PUCT"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["PUCT","B"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B","PUCT"],"result":"1-0"}
+{"start":"startpos","seats":["PUCT","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","PUCT"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["PUCT","B+D"],"result":"0-1"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B+D","PUCT"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["PUCT","B+D"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B+D","PUCT"],"result":"1-0"}
+{"start":"startpos","seats":["B","B+D"],"result":"*"}
+{"start":"startpos","seats":["B+D","B"],"result":"*"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B","B+D"],"result":"0-1"}
+{"start":"4k4/9/9/5P3/9/9/9/3p5/9/3K5 w - - 0 1","seats":["B+D","B"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B","B+D"],"result":"1-0"}
+{"start":"4k4/9/3R1R3/9/9/9/9/9/9/3K5 w - - 0 1","seats":["B+D","B"],"result":"1-0"}

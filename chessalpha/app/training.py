@@ -15,22 +15,51 @@ class Trainer:
         self.db = Path(db).resolve()
         self.root = self.db.parent / "training"
         self.process = None
+        self.maintenance = None
         self.folder = None
         self.upload = None
+        self.installed = (league.ROOT / "manifest.json").is_file() and (
+            league.ROOT / "runtime/python.exe"
+        ).is_file()
+
+    @property
+    def component(self):
+        if not self.installed:
+            return "dev"
+        trainer = league.ROOT / "trainer"
+        try:
+            flavor = (trainer / "flavor.txt").read_text("ascii").strip()
+            if flavor in ("cpu", "cuda") and (trainer / "python.exe").is_file():
+                return flavor
+        except OSError:
+            pass
+        return "missing"
+
+    @property
+    def installing(self):
+        return self.maintenance is not None and self.maintenance.poll() is None
 
     @property
     def running(self):
         return self.process is not None and self.process.poll() is None
 
     def start(self, home, uid):
-        python = Path(
-            os.getenv(
-                "CHESSALPHA_TRAINER",
-                league.ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+        python = (
+            league.ROOT / "trainer/python.exe"
+            if self.installed
+            else Path(
+                os.getenv(
+                    "CHESSALPHA_TRAINER",
+                    league.ROOT
+                    / ".venv"
+                    / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+                )
             )
         )
         if not python.is_file():
-            raise ValueError("未找到训练环境，请先在仓库根目录运行 uv sync --locked --group train")
+            raise ValueError(
+                "未找到训练环境，请先在仓库根目录运行 uv sync --locked --group train"
+            )
         folder = league.job_dir(home, uid)
         (folder / "stop").unlink(missing_ok=True)
         status = registry.read(folder / "status.json")
@@ -118,6 +147,23 @@ class Trainer:
 
     def dispatch(self, action, params):
         home = registry.namespace(self.root, params["variant"])
+        if action == "install":
+            if not self.installed or self.running or self.installing or self.upload:
+                raise ValueError("请先完成当前任务")
+            self.maintenance = subprocess.Popen(
+                [str(league.ROOT / "Maintenance.exe"), "--components"], cwd=league.ROOT
+            )
+            action = "status"
+        if action in ("start", "resume", "begin", "finish"):
+            if self.installing or self.component == "missing":
+                raise ValueError("请先安装训练组件")
+            options = params.get("options")
+            if (
+                self.component == "cpu"
+                and isinstance(options, dict)
+                and options.get("device") == "cuda"
+            ):
+                raise ValueError("请先切换至 CUDA 训练组件")
         if action == "presets":
             return presets.manage(home, params)
         if action == "parameters":
@@ -140,7 +186,9 @@ class Trainer:
                 )
                 if err:
                     detail["data"]["error"] = (
-                        str(err).replace(str(self.db.parent), "…").replace(str(league.ROOT), "…")
+                        str(err)
+                        .replace(str(self.db.parent), "…")
+                        .replace(str(league.ROOT), "…")
                     )
             return detail
         if action == "preview":
@@ -219,6 +267,8 @@ class Trainer:
             **library.visible(home, meta),
             "job": status,
             "busy": busy,
+            "component": self.component,
+            "installing": self.installing,
             "active": self.folder.parents[1].name if busy else None,
             "stopping": busy and (self.folder / "stop").exists(),
             "replay": registry.read(home / "latest-replay.json"),

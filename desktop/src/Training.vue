@@ -73,6 +73,8 @@ type Status = {
   job?: Job
   active?: Variant
   busy: boolean
+  component: "dev" | "missing" | "cpu" | "cuda"
+  installing: boolean
   stopping: boolean
   versions: Model[]
   replay?: string
@@ -253,7 +255,10 @@ async function loadParameters() {
     error.value = String(e)
   }
 }
-const locked = computed(() => pending.value || info.value?.busy || upload.value != null)
+const locked = computed(
+  () => pending.value || info.value?.busy || info.value?.installing ||
+    info.value?.component === "missing" || upload.value != null,
+)
 const ready = computed(() =>
   generating.value
     ? !!(fields.value.bootstrap || candidate.value || info.value?.selected.policy)
@@ -309,6 +314,7 @@ async function request(action = "status", args: object = {}) {
     if (seq !== requestId) return
     const initial = !info.value
     info.value = data
+    if (data.component === "cpu" && device.value === "cuda") device.value = "cpu"
     if (initial) recommend()
     if (
       data.job?.kind === "import" &&
@@ -469,6 +475,13 @@ onUnmounted(() => {
     @reuse="reuse"
   />
   <div class="lab" v-else>
+    <div class="row" v-if="info && info.component !== 'dev'">
+      <small v-if="info.installing">请在安装窗口中完成操作。</small>
+      <small v-else-if="info.component === 'missing'">训练和导入数据集需要 CPU 或 CUDA 组件。请选择随安装包提供的 ZIP 文件。</small>
+      <small v-else>已安装 {{ info.component.toUpperCase() }} 训练组件</small>
+      <button id="train-install" :disabled="info.busy || pending || info.installing || upload != null"
+        @click="request('install')">{{ info.component === 'missing' ? '安装训练组件' : '更换训练组件' }}</button>
+    </div>
     <div class="row">
       <h4><b>1</b> 选择训练目标</h4>
       <button id="data-manager" :disabled="pending || upload != null" @click="manager = true">
@@ -591,7 +604,7 @@ onUnmounted(() => {
           >设备<select id="train-device" v-model="device">
             <option value="auto">自动选择</option>
             <option value="cpu">CPU</option>
-            <option value="cuda">CUDA</option>
+            <option value="cuda" :disabled="info?.component === 'cpu'">CUDA</option>
           </select></label
         >
         <label v-if="kind !== 'generate'" class="inline"

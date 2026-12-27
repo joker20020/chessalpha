@@ -1,8 +1,12 @@
 # ChessAlpha
 
-面向中国象棋和国际象棋的本地对弈、分析与训练软件。M5 支持多线程 Alpha-Beta、可训练的自有 NNUE、并行 PUCT 和融合 MCTS。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。加载策略价值模型后默认采用 B+D 对弈。未加载时默认采用 Alpha-Beta。自博弈固定使用 B，已支持并行整局生成、训练、配对评测与模型回滚。
+面向中国象棋和国际象棋的本地对弈、分析与训练软件。支持多线程 Alpha-Beta、可训练的自有 NNUE、并行 PUCT 和融合 MCTS。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。加载策略价值模型后默认采用 B+D 对弈。未加载时默认采用 Alpha-Beta。自博弈固定使用 B，已支持并行整局生成、训练、配对评测与模型回滚。
 
-## 构建与运行
+## Windows 安装版
+
+打开 `dist/ChessAlpha-Setup.exe`，选择安装位置后启动 `ChessAlpha.exe`。训练面板可安装同批 CPU 或 CUDA 训练组件。详见[安装与操作](docs/windows.md)和[M6 测试数据及打包步骤](docs/m6-validation.md)。仓库保存源码与依赖锁，安装包由本地构建生成。
+
+## 从源码构建与运行
 
 需要 uv、Python 3.11+ 和支持 C++20 的 g++。Windows 已验证 MSYS2 UCRT64。默认编译器为 PATH 中的 g++，可通过 CXX 指定其他兼容编译器。构建期的 JSON 头文件由 uv 锁定。命令行运行时只用 Python 标准库和编译好的动态库。
 
@@ -18,7 +22,7 @@ npm.cmd --prefix desktop ci
 npm.cmd --prefix desktop run dev
 ```
 
-以后启动只需最后一行。前端用 npm 锁定依赖，Serpens 宿主由独立 uv 环境加载根项目的可编辑包。当前从源码运行，重新构建 DLL 前需关闭桌面应用。
+以后启动只需最后一行。前端用 npm 锁定依赖，Serpens 宿主由独立 uv 环境加载根项目的可编辑包。重新构建 DLL 前需关闭桌面应用。
 
 默认打开中国象棋，人执红方。点击棋子后选择落点，可在侧栏切换先后手、本地双人和 AI 对战。分析局面只显示评估与主变化，AI 走棋会执行所选着法。搜索设置可调整线程、深度、限时和 LMR。局面分以行棋方视角显示，正数有利，M 表示将杀距离。
 
@@ -48,7 +52,7 @@ npm.cmd --prefix desktop run dev
 
 要控制自博弈训练量，先设「自博弈轮数」和「每轮局数」，再打开「高级设置与预设 → 更新与回放」。每轮更新次数填正数会替代训练遍数。回放预热按局面数计算，学习率预热在「优化器」中按更新次数计算。详见[训练参数与三轮示例](docs/training-parameters.md)。
 
-[运行命令、恢复方式和双棋种实测](docs/m5-validation.md)包含 CLI 参数、数据目录与晋级门槛。当前版本从源码运行，Windows 安装包属于 M6。
+[运行命令、恢复方式和双棋种实测](docs/m5-validation.md)包含 CLI 参数、数据目录与晋级门槛。安装版训练组件与开发环境相互独立。
 
 ### 训练和使用 NNUE
 

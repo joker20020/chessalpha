@@ -45,3 +45,14 @@ def create_app():
             return {"error": str(error)}
 
     return app
+
+
+def verify(host):
+    """Only read the UI. Never submit a move or change a saved game."""
+    host.wait(
+        lambda: host.windows["main"].run(
+            "document.querySelectorAll('[data-square]').length === 90"
+        ),
+        "ChessAlpha board",
+    )
+    return {"xiangqi_squares": 90}

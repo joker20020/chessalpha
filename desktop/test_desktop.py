@@ -25,9 +25,9 @@ def exercise(t):
         }})()""")
 
     def state():
-        return t.invoke("studio.action", {"scope": "desktop", "action": "snapshot", "params": {}})[
-            "data"
-        ]
+        return t.invoke(
+            "studio.action", {"scope": "desktop", "action": "snapshot", "params": {}}
+        )["data"]
 
     def move(m):
         click('[data-square="' + m[:2] + '"]')
@@ -138,7 +138,11 @@ def exercise(t):
     wait("!!document.querySelector('#analyze')")
     if os.getenv("CHESSALPHA_CHESS_POLICY"):
         report = state()["analysis"]
-        assert report["mode"] == "hybrid" and report["simulations"] > 0 and report["in_flight"] == 0
+        assert (
+            report["mode"] == "hybrid"
+            and report["simulations"] > 0
+            and report["in_flight"] == 0
+        )
         assert report["effective_batch"] > 0 and report["d_reason"]
         wait("document.querySelector('#tree-stats')?.textContent.includes('模拟')")
         print("Hybrid analysis", report["simulations"], report["d_reason"], flush=True)
@@ -172,9 +176,12 @@ def exercise(t):
         "document.querySelector('#history-variant').value==='chess'&&!document.querySelector('#history-variant').disabled"
     )
     click("#return-training")
-    wait(
-        "!!document.querySelector('#train-start') && !document.querySelector('#train-start').disabled"
-    )
+    device = os.getenv("CHESSALPHA_TEST_DEVICE")
+    if device == "missing":
+        wait("!!document.querySelector('#train-install:not(:disabled)')")
+        assert t.js("document.querySelector('#train-start').disabled")
+    else:
+        wait("!!document.querySelector('#train-start:not(:disabled)')")
     if os.getenv("CHESSALPHA_TEST_TRAINING"):
 
         def finished():
@@ -225,18 +232,39 @@ def exercise(t):
         wait("document.querySelector('#preset-list').value===" + json.dumps(first))
         click("#load-preset")
         assert t.js("document.querySelector('#param-updates_per_round').value") == "5"
-        fill("#train-device", "cpu", "change")
+        fill("#train-device", device or "cpu", "change")
+        if device:
+            fill("#param-updates_per_round", "100")
+            fill("#param-save_every", "10")
         click("#train-start")
         wait("!!document.querySelector('#train-stop')")
         old = state()["version"]
         t.js("setTimeout(()=>location.reload(),50)")
-        t.wait(lambda: t.app.state["studio"].version > old, description="reload with training")
+        t.wait(
+            lambda: t.app.state["studio"].version > old,
+            description="reload with training",
+        )
         ready()
         click("#training-history")
         wait("!!document.querySelector('.manager .entry')")
         click("#return-training")
+        if device:
+            t.wait(
+                lambda: t.js("!!document.querySelector('#train-updates')"),
+                timeout=50,
+                description="first optimizer update",
+            )
+            click("#train-stop")
+            wait("!!document.querySelector('#train-resume')")
+            job = t.app.state["studio"].trainer.folder
+            saved = json.loads((job / "status.json").read_text(encoding="utf8"))
+            assert saved["state"] == "cancelled" and 0 < saved["steps"] < 100, saved
+            assert saved["device"] == device, saved
+            print(device, "interrupted at", saved["steps"], flush=True)
+            click("#train-resume")
         finished()
-        assert "5 / 5" in t.js("document.querySelector('#train-updates').textContent")
+        expected = "100 / 100" if device else "5 / 5"
+        assert expected in t.js("document.querySelector('#train-updates').textContent")
         click("#data-manager")
         click(".manager .entry")
         wait("!!document.querySelector('.manager tbody tr')")
@@ -287,6 +315,11 @@ def exercise(t):
         wait("!!document.querySelector('#train-stop')")
         finished()
         assert t.js("document.querySelector('#train-updates').textContent.includes('已更新')")
+        if device:
+            job = t.app.state["studio"].trainer.folder
+            assert (
+                json.loads((job / "status.json").read_text(encoding="utf8"))["device"] == device
+            )
         click(".use-model")
         wait("document.querySelectorAll('.version span').length===2")
         click(".modal .icon")
@@ -297,7 +330,11 @@ def exercise(t):
         assert all(selected.values())
         catalog = t.invoke(
             "studio.action",
-            {"scope": "desktop", "action": "training.status", "params": {"variant": "chess"}},
+            {
+                "scope": "desktop",
+                "action": "training.status",
+                "params": {"variant": "chess"},
+            },
         )["data"]
         ids = {v["key"]: v["id"] for v in catalog["versions"]}
         click("#settings")
@@ -324,14 +361,19 @@ def exercise(t):
     wait("!document.querySelector('.modal')")
     old_version = state()["version"]
     t.js("setTimeout(()=>location.reload(),50)")
-    t.wait(lambda: t.app.state["studio"].version > old_version, description="reload disconnect")
+    t.wait(
+        lambda: t.app.state["studio"].version > old_version,
+        description="reload disconnect",
+    )
     ready()
     if not os.getenv("CHESSALPHA_TEST_TRAINING"):
         wait("document.querySelectorAll('.branches button').length===2")
     click("#endings")
     if (Path(__file__).resolve().parents[1] / "runs/real/catalog/chess/datasets").exists():
         click(".endgames .switch button:nth-child(2)")
-        wait("!!document.querySelector('.challenge') && !!document.querySelector('#start-ending')")
+        wait(
+            "!!document.querySelector('.challenge') && !!document.querySelector('#start-ending')"
+        )
         click("#start-ending")
         wait("!!document.querySelector('#ending-hint')")
         assert sum(c.isalpha() for c in state()["fen"].split()[0]) <= 10
@@ -377,9 +419,20 @@ def exercise(t):
 
 
 if __name__ == "__main__":
+    project = Path(__file__).parent / "src-serpens"
+    if os.getenv("CHESSALPHA_TEST_DEVICE"):
+        import shutil
+        import sys
+        from importlib.util import find_spec
+
+        root = Path(sys.executable).resolve().parents[1]
+        project = root / "app"
+        assert all(Path(p).resolve().is_relative_to(root) for p in sys.path), sys.path
+        assert not (root / "chessalpha/__init__.py").exists()
+        assert not shutil.which("python") and not shutil.which("uv") and not find_spec("torch")
     with tempfile.TemporaryDirectory() as directory:
         os.environ["CHESSALPHA_DATA"] = directory
-        with desktop(Path(__file__).parent / "src-serpens") as test:
+        with desktop(project) as test:
             studio = test.app.state["studio"]
             try:
                 exercise(test)
