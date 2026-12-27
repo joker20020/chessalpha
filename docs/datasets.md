@@ -42,7 +42,7 @@
 
 本地下载了 [Lichess 开放数据库](https://database.lichess.org/) 2013 年 1 月标准等级分对局（CC0）和 [CGLemon 整理的世界象棋联合会棋谱](https://github.com/CGLemon/chinese-chess-PGN)（[WXF 下载目录](https://drive.google.com/drive/folders/1NScafJyq3qVG7HO77U_4rVQJxbyRKe0O)）。后者未见明确的再分发许可。本次只在本机使用，第三方棋谱、模型及其衍生数据均未加入 Git。
 
-从新克隆的仓库开始时，先按照 [README](../README.md) 构建 ABI 6 和训练环境，将文件保存到 `runs/real` 下。以下命令可生成在训练和残局界面可选的数据集。这里使用 CUDA 组，CPU 环境换成 `train`。
+从新克隆的仓库开始时，先按照 [README](../README.md) 构建 ABI 7 和训练环境，将文件保存到 `runs/real` 下。以下命令可生成在训练和残局界面可选的数据集。这里使用 CUDA 组，CPU 环境换成 `train`。
 
 ```powershell
 New-Item -ItemType Directory -Force runs/real

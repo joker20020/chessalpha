@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from ..bindings import Runtime
+from . import optimizer as controls
 from .data import atomic_output
 
 FEATURES = {"chess": 12288, "xiangqi": 11340}
@@ -146,6 +147,14 @@ def train(
     resume=False,
     save_every=0,
     save_epochs=1,
+    keep_checkpoints=1,
+    history_root=None,
+    warmup_steps=0,
+    weight_decay=0.01,
+    grad_clip=0.0,
+    adam_beta1=0.9,
+    adam_beta2=0.999,
+    adam_eps=1e-8,
     threads=2,
     progress=None,
     stop=lambda: False,
@@ -155,7 +164,7 @@ def train(
         or batch < 1
         or not 0 <= seed <= 0xFFFFFFFF
         or save_every < 0
-        or save_epochs < 1
+        or save_epochs < 0
         or threads < 1
         or not 0 <= beta <= 1
         or not math.isfinite(lr)
@@ -172,6 +181,7 @@ def train(
     with Path(shard).open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     config = {
+        **controls.options(warmup_steps, weight_decay, grad_clip, adam_beta1, adam_beta2, adam_eps),
         "variant": variant,
         "sha256": digest,
         "batch": batch,
@@ -180,14 +190,16 @@ def train(
         "lr": lr,
     }
     model = NNUE(variant).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    optimizer = controls.adam(model, config)
     completed = steps = seen = 0
     total = 0.0
     cursor = None
     metrics = {}
     if resume:
         state = read_checkpoint(checkpoint)
-        if state["config"] != config:
+        if not controls.compatible(
+            state["config"], config, controls.options(0, 0.01, 0.0, 0.9, 0.999, 1e-8)
+        ):
             raise ValueError("checkpoint dataset or training parameters changed")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
@@ -200,26 +212,28 @@ def train(
         if completed > epochs:
             raise ValueError("target epoch precedes checkpoint")
 
+    writer = controls.Checkpoints(
+        checkpoint, keep_checkpoints, steps if resume else None, history_root
+    )
+
     def save(position):
-        with atomic_output(checkpoint) as tmp:
-            torch.save(
-                {
-                    "schema": 1,
-                    "encoding": 1,
-                    "config": config,
-                    "epoch": completed,
-                    "steps": steps,
-                    "cursor": position,
-                    "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "rng": torch.get_rng_state(),
-                    "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
-                    "total": total,
-                    "seen": seen,
-                    "metrics": metrics,
-                },
-                tmp,
-            )
+        writer.save(
+            {
+                "schema": 1,
+                "encoding": 1,
+                "config": config,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": completed,
+                "steps": steps,
+                "cursor": position,
+                "rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
+                "total": total,
+                "seen": seen,
+                "metrics": metrics,
+            }
+        )
 
     indices = torch.empty((batch, 2, 32), dtype=torch.int32, pin_memory=device == "cuda")
     targets = torch.empty(batch, dtype=torch.float32, pin_memory=device == "cuda")
@@ -238,12 +252,15 @@ def train(
                     raise ValueError("training shard changed during training")
                 model.train()
                 while n := data.read_into(indices, targets):
+                    controls.learning_rate(optimizer, config, steps)
                     optimizer.zero_grad(set_to_none=True)
                     error = loss(n)
                     value = error.item()
                     if not math.isfinite(value):
                         raise ValueError("non-finite loss")
                     error.backward()
+                    if grad_clip:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                     optimizer.step()
                     steps += 1
                     seen += n
@@ -253,6 +270,7 @@ def train(
                         raise InterruptedError
                     if save_every and steps % save_every == 0:
                         save(data.cursor())
+                train_cursor = data.cursor()
             if not seen:
                 raise ValueError("empty training split")
             model.eval()
@@ -263,6 +281,7 @@ def train(
                     raise ValueError("validation shard changed during training")
                 while n := data.read_into(indices, targets):
                     if stop():
+                        save(train_cursor)
                         raise InterruptedError
                     valid_total += n * loss(n).item()
                     valid += n
@@ -274,6 +293,7 @@ def train(
                 "epoch": completed,
                 "steps": steps,
                 "train_rows": seen,
+                "lr": optimizer.param_groups[0]["lr"],
                 "valid_rows": valid,
                 "train_loss": total / seen,
                 "valid_loss": valid_total / valid if valid else None,
@@ -281,7 +301,7 @@ def train(
             cursor = None
             seen = 0
             total = 0.0
-            if completed == epochs or completed % save_epochs == 0:
+            if completed == epochs or (save_epochs and completed % save_epochs == 0):
                 save(None)
             if progress:
                 progress(metrics)

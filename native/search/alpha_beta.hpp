@@ -10,6 +10,7 @@ constexpr int INF=33000, MATE=32000, MAX_PLY=256;
 struct Options {
     int depth=4, threads=1, time_ms=0;
     uint64_t max_nodes=0;
+    int tt_entries=65536, q_depth=8, lmr_depth=3, lmr_after=3, lmr_reduction=1;
     bool tt=true, ordering=true, pvs=true, lmr=true, quiescence=true;
 };
 
@@ -107,7 +108,7 @@ struct Searcher {
     Move killers[MAX_PLY][2]{};
     int history[2][90][90]{};
 
-    explicit Searcher(Budget& b): budget(b), table(b.opt.tt ? 65536 : 0) {}
+    explicit Searcher(Budget& b): budget(b), table(b.opt.tt ? b.opt.tt_entries : 0) {}
 
     template<class Pos>
     int negamax(Pos& p,int depth,int ply,int alpha,int beta,Line& pv) {
@@ -124,7 +125,7 @@ struct Searcher {
         if (q && !o.quiescence) return evaluate(p);
         if (q && !s.check) {
             best=evaluate(p);
-            if (best>=beta || depth<=-8) return best;
+            if (best>=beta || depth<=-o.q_depth) return best;
             alpha=std::max(alpha,best);
             std::erase_if(moves,[&](Move m){return !m.promotion && !m.en_passant && !p.piece(m.to);});
         }
@@ -158,14 +159,14 @@ struct Searcher {
         Line child;
         for (auto m:moves) {
             bool quiet=!p.piece(m.to) && !m.en_passant && !m.promotion && !m.castle;
-            bool reduce=o.lmr && depth>=3 && beta-alpha==1 && index>=3 && quiet &&
+            bool reduce=o.lmr && depth>=o.lmr_depth && beta-alpha==1 && index>=o.lmr_after && quiet &&
                         !s.check && m!=tt_move && m!=k[0] && m!=k[1];
             p.make(m);
             auto descend=[&](int d,int hi){return -negamax(p,d,ply+1,-hi,-alpha,child);};
             int score=alpha+1;
             if (reduce && !s.check) {
                 ++budget.reductions;
-                score=descend(depth-2,alpha+1);
+                score=descend(std::max(0,depth-1-o.lmr_reduction),alpha+1);
             }
             if (score>alpha) {
                 if (o.pvs && !q && index && beta-alpha>1) {

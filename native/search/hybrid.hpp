@@ -24,15 +24,15 @@ struct LeafEvaluator {
     }
 
     int trigger(P& p,const Line& moves,double value) {
-        if (p.state().check) return 0;
-        if (!p.past().empty() && (p.past().back().captured || p.past().back().move.promotion)) return 1;
-        for (auto m:moves) {
+        if (cfg.on_check && p.state().check) return 0;
+        if (cfg.on_capture && !p.past().empty() && (p.past().back().captured || p.past().back().move.promotion)) return 1;
+        if (cfg.on_threat) for (auto m:moves) {
             p.make(m);
             bool check=p.state().check;
             p.unmake();
             if (check) return 2;
         }
-        return std::abs(value-normalized<P>(evaluate(p)))>=.35 ? 3 : -1;
+        return cfg.on_disagreement && std::abs(value-normalized<P>(evaluate(p)))>=cfg.disagreement ? 3 : -1;
     }
     double blend(P& p,const Line& moves,double value) {
         ++progress.evaluated;
@@ -258,7 +258,7 @@ class SearchCoordinator {
         if (state.aborted || order.empty()) return;
         auto choice=order.front();
         output["champion"]=P::text(edges[choice].move);
-        if (cfg.self) choice=RootDecision::sample(edges,position.ply()<20?cfg.temperature:0.,rng,choice);
+        if (cfg.self) choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
         auto& edge=edges[choice];
         double q=edge.w/edge.n;
         output["bestmove"]=P::text(edge.move);

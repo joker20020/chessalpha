@@ -1,5 +1,6 @@
 #pragma once
 #include "../inference/batcher.hpp"
+#include "alpha_beta.hpp"
 #include <nlohmann/json.hpp>
 #include <random>
 
@@ -20,7 +21,25 @@ T param(const Json& j,const char* key,T fallback,T low,T high) {
     require((std::is_integral_v<T>?v.is_number_integer():v.is_number()) && v>=low && v<=high,key);
     return v.get<T>();
 }
+inline Options alpha_beta(const Json& j) {
+    Options opt;
+    opt.tt=j.value("tt",true);
+    opt.ordering=j.value("ordering",true);
+    opt.pvs=j.value("pvs",true);
+    opt.lmr=j.value("lmr",true);
+    opt.quiescence=j.value("quiescence",true);
+    opt.tt_entries=param(j,"tt_entries",65536,1,4194304);
+    opt.q_depth=param(j,"q_depth",8,1,64);
+    opt.lmr_depth=param(j,"lmr_depth",3,2,64);
+    opt.lmr_after=param(j,"lmr_after",3,1,256);
+    opt.lmr_reduction=param(j,"lmr_reduction",1,1,32);
+    return opt;
+}
 struct Config {
+    Options search;
+    int temperature_plies=20;
+    double disagreement=.35;
+    bool on_check=true,on_capture=true,on_threat=true,on_disagreement=true;
     int threads=1,simulations=256,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
         depth=4,top=3,seed=42,tree_mb=128;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
@@ -46,6 +65,9 @@ struct Config {
             require(!limits.contains(field),field);
             limits[field]=j.at(field);
         }
+        c.search=alpha_beta(j);
+        c.temperature_plies=param(j,"temperature_plies",20,0,2048);
+        require(c.self || !j.contains("temperature_plies"),"temperature_plies");
         c.simulations=param(limits,"simulations",256,1,10000000);
         c.ab=param(limits,"ab_nodes",100000,0,1000000000);
         c.ms=param(limits,"time_ms",0,0,3600000);
@@ -67,7 +89,7 @@ struct Config {
             {"coordinator","shared","parallel_root"},{"leaf",c.tactical?"tactical_leaf":"network","leaf_mix"}}) {
             auto part=f.value(slot,Json::object());
             if (std::string_view(slot)=="leaf" && c.tactical)
-                keys(part,"fusion.leaf",{"strategy","nodes","depth","mix"});
+                keys(part,"fusion.leaf",{"strategy","nodes","depth","mix","disagreement","on_check","on_capture","on_threat","on_disagreement"});
             else keys(part,std::string("fusion.")+slot,{"strategy"});
             auto name=part.value("strategy",id);
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
@@ -78,6 +100,11 @@ struct Config {
         c.leaf_depth=param(leaf,"depth",2,1,32);
         c.mix=param(leaf,"mix",.35,0.,1.);
         if (c.tactical) leaf.update({{"nodes",c.leaf_nodes},{"depth",c.leaf_depth},{"mix",c.mix}});
+        c.disagreement=param(leaf,"disagreement",.35,0.,2.);
+        c.on_check=leaf.value("on_check",true);
+        c.on_capture=leaf.value("on_capture",true);
+        c.on_threat=leaf.value("on_threat",true);
+        c.on_disagreement=leaf.value("on_disagreement",true);
         auto final=f.value("final",Json::object());
         auto choice=final.value("strategy",c.self?"visit_sample":
                                 (profile=="play" && c.tactical?"root_verify":"visits"));
@@ -98,6 +125,9 @@ struct Config {
             {"virtual_visits",c.virtual_visits},{"simulations",c.simulations},{"ab_nodes",c.ab},
             {"time_ms",c.ms},{"tree_mb",c.tree_mb},{"exploration",c.self}};
         if (c.self) c.plan.update({{"temperature",c.temperature},{"noise",c.noise},{"alpha",c.alpha}});
+        for (auto field:{"tt","pvs","lmr","ordering","quiescence","tt_entries","q_depth",
+                         "lmr_depth","lmr_after","lmr_reduction","temperature_plies"})
+            if (j.contains(field)) c.plan[field]=j[field];
         return c;
     }
 };

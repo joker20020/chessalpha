@@ -57,6 +57,12 @@ type Job = {
   duplicates?: number
   processed?: number
   seen?: number
+  steps?: number
+  update_target?: number
+  replay_rows?: number
+  warmup_samples?: number
+  warming_up?: boolean
+  lr?: number
   promoted?: boolean
   arena?: { wins: number; draws: number; losses: number; truncated: number; ci: number[] }
 }
@@ -86,6 +92,7 @@ const help = {
   rounds: "每轮依次下棋、训练策略网络、校验导出并交换先后手评测。无需准备棋谱。",
 }
 const phases: Record<string, string> = {
+  warmup: "回放预热",
   queued: "排队中",
   init: "初始化",
   import: "检查走法与去重",
@@ -102,22 +109,6 @@ const phases: Record<string, string> = {
 const kind = ref<keyof typeof tasks>("nnue")
 const info = ref<Status>()
 const job = computed(() => info.value?.job)
-const fields = ref({
-  rounds: 2,
-  games: 4,
-  active: 2,
-  threads: 4,
-  simulations: 64,
-  plies: 160,
-  epochs: 1,
-  batch: 64,
-  pairs: 1,
-  eval_ms: 50,
-  eval_plies: 160,
-})
-const bootstrap = ref(false),
-  follow = ref(false),
-  amp = ref(false)
 const device = ref("auto"),
   candidate = ref(""),
   error = ref(""),
@@ -125,8 +116,7 @@ const device = ref("auto"),
 const source = ref(""),
   upload = ref<number | null>(null),
   file = ref<HTMLInputElement>()
-const importLimit = ref(0),
-  depth = ref(0)
+const importLimit = ref(0)
 const generating = computed(() => ["generate", "rounds"].includes(kind.value))
 const evaluating = computed(() => ["rounds", "policy"].includes(kind.value))
 const percent = (n?: number) => (n == null ? "—" : (n * 100).toFixed(1) + "%")
@@ -134,10 +124,150 @@ const datasets = computed(
   () => info.value?.datasets.filter((d) => kind.value !== "policy" || !d.shard) ?? [],
 )
 const selected = computed(() => datasets.value.find((d) => d.id === source.value))
+type Form = Record<string, number | boolean | string>
+type Field = {
+  group: string
+  modes: string[]
+  label: string
+  min?: number
+  max?: number
+  integer?: boolean
+}
+type Schema = { fields: Record<string, Field>; defaults: Record<string, Form> }
+const schema = ref<Schema>()
+const forms = ref<Record<string, Form>>({})
+const formKey = computed(() => variant.value + "/" + kind.value)
+const fields = computed(() => forms.value[formKey.value] ?? {})
+const updates = computed(() => (evaluating.value ? Number(fields.value.updates_per_round) : 0))
+const starts = ref<Record<string, string>>({})
+const notes: Record<string, string> = {
+  更新与回放:
+    "每轮更新次数大于 0 时替代训练遍数，数据用完后重新打乱。自博弈先按轮数筛选，再保留最新局面。未达到回放预热数量时只生成数据。",
+  优化器: "训练批大小按局面计。学习率从每轮第一次更新起线性升至目标值，预热设为 0 可直接使用目标值。",
+  检查点:
+    "更新间隔与遍数间隔任一满足就保存。正常结束和训练中手动停止时也会保存。保留总数覆盖本任务所有轮次，含最新一次。",
+  "NNUE 标注": "只用胜负需有已知结果。教师深度大于 0 时可混合搜索评估与胜负标签。",
+  并行与批推理:
+    "并发局数 × 每树线程不能超过搜索线程总数。批推理只用于有策略网络的搜索，自动上限为 8。评测还会按评测线程数限制组批。",
+  "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。",
+  "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
+  "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
+  "D 根节点复核": "只在评测中对双方同时启用。自博弈始终按访问分布选招，不做根节点改判。",
+  评测与晋级: "每对评测交换先后手。至少 100 对且通过置信区间与战术检查才可自动晋级。",
+}
+const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-active" }
+const presetNotice = ref("")
+const presetKey = computed(() => "chessalpha.training.v2/" + formKey.value)
+function preset(save: boolean) {
+  try {
+    if (save) {
+      localStorage.setItem(
+        presetKey.value,
+        JSON.stringify({
+          fields: fields.value,
+          device: device.value,
+          starts: starts.value[formKey.value],
+        }),
+      )
+      presetNotice.value = "已保存本棋种、当前任务的设置。数据集与模型需单独选择。"
+    } else {
+      const raw = localStorage.getItem(presetKey.value)
+      if (!raw) {
+        presetNotice.value = "当前棋种和任务还没有预设。"
+        return
+      }
+      const data = JSON.parse(raw)
+      forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
+      device.value = data.device
+      starts.value[formKey.value] = data.starts ?? ""
+      presetNotice.value = "已载入预设，请核对数据集和模型。"
+    }
+  } catch {
+    presetNotice.value = "无法访问本机预设，仍可手动设置参数。"
+  }
+}
+function resetForm() {
+  presetNotice.value = ""
+  if (!schema.value) return
+  forms.value[formKey.value] = { ...schema.value.defaults[kind.value] }
+  device.value = "auto"
+  candidate.value = ""
+  if (kind.value === "nnue" && selected.value?.known) fields.value.depth = 0
+  starts.value[formKey.value] = ""
+}
+const applicable = computed(() =>
+  Object.entries(schema.value?.fields ?? {}).filter(
+    ([key, spec]) =>
+      spec.modes.includes(kind.value) &&
+      !(
+        kind.value === "nnue" &&
+        selected.value?.shard &&
+        (spec.group === "Alpha-Beta 搜索" || ["threads", "valid", "depth", "use_teacher"].includes(key))
+      ),
+  ),
+)
+const groups = computed(() => {
+  const sections: Record<string, Record<string, Field>> = {}
+  for (const [key, spec] of applicable.value) {
+    if (spec.group === "基本参数") continue
+    ;(sections[spec.group] ??= {})[key] = spec
+  }
+  return sections
+})
+const problem = computed(() => {
+  const f = fields.value
+  if (!schema.value) return "正在加载参数…"
+  for (const [k, s] of applicable.value) {
+    if (s.min == null) continue
+    const n = f[k]
+    if (
+      typeof n !== "number" ||
+      !Number.isFinite(n) ||
+      n < s.min ||
+      n > s.max! ||
+      (s.integer && !Number.isInteger(n))
+    )
+      return s.label + " 需填写 " + s.min + " 至 " + s.max + (s.integer ? " 的整数" : " 的数值")
+  }
+  if (generating.value) {
+    if (+f.active > Math.min(+f.games, +f.threads))
+      return "请在「并行与批推理」中调低并发局数，不能超过每轮局数或搜索线程数。"
+    if (+f.active * +f.workers_per_tree > +f.threads) return "并发局数 × 每树线程超过搜索线程总数。"
+  }
+  if (kind.value === "rounds") {
+    const max = +f.games * +f.plies * Math.min(+f.rounds, +f.replay_rounds || +f.rounds)
+    if (+f.warmup_samples > Math.min(max, +f.replay_capacity || max))
+      return "回放预热数量超过回放容量或计划能生成的最多局面数。"
+  }
+  if (evaluating.value && !f.policy_weight && !f.value_weight) return "策略和价值损失权重不能同时为零。"
+  return ""
+})
+watch(
+  formKey,
+  () => {
+    presetNotice.value = ""
+    if (!forms.value[formKey.value]) resetForm()
+  },
+  { flush: "sync" },
+)
+watch(
+  () => selected.value?.id,
+  () => {
+    if (schema.value && kind.value === "nnue") fields.value.depth = selected.value?.known ? 0 : 2
+  },
+)
+async function loadParameters() {
+  try {
+    schema.value = await props.rpc<Schema>("training.parameters", { variant: variant.value })
+    resetForm()
+  } catch (e) {
+    error.value = String(e)
+  }
+}
 const locked = computed(() => pending.value || info.value?.busy || upload.value != null)
 const ready = computed(() =>
   generating.value
-    ? !!(bootstrap.value || candidate.value || info.value?.selected.policy)
+    ? !!(fields.value.bootstrap || candidate.value || info.value?.selected.policy)
     : !!selected.value ||
       ["true", "false"].includes(source.value) ||
       !!(info.value?.replay && source.value === "replay"),
@@ -221,14 +351,20 @@ function start() {
     kind: kind.value,
     records: kind.value === "nnue" && source.value === "true",
     options: {
-      ...fields.value,
-      depth: dataset && selected.value?.known ? depth.value : 2,
+      ...Object.fromEntries(applicable.value.map(([k]) => [k, fields.value[k]])),
+      ...(generating.value && starts.value[formKey.value]?.trim()
+        ? {
+            starts: starts.value[formKey.value]
+              .trim()
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean),
+          }
+        : {}),
       dataset,
       device: device.value,
       candidate: kind.value === "nnue" ? null : candidate.value || null,
-      bootstrap: bootstrap.value,
-      follow_candidate: kind.value === "rounds" && follow.value,
-      amp: amp.value,
+      amp: evaluating.value && device.value !== "cpu" && !!fields.value.amp,
     },
   })
 }
@@ -262,6 +398,7 @@ async function add(f?: File) {
   }
 }
 onMounted(() => {
+  loadParameters()
   request()
   timer = window.setInterval(() => request(), 600)
 })
@@ -352,8 +489,8 @@ onUnmounted(() => {
         <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，按实际搜索比例学习。</small>
       </template>
       <div class="fields" v-else>
-        <label v-if="kind === 'rounds'"
-          >训练轮数<input id="train-rounds" v-model.number="fields.rounds" type="number" min="1"
+        <label
+          >自博弈轮数<input id="train-rounds" v-model.number="fields.rounds" type="number" min="1"
         /></label>
         <label
           >每轮局数<input id="train-games" v-model.number="fields.games" type="number" min="1"
@@ -362,18 +499,22 @@ onUnmounted(() => {
           >每步模拟<input id="train-sims" v-model.number="fields.simulations" type="number" min="1"
         /></label>
         <label
-          >每局步限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
+          >每局半回合上限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
         /></label>
       </div>
       <div class="flags" v-if="generating">
         <label
-          ><input id="train-bootstrap" type="checkbox" v-model="bootstrap" />无权重时允许从零启动</label
+          ><input
+            id="train-bootstrap"
+            type="checkbox"
+            v-model="fields.bootstrap"
+          />无权重时允许从零启动</label
         >
         <label v-if="kind === 'rounds'"
-          ><input type="checkbox" v-model="follow" />下轮使用上一轮实验模型</label
+          ><input type="checkbox" v-model="fields.follow_candidate" />下轮使用上一轮实验模型</label
         >
       </div>
-      <small v-if="generating && !candidate && !info?.selected.policy && !bootstrap"
+      <small v-if="generating && !candidate && !info?.selected.policy && !fields.bootstrap"
         >还没有策略模型。首次自博弈请勾选上方「无权重时允许从零启动」。</small
       >
       <div class="row">
@@ -385,8 +526,10 @@ onUnmounted(() => {
           </select></label
         >
         <label v-if="kind !== 'generate'" class="inline"
-          >训练遍数<input type="number" v-model.number="fields.epochs" min="1"
-        /></label>
+          ><template v-if="updates">每轮 {{ updates }} 次更新</template
+          ><template v-else
+            >训练遍数<input type="number" v-model.number="fields.epochs" min="1" /></template
+        ></label>
         <button
           id="advanced"
           @click="
@@ -398,35 +541,60 @@ onUnmounted(() => {
       </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
-        <div class="fields">
-          <label v-if="kind !== 'generate'"
-            >批大小<input type="number" min="1" v-model.number="fields.batch"
-          /></label>
-          <label v-if="kind === 'nnue' && selected?.known && !selected.shard"
-            >评估标注<select v-model="depth">
-              <option :value="0">仅胜负</option>
-              <option :value="1">浅搜 1 层</option>
-              <option :value="2">浅搜 2 层</option>
-            </select></label
-          >
-          <template v-if="generating">
-            <label
-              >并发局数<input id="train-active" type="number" v-model.number="fields.active" min="1"
-            /></label>
-            <label
-              >搜索线程<input type="number" v-model.number="fields.threads" min="1" max="32"
-            /></label>
-          </template>
-          <template v-if="evaluating">
-            <label
-              >评测对数<input type="number" min="1" max="400" v-model.number="fields.pairs"
-            /></label>
-            <label>每步毫秒<input type="number" min="10" v-model.number="fields.eval_ms" /></label>
-            <label
-              >评测步限<input id="eval-plies" type="number" min="1" v-model.number="fields.eval_plies"
-            /></label>
-          </template>
+        <div class="row">
+          <strong>训练参数</strong>
+          <div class="controls">
+            <button @click="preset(true)" :disabled="!!problem" id="save-preset">保存预设</button
+            ><button @click="preset(false)" id="load-preset">载入预设</button
+            ><button @click="resetForm"><RotateCcw />恢复默认</button>
+          </div>
         </div>
+        <small v-if="presetNotice">{{ presetNotice }}</small>
+        <label v-if="generating"
+          >自博弈起始局面 · 每行一条 FEN
+          <textarea
+            id="train-starts"
+            v-model="starts[formKey]"
+            rows="2"
+            placeholder="留空使用标准开局"
+          />
+        </label>
+        <details
+          v-for="(group, name) in groups"
+          :key="name"
+          class="section"
+          :open="name === '更新与回放'"
+        >
+          <summary>
+            {{ name }} <small>{{ Object.keys(group).length }} 项</small>
+          </summary>
+          <p>{{ notes[name] }}</p>
+          <div class="fields">
+            <template v-for="(spec, key) in group" :key="key">
+              <label v-if="spec.min != null" :title="key + ' · ' + spec.min + ' – ' + spec.max">
+                {{ spec.label }}
+                <input
+                  :id="ids[key] || 'param-' + key"
+                  v-model.number="fields[key]"
+                  type="number"
+                  :step="spec.integer ? 1 : 'any'"
+                  :min="spec.min"
+                  :max="spec.max"
+                  required
+                />
+              </label>
+            </template>
+          </div>
+          <div class="flags">
+            <template v-for="(spec, key) in group" :key="key">
+              <label v-if="spec.min == null" :title="key"
+                ><input :id="'param-' + key" type="checkbox" v-model="fields[key]" />{{
+                  spec.label
+                }}</label
+              >
+            </template>
+          </div>
+        </details>
         <label v-if="kind !== 'nnue'"
           >初始策略<select v-model="candidate">
             <option value="">当前版本{{ info?.selected.policy ? "" : "（暂无策略权重）" }}</option>
@@ -440,10 +608,16 @@ onUnmounted(() => {
           </select></label
         >
         <div class="flags" v-if="evaluating && device !== 'cpu'">
-          <label><input type="checkbox" v-model="amp" />CUDA 混合精度</label>
+          <label><input type="checkbox" v-model="fields.amp" />CUDA 混合精度</label>
         </div>
         <small v-if="evaluating">每对评测交换先后手。少于 100 对时只保存候选模型，需手动选用。</small>
       </details>
+      <small v-if="problem" class="error">{{ problem }}</small>
+      <small v-else-if="kind === 'rounds'"
+        >计划 {{ +fields.games * +fields.rounds }} 局 · 每轮
+        {{ updates ? updates + " 次更新" : fields.epochs + " 遍" }} · 训练批 {{ fields.batch }} ·
+        回放预热 {{ fields.warmup_samples }} 个局面</small
+      >
     </fieldset>
     <div class="row launch">
       <small>{{
@@ -473,7 +647,12 @@ onUnmounted(() => {
           >
             <RotateCcw />恢复任务
           </button>
-          <button id="train-start" class="picked" :disabled="locked || !info || !ready" @click="start">
+          <button
+            id="train-start"
+            class="picked"
+            :disabled="locked || !info || !ready || !!problem"
+            @click="start"
+          >
             <Play />{{ kind === "generate" ? "开始自博弈" : "开始训练" }}
           </button>
         </template>
@@ -497,12 +676,23 @@ onUnmounted(() => {
             : job.phase === 'generate'
               ? job.games
               : job.phase === 'train'
-                ? job.seen
+                ? job.update_target
+                  ? job.steps
+                  : job.seen
                 : undefined
         "
-        :max="job.phase === 'train' ? job.rows : job.target"
+        :max="job.phase === 'train' ? job.update_target || job.replay_rows || job.rows : job.target"
       />
       <small v-if="job.dataset_name">{{ job.dataset_name }}</small>
+      <small v-if="job.replay_rows != null"
+        >经验回放 {{ job.replay_rows }} 个局面<span v-if="job.warming_up">
+          · 未达到 {{ job.warmup_samples }} 个局面的预热门槛，本轮只生成数据</span
+        ></small
+      >
+      <small id="train-updates" v-if="job.steps"
+        >已更新 {{ job.steps }}{{ job.update_target ? " / " + job.update_target : "" }} 次 · 学习率
+        {{ job.lr?.toPrecision(4) }}</small
+      >
       <div class="metrics">
         <span
           >完成局数<b>{{ job.games ?? "—" }}</b></span
@@ -681,6 +871,43 @@ summary {
 .advanced[open] {
   display: grid;
   gap: 12px;
+}
+.section {
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  border-radius: 9px;
+  min-width: 0;
+}
+.section summary {
+  font-weight: 600;
+}
+.section summary small {
+  float: right;
+  font-weight: 400;
+}
+.section p {
+  margin: 6px 0 10px;
+}
+.section .flags {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.section .flags label {
+  margin-top: 10px;
+}
+.lab .section .fields {
+  grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
+}
+.lab textarea {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  resize: vertical;
+}
+.lab input:invalid {
+  border-color: #ab382e;
 }
 .fields {
   display: grid;

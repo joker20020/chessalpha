@@ -151,7 +151,7 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ## 5. 跨语言契约
 
-[当前头文件](../native/include/chessalpha.h)定义 ABI 6 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
+[当前头文件](../native/include/chessalpha.h)定义 ABI 7 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
 
 | 资源 | 创建与所有权 | 生命周期 |
 |---|---|---|

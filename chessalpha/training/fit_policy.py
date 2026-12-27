@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from ..bindings import Runtime
-from .data import atomic_output
+from . import optimizer
 from .policy import SHAPES, PolicyValue, loss
 from .registry import digest
 
@@ -38,6 +38,22 @@ def train(
     lr=0.001,
     amp=False,
     save_every=100,
+    save_epochs=1,
+    keep_checkpoints=1,
+    history_root=None,
+    updates_per_round=0,
+    replay_capacity=0,
+    shuffle_rows=512,
+    threads=2,
+    warmup_steps=0,
+    weight_decay=0.01,
+    grad_clip=0.0,
+    adam_beta1=0.9,
+    adam_beta2=0.999,
+    adam_eps=1e-8,
+    policy_weight=1.0,
+    value_weight=1.0,
+    lr_decay=0.96,
     progress=lambda **e: None,
     stop=lambda: False,
 ):
@@ -46,12 +62,29 @@ def train(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     if device not in ("cpu", "cuda") or (device == "cuda" and not torch.cuda.is_available()):
         raise ValueError("CUDA unavailable")
-    if min(epochs, batch, save_every) < 1 or not math.isfinite(lr) or lr <= 0:
+    if (
+        min(epochs, batch, threads, shuffle_rows) < 1
+        or min(save_every, save_epochs, updates_per_round, replay_capacity) < 0
+        or not math.isfinite(lr)
+        or lr <= 0
+        or not 0 < lr_decay <= 1
+        or min(policy_weight, value_weight) < 0
+        or not 0 < policy_weight + value_weight <= 200
+    ):
         raise ValueError("invalid training configuration")
-    torch.set_num_threads(2)
+    torch.set_num_threads(threads)
     torch.manual_seed(seed)
     mixed = amp and device == "cuda"
     config = {
+        **optimizer.options(
+            warmup_steps, weight_decay, grad_clip, adam_beta1, adam_beta2, adam_eps
+        ),
+        "updates_per_round": updates_per_round,
+        "replay_capacity": replay_capacity,
+        "shuffle_rows": shuffle_rows,
+        "policy_weight": policy_weight,
+        "value_weight": value_weight,
+        "lr_decay": lr_decay,
         "variant": variant,
         "encoding": 1,
         "seed": seed,
@@ -65,8 +98,8 @@ def train(
     if initial and not checkpoint.exists():
         net.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
     net.to(device)
-    optim = torch.optim.AdamW(net.parameters(), lr=lr)
-    scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, 0.96)
+    optim = optimizer.adam(net, config)
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, lr_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=mixed)
     epoch = steps = seen = valid = 0
     running = 0.0
@@ -74,7 +107,19 @@ def train(
     metrics = {}
     if checkpoint.exists():
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        if state["schema"] != 1 or state["config"] != config:
+        if state["schema"] != 1 or not optimizer.compatible(
+            state["config"],
+            config,
+            {
+                **optimizer.options(0, 0.01, 0.0, 0.9, 0.999, 1e-8),
+                "updates_per_round": 0,
+                "replay_capacity": 0,
+                "shuffle_rows": 512,
+                "policy_weight": 1.0,
+                "value_weight": 1.0,
+                "lr_decay": 0.96,
+            },
+        ):
             raise ValueError("policy checkpoint configuration or sample set changed")
         net.load_state_dict(state["model"])
         optim.load_state_dict(state["optimizer"])
@@ -91,55 +136,90 @@ def train(
             state["metrics"],
         )
         del state
-    if epoch > epochs:
+    if (not updates_per_round and epoch > epochs) or (
+        updates_per_round and steps > updates_per_round
+    ):
         raise ValueError("checkpoint exceeds target epoch")
 
+    writer = optimizer.Checkpoints(
+        checkpoint, keep_checkpoints, steps if checkpoint.exists() else None, history_root
+    )
+
     def save(position):
-        with atomic_output(checkpoint) as tmp:
-            torch.save(
-                {
-                    "schema": 1,
-                    "config": config,
-                    "model": net.state_dict(),
-                    "optimizer": optim.state_dict(),
-                    "scheduler": scheduler.state_dict(),
-                    "scaler": scaler.state_dict(),
-                    "epoch": epoch,
-                    "steps": steps,
-                    "cursor": position,
-                    "rng": torch.get_rng_state(),
-                    "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
-                    "seen": seen,
-                    "valid": valid,
-                    "running": running,
-                    "metrics": metrics,
-                },
-                tmp,
-            )
+        writer.save(
+            {
+                "schema": 1,
+                "config": config,
+                "model": net.state_dict(),
+                "optimizer": optim.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict(),
+                "epoch": epoch,
+                "steps": steps,
+                "cursor": position,
+                "rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
+                "seen": seen,
+                "valid": valid,
+                "running": running,
+                "metrics": metrics,
+            }
+        )
 
     tensors = buffers(variant, batch, device == "cuda")
     with Runtime() as runtime:
-        while epoch < epochs:
+        while steps < updates_per_round if updates_per_round else epoch < epochs:
             if stop():
+                if steps:
+                    save(cursor)
                 raise InterruptedError
             if [digest(Path(d) / "manifest.json") for d in directories] != config["manifests"]:
                 raise ValueError("manifest replaced during training")
             with runtime.policy_dataset(
-                directories, variant, seed=(seed + epoch) & 0xFFFFFFFF, cursor=cursor
+                directories,
+                variant,
+                seed=(seed + epoch) & 0xFFFFFFFF,
+                cursor=cursor,
+                capacity=replay_capacity,
+                shuffle_rows=shuffle_rows,
             ) as source:
                 net.train()
                 while n := source.read_into(*tensors):
                     x, mask, pi, z, known = (t[:n].to(device) for t in tensors)
+                    if policy_weight == 0 and not known.any():
+                        if stop():
+                            save(source.cursor())
+                            raise InterruptedError
+                        continue
+                    rate = optimizer.learning_rate(optim, config, steps)
                     optim.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device, enabled=mixed):
                         logits, pred = net(x)
-                    error = loss((logits.float(), pred.float()), mask, pi, z, known)
+                    error = loss(
+                        (logits.float(), pred.float()),
+                        mask,
+                        pi,
+                        z,
+                        known,
+                        policy_weight=policy_weight,
+                        value_weight=value_weight,
+                    )
                     number = error.item()
                     if not math.isfinite(number):
                         raise ValueError("non-finite policy loss")
                     scaler.scale(error).backward()
+                    if grad_clip:
+                        scaler.unscale_(optim)
+                        torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
+                    old_scale = scaler.get_scale()
                     scaler.step(optim)
                     scaler.update()
+                    if mixed and scaler.get_scale() < old_scale:
+                        # A skipped AMP step must not consume the requested update budget.
+                        if stop():
+                            save(source.cursor())
+                            raise InterruptedError
+                        continue
                     steps += 1
                     seen += n
                     valid += int(known.sum().item())
@@ -148,6 +228,8 @@ def train(
                         "epoch": epoch + 1,
                         "loss": running / seen,
                         "steps": steps,
+                        "lr": rate,
+                        "update_target": updates_per_round,
                         "seen": seen,
                         "value_rows": valid,
                         "device": device,
@@ -155,16 +237,25 @@ def train(
                     }
                     progress(**metrics)
                     halt = stop()
-                    if halt or steps % save_every == 0:
+                    complete = steps == updates_per_round
+                    if halt or complete or (save_every and steps % save_every == 0):
                         save(source.cursor())
                     if halt:
                         raise InterruptedError
+                    if complete:
+                        return net.cpu().eval(), metrics
             if not seen:
-                raise ValueError("empty policy dataset")
-            scheduler.step()
+                if policy_weight == 0:
+                    raise ValueError("仅训练价值时需要有胜负或和棋标签的局面")
+                raise ValueError("empty policy dataset or no successful updates")
+            if steps >= warmup_steps:
+                scheduler.step()
             epoch += 1
             seen = valid = 0
             running = 0.0
             cursor = None
-            save(None)
+            if (not updates_per_round and epoch == epochs) or (
+                save_epochs and epoch % save_epochs == 0
+            ):
+                save(None)
     return net.cpu().eval(), metrics

@@ -1,0 +1,258 @@
+"""Shared, typed training options for CLI, Serpens forms and resumable jobs."""
+
+import math
+
+TRAIN = ("nnue", "policy", "rounds")
+PLAY = ("generate", "rounds")
+POLICY = ("policy", "rounds")
+TREE = ("generate", "policy", "rounds")
+ALL = ("nnue", "generate", "policy", "rounds")
+FIELDS = {}
+
+
+def group(title, modes, *specs):
+    for name, label, default, *bounds in specs:
+        entry = {"group": title, "modes": modes, "label": label, "default": default}
+        if bounds:
+            entry.update(min=bounds[0], max=bounds[1], integer=type(default) is int)
+        FIELDS[name] = entry
+
+
+group(
+    "基本参数",
+    PLAY,
+    ("rounds", "自博弈轮数", 2, 1, 9999),
+    ("games", "每轮局数", 4, 1, 100000),
+    ("plies", "每局最大半回合数", 160, 1, 2048),
+    ("simulations", "每步模拟数", 64, 1, 10000000),
+    ("bootstrap", "允许无权重引导", False),
+)
+group("基本参数", TRAIN, ("epochs", "训练遍数", 1, 1, 10000))
+group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
+group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", False))
+group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
+
+group(
+    "更新与回放",
+    POLICY,
+    ("updates_per_round", "每轮更新次数 · 0 按遍", 0, 0, 10000000),
+    ("shuffle_rows", "打乱窗口 · 局面", 512, 1, 16384),
+)
+group(
+    "更新与回放",
+    ("rounds",),
+    ("replay_capacity", "回放容量 · 局面，0 不限", 0, 0, 1000000000),
+    ("replay_rounds", "保留最近轮数 · 0 不限", 2, 0, 9999),
+    ("warmup_samples", "回放预热 · 最少局面数", 0, 0, 1000000000),
+)
+
+group(
+    "优化器",
+    TRAIN,
+    ("batch", "训练批大小", 32, 1, 1024),
+    ("lr", "目标学习率", 0.001, 1e-10, 10.0),
+    ("warmup_steps", "学习率预热更新次数", 0, 0, 10000000),
+    ("weight_decay", "权重衰减", 0.01, 0.0, 1.0),
+    ("grad_clip", "梯度范数上限 · 0 关闭", 0.0, 0.0, 10000.0),
+    ("adam_beta1", "AdamW β₁", 0.9, 0.0, 0.99999999),
+    ("adam_beta2", "AdamW β₂", 0.999, 0.0, 0.99999999),
+    ("adam_eps", "AdamW ε", 1e-8, 1e-12, 1.0),
+    ("train_threads", "PyTorch CPU 线程", 2, 1, 64),
+)
+group(
+    "优化器",
+    POLICY,
+    ("lr_decay", "每遍学习率倍率", 0.96, 0.0001, 1.0),
+    ("policy_weight", "策略损失权重", 1.0, 0.0, 100.0),
+    ("value_weight", "价值损失权重", 1.0, 0.0, 100.0),
+)
+group(
+    "检查点",
+    TRAIN,
+    ("save_every", "每隔多少次更新保存 · 0 关闭", 100, 0, 10000000),
+    ("save_epochs", "每隔多少遍保存 · 0 关闭", 1, 0, 10000),
+    ("keep_checkpoints", "保留检查点总数", 3, 1, 1000),
+)
+
+group(
+    "NNUE 标注",
+    ("nnue",),
+    ("depth", "教师搜索深度 · 0 仅用胜负", 2, 0, 64),
+    ("valid", "验证集比例", 0.1, 0.0, 0.999999),
+    ("beta", "教师分占比", 0.7, 0.0, 1.0),
+    ("use_teacher", "用当前选用的 NNUE 标注", False),
+)
+
+group("并行与批推理", ALL, ("seed", "随机种子", 42, 0, 2147483647))
+group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索线程总数", 4, 1, 32))
+group(
+    "并行与批推理",
+    PLAY,
+    ("active", "并发局数", 2, 1, 32),
+    ("workers_per_tree", "每树线程 · 0 自动分配", 0, 0, 32),
+    ("write_queue", "待写入队列 · 局", 4, 1, 256),
+)
+group(
+    "并行与批推理",
+    TREE,
+    ("inference_batch", "批推理上限 · 0 自动", 0, 0, 128),
+    ("batch_us", "组批等待 · 微秒", 500, 0, 100000),
+    ("queue_size", "推理队列容量", 64, 1, 4096),
+)
+group(
+    "MCTS 搜索",
+    TREE,
+    ("cpuct", "PUCT 探索系数", 1.5, 0.0, 100.0),
+    ("tree_mb", "单树内存上限 · MiB", 128, 1, 4096),
+    ("virtual_visits", "计入虚访问", True),
+    ("virtual_loss", "虚损失强度", 1.0, 0.0, 100.0),
+)
+group(
+    "MCTS 搜索",
+    PLAY,
+    ("noise", "根噪声占比 ε", 0.25, 0.0, 1.0),
+    ("alpha", "Dirichlet α", 0.3, 0.01, 100.0),
+    ("temperature", "采样温度 τ", 1.0, 0.0, 10.0),
+    ("temperature_plies", "温度采样半回合数", 20, 0, 2048),
+)
+
+group(
+    "B 战术融合",
+    TREE,
+    ("ab_nodes", "每步 AB 总节点 · 0 关闭", 100000, 0, 1000000000),
+    ("leaf_nodes", "单次叶搜索节点", 512, 1, 10000000),
+    ("leaf_depth", "叶搜索深度", 2, 1, 32),
+    ("leaf_mix", "AB 估值占比", 0.35, 0.0, 1.0),
+    ("disagreement", "估值分歧阈值", 0.35, 0.0, 2.0),
+    ("on_check", "被将时触发", True),
+    ("on_capture", "吃子或升变时触发", True),
+    ("on_threat", "可将军时触发", True),
+    ("on_disagreement", "估值分歧时触发", True),
+)
+group(
+    "Alpha-Beta 搜索",
+    ALL,
+    ("tt", "置换表", True),
+    ("tt_entries", "每线程置换表条目数", 65536, 1, 4194304),
+    ("ordering", "走法排序", True),
+    ("pvs", "主变化搜索 PVS", True),
+    ("quiescence", "静态搜索", True),
+    ("q_depth", "静态搜索深度", 8, 1, 64),
+    ("lmr", "后期着法减深 LMR", True),
+    ("lmr_depth", "LMR 最小深度", 3, 2, 64),
+    ("lmr_after", "LMR 跳过前几着", 3, 1, 256),
+    ("lmr_reduction", "LMR 额外减深", 1, 1, 32),
+)
+group(
+    "D 根节点复核",
+    POLICY,
+    ("eval_verify", "评测时启用 D 复核", False),
+    ("verify_depth", "复核搜索深度", 4, 1, 32),
+    ("verify_top", "候选着法数", 3, 2, 32),
+    ("verify_reserve", "预留预算占比", 0.25, 0.0, 0.95),
+    ("verify_margin", "复核领先阈值", 0.25, 0.0, 2.0),
+)
+group(
+    "评测与晋级",
+    POLICY,
+    ("pairs", "评测开局对数", 1, 1, 400),
+    ("eval_ms", "每步毫秒", 50, 10, 60000),
+    ("eval_plies", "每局半回合上限", 160, 1, 2048),
+    ("eval_threads", "评测搜索线程", 1, 1, 32),
+    ("eval_simulations", "评测每步模拟上限", 1000000, 1, 10000000),
+    ("tactical_simulations", "战术题模拟数", 96, 1, 10000000),
+    ("auto_promote", "允许合格版本自动晋级", True),
+    ("min_pairs", "晋级最低对数", 100, 100, 400),
+    ("min_score", "置信区间下界须超过", 0.5, 0.5, 1.0),
+)
+
+AB_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "Alpha-Beta 搜索")
+OPTIMIZER = (
+    "lr",
+    "batch",
+    "epochs",
+    "device",
+    "seed",
+    "save_every",
+    "save_epochs",
+    "keep_checkpoints",
+    "warmup_steps",
+    "weight_decay",
+    "grad_clip",
+    "adam_beta1",
+    "adam_beta2",
+    "adam_eps",
+)
+
+
+def defaults(kind):
+    values = {k: f["default"] for k, f in FIELDS.items()}
+    if kind == "nnue":
+        values["lr"] = 0.003
+    if kind == "generate":
+        values["rounds"] = 1
+    return values
+
+
+def normalize(kind, options):
+    cfg = defaults(kind)
+    cfg.update(device="auto", candidate=None, replay=None, dataset=None, starts=["startpos"])
+    extra = options.keys() - cfg.keys()
+    if extra:
+        raise ValueError("未知参数 " + ", ".join(sorted(extra)))
+    cfg.update(options)
+    for k, f in FIELDS.items():
+        val = cfg[k]
+        if "min" not in f:
+            if type(val) is not bool:
+                raise ValueError(f["label"] + " 必须为开关")
+        elif (
+            (type(val) is not int if f["integer"] else type(val) not in (int, float))
+            or not f["min"] <= val <= f["max"]
+            or not math.isfinite(val)
+        ):
+            raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
+    if cfg["device"] not in ("auto", "cpu", "cuda"):
+        raise ValueError("设备无效")
+    if kind in PLAY:
+        if cfg["active"] > min(cfg["threads"], cfg["games"]):
+            raise ValueError("并发局数不能超过线程数或每轮局数")
+        if cfg["active"] * cfg["workers_per_tree"] > cfg["threads"]:
+            raise ValueError("并发局数 × 每树线程不能超过搜索线程总数")
+        starts = cfg["starts"]
+        if (
+            not isinstance(starts, list)
+            or not 1 <= len(starts) <= 1024
+            or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in starts)
+        ):
+            raise ValueError("起始局面需要 1–1024 条 FEN")
+    if kind == "rounds":
+        window = cfg["replay_rounds"] or cfg["rounds"]
+        cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])
+        if cfg["warmup_samples"] > min(cap, cfg["replay_capacity"] or cap):
+            raise ValueError("回放预热数量超过当前容量或轮数可产生的最大局面数")
+    if kind in POLICY and not (cfg["value_weight"] or cfg["policy_weight"]):
+        raise ValueError("策略和价值损失权重不能同时为零")
+    return cfg
+
+
+def search(cfg, *, evaluation=False):
+    leaf = {
+        k: cfg[k]
+        for k in ("disagreement", "on_check", "on_capture", "on_threat", "on_disagreement")
+    }
+    leaf.update(depth=cfg["leaf_depth"], mix=cfg["leaf_mix"], nodes=cfg["leaf_nodes"])
+    fusion = {"leaf": leaf}
+    if evaluation and cfg["eval_verify"]:
+        fusion["final"] = {
+            "strategy": "root_verify",
+            "depth": cfg["verify_depth"],
+            "top_k": cfg["verify_top"],
+            "reserve": cfg["verify_reserve"],
+            "margin": cfg["verify_margin"],
+        }
+    return {
+        **{k: cfg[k] for k in AB_KEYS + ("cpuct", "ab_nodes", "tree_mb", "seed")},
+        "fusion": fusion,
+        "parallel": {"virtual_visits": cfg["virtual_visits"], "virtual_loss": cfg["virtual_loss"]},
+    }

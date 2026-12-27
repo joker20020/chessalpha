@@ -9,7 +9,7 @@ from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 6
+ABI_VERSION = 7
 BUFFER_SMALL = 1
 
 
@@ -224,13 +224,19 @@ class Runtime(_Resource):
                 kind="selfplay",
             )
 
-    def policy_dataset(self, directories, variant, *, seed=0, cursor=None):
+    def policy_dataset(
+        self, directories, variant, *, seed=0, cursor=None, capacity=0, shuffle_rows=512
+    ):
         cfg = {
             "schema": 1,
             "paths": [os.fspath(d) for d in directories],
             "variant": variant,
             "seed": seed,
         }
+        if capacity:
+            cfg["capacity"] = capacity
+        if shuffle_rows != 512:
+            cfg["shuffle_rows"] = shuffle_rows
         if cursor is not None:
             cfg["cursor"] = cursor
         return Dataset(self, cfg)

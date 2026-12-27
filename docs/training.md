@@ -1,6 +1,6 @@
 # 模型、样本与自博弈训练
 
-返回[总体架构](architecture.md) · 查看[搜索设计](search.md) · [运行 M5 与查看实测数据](m5-validation.md)
+返回[总体架构](architecture.md) · 查看[搜索设计](search.md) · [运行 M5 与查看实测数据](m5-validation.md) · [自定义参数、回放窗口及检查点](training-parameters.md)
 
 ## 1. 模型生命周期
 

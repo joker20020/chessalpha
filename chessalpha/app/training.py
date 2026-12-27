@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
-from ..training import corpus, league, registry
+from ..training import corpus, league, registry, settings
 
 
 class Trainer:
@@ -111,6 +111,11 @@ class Trainer:
 
     def dispatch(self, action, params):
         home = registry.namespace(self.root, params["variant"])
+        if action == "parameters":
+            return {
+                "fields": settings.FIELDS,
+                "defaults": {k: settings.defaults(k) for k in settings.ALL},
+            }
         if action in ("begin", "chunk", "finish"):
             return self.transfer(home, action, params)
         if action == "endings":

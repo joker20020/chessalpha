@@ -284,13 +284,16 @@ int32_t CA_CALL ca_dataset_open(ca_runtime* r,const char* raw,ca_dataset** out) 
         require(out,"null dataset output");
         *out=nullptr;
         require(r,"null runtime");
-        auto j=parse(raw,{"path","variant","split","seed","beta","cursor","paths"});
+        auto j=parse(raw,{"path","variant","split","seed","beta","cursor","paths","capacity","shuffle_rows"});
         require(j.at("seed").is_number_unsigned() && j.at("seed")<=UINT32_MAX,"invalid seed");
         if (j.contains("paths")) {
             require(!j.contains("path") && !j.contains("split") && !j.contains("beta"),"mixed dataset options");
             *out=new ca_dataset{r,ca::replay::Reader(j)};
         }
-        else *out=new ca_dataset{r,ca::Dataset(j)};
+        else {
+            require(!j.contains("capacity") && !j.contains("shuffle_rows"),"unexpected policy options");
+            *out=new ca_dataset{r,ca::Dataset(j)};
+        }
         ++r->datasets;
     });
 }
@@ -344,9 +347,10 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         }
         require(g->parent==r,"invalid game owner");
         auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
-                          "tt","ordering","pvs","lmr","quiescence","moves","profile","bootstrap",
+                          "tt","ordering","pvs","lmr","quiescence","moves","tt_entries","q_depth",
+                          "lmr_depth","lmr_after","lmr_reduction","profile","bootstrap",
                           "simulations","limits","ab_nodes","tree_mb","parallel","virtual_loss",
-                          "fusion","exploration","seed","cpuct","temperature","alpha","noise"});
+                          "fusion","exploration","seed","cpuct","temperature","temperature_plies","alpha","noise"});
         bool annotate=j.at("kind")=="annotate";
         require(annotate ? j.at("moves").is_array() && !j.contains("time_ms") && !j.contains("nodes")
                          : !j.contains("moves"),"invalid annotation options");
@@ -356,20 +360,15 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         require((annotate && ab) || j.at("kind")=="search","invalid job kind");
         if (ab) {
             for (auto name:{"profile","bootstrap","simulations","limits","ab_nodes","tree_mb","parallel",
-                            "virtual_loss","fusion","exploration","seed","cpuct","temperature","alpha","noise"})
+                            "virtual_loss","fusion","exploration","seed","cpuct","temperature","temperature_plies","alpha","noise"})
                 require(!j.contains(name),"unexpected MCTS option for AB");
         } else require(!j.contains("nodes"),"use ab_nodes for hybrid");
-        ca::Options opt;
+        auto opt=ca::mcts::alpha_beta(j);
         int max=r->scheduler.capacity();
         opt.threads=limit(j,"threads",max,1,max);
         opt.depth=limit(j,"depth",4,annotate?0:1,64);
         opt.time_ms=limit(j,"time_ms",0,0,3600000);
         opt.max_nodes=limit(j,"nodes",0,0,2000000000);
-        opt.tt=j.value("tt",true);
-        opt.pvs=j.value("pvs",true);
-        opt.ordering=j.value("ordering",true);
-        opt.lmr=j.value("lmr",true);
-        opt.quiescence=j.value("quiescence",true);
         auto task=std::make_shared<ca::Task>(fork_board(g->board),opt,j.value("request_id",""));
         if (!ab) {
             auto plan=ca::mcts::Config::parse(j,max,bool(policy));

@@ -57,7 +57,8 @@ struct Generation {
         keys(j,"selfplay",{"schema","kind","request_id","output","variant","games","max_plies",
             "starts","rules","write_queue","parallel","mode","profile","bootstrap","limits","fusion","seed",
             "simulations","threads","ab_nodes","cpuct","temperature","alpha","noise","virtual_loss",
-            "tree_mb","exploration"});
+            "tree_mb","exploration","temperature_plies","tt","pvs","lmr","ordering","quiescence",
+            "tt_entries","q_depth","lmr_depth","lmr_after","lmr_reduction"});
         require(!dir.empty() && !j.at("request_id").get<std::string>().empty(),"request_id or output");
         xq=j.at("variant")=="xiangqi";
         require(xq || j.at("variant")=="chess","variant");
@@ -129,7 +130,7 @@ class Producer {
         auto cfg=gen.cfg;
         cfg.seed=seed;
         cfg.plan["seed"]=seed;
-        Options opt;
+        Options opt=cfg.search;
         opt.threads=cfg.threads;
         auto task=std::make_shared<Task>(std::visit([](auto& p)->Board{return p.fork();},board),opt,parent.id);
         task->progress=std::make_unique<mcts::Progress>(cfg,gen.service);

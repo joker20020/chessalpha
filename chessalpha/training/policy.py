@@ -53,7 +53,7 @@ class PolicyValue(nn.Module):
         return self.policy(shared), self.value(shared)
 
 
-def loss(outputs, mask, policy, value, value_valid):
+def loss(outputs, mask, policy, value, value_valid, *, policy_weight=1.0, value_weight=1.0):
     logits, pred = outputs
     mask = mask.bool()
     if (
@@ -66,7 +66,9 @@ def loss(outputs, mask, policy, value, value_valid):
     log_prob = logits.masked_fill(~mask, -torch.inf).log_softmax(dim=1).masked_fill(~mask, 0)
     valid = value_valid.bool().flatten()
     error = (pred.flatten()[valid] - value.flatten()[valid]).square()
-    return -(policy * log_prob).sum(1).mean() + error.sum() / max(1, error.numel())
+    return -policy_weight * (policy * log_prob).sum(1).mean() + value_weight * error.sum() / max(
+        1, error.numel()
+    )
 
 
 @torch.no_grad()

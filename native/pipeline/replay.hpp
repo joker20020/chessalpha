@@ -151,10 +151,10 @@ void supervised(const File& file,const Json& info,std::vector<Row>& rows) {
 }
 
 class Reader {
-    struct Item { File path; Json info; std::shared_ptr<const Json> meta; };
+    struct Item { File path; Json info; std::shared_ptr<const Json> meta; size_t skip=0; };
     std::vector<Item> items;
     std::vector<Row> cache;
-    size_t position=0,offset=0,consumed=0;
+    size_t position=0,offset=0,consumed=0,shuffle_rows=512;
     bool xq;
     std::mt19937 rng;
     Json signature;
@@ -171,18 +171,22 @@ class Reader {
         if (offset<cache.size()) return true;
         cache.clear();
         offset=0;
-        while (position<items.size() && cache.size()<512) {
+        while (position<items.size() && cache.size()<shuffle_rows) {
             const auto& item=items[position++];
+            const auto before=cache.size();
             if (item.meta->value("source","")=="record-v1") {
                 if (xq) supervised<Xiangqi>(item.path,item.info,cache);
                 else supervised<Chess>(item.path,item.info,cache);
-                continue;
+            } else {
+                auto data=bytes(item.path);
+                auto game=unpack(data);
+                check(entry(game,data)==item.info);
+                if (xq) decode<Xiangqi>(game,*item.meta,&cache);
+                else decode<Chess>(game,*item.meta,&cache);
             }
-            auto data=bytes(item.path);
-            auto game=unpack(data);
-            check(entry(game,data)==item.info);
-            if (xq) decode<Xiangqi>(game,*item.meta,&cache);
-            else decode<Chess>(game,*item.meta,&cache);
+            // Replay the full boundary game for rule and feature history, then
+            // discard only the old positions outside the FIFO window.
+            if (item.skip) cache.erase(cache.begin()+before,cache.begin()+before+item.skip);
         }
         shuffle(cache);
         return !cache.empty();
@@ -193,6 +197,7 @@ public:
         check(paths.is_array() && !paths.empty() && (xq || cfg.at("variant")=="chess"));
         std::unordered_set<std::string> ids;
         signature={{"schema",1},{"seed",cfg.at("seed")},{"variant",cfg.at("variant")},{"manifests",Json::array()}};
+        size_t total=0;
         for (auto& path:paths) {
             auto dir=nnue::utf8_path(path.get<std::string>());
             auto raw=bytes(dir/"manifest.json");
@@ -213,9 +218,30 @@ public:
                 auto file=meta->value("source","")=="record-v1"?dir/"games.jsonl":shard(dir,info.at("index").get<int>());
                 items.push_back({file,info,meta});
             }
+            total+=rows;
             check(manifest.at("rows")==rows && manifest.at("truncated")==truncated);
         }
         check(!items.empty());
+        if (cfg.contains("shuffle_rows")) {
+            check(cfg.at("shuffle_rows").is_number_unsigned() && cfg.at("shuffle_rows")>=1 &&
+                  cfg.at("shuffle_rows")<=16384);
+            shuffle_rows=cfg.at("shuffle_rows").get<size_t>();
+            signature["shuffle_rows"]=shuffle_rows;
+        }
+        if (cfg.contains("capacity")) {
+            check(cfg.at("capacity").is_number_unsigned());
+            size_t cap=cfg.at("capacity").get<size_t>();
+            signature["capacity"]=cap;
+            if (cap && cap<total) {
+                auto first=items.begin();
+                while (total-first->info.at("rows").get<size_t>()>=cap) {
+                    total-=first->info.at("rows").get<size_t>();
+                    ++first;
+                }
+                first->skip=total-cap;
+                items.erase(items.begin(),first);
+            }
+        }
         shuffle(items);
         if (cfg.contains("cursor")) {
             auto current=cfg.at("cursor");

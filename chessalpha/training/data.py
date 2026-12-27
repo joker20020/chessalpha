@@ -96,6 +96,7 @@ def prepare(
     teacher=None,
     stop=lambda: False,
     progress=lambda **event: None,
+    search_options=None,
 ):
     if (
         not 0 <= valid < 1
@@ -152,6 +153,7 @@ def prepare(
             "teacher": snap["model_id"] if depth else None,
             "depth": depth,
             "threads": threads,
+            "search": search_options or {},
             "games": [],
             "rows": {"train": 0, "valid": 0},
         }
@@ -165,7 +167,7 @@ def prepare(
                 split = "train" if i < len(order) - nvalid else "valid"
                 with (
                     runtime.game(variant, start=record["start"]) as game,
-                    game.annotate(record["moves"], depth=depth) as job,
+                    game.annotate(record["moves"], depth=depth, **(search_options or {})) as job,
                 ):
                     while not job.wait(200):
                         if stop():

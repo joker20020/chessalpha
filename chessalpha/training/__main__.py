@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from . import settings
 from .data import prepare
 
 
@@ -38,13 +39,42 @@ def main():
     fit.add_argument(
         "--save-epochs", type=int, default=1, help="save every N epochs and at completion"
     )
+    for key in settings.AB_KEYS:
+        spec = settings.FIELDS[key]
+        flag = "--" + key.replace("_", "-")
+        if "min" in spec:
+            data.add_argument(flag, type=int, default=spec["default"], help=spec["label"])
+        else:
+            data.add_argument(
+                flag,
+                action=argparse.BooleanOptionalAction,
+                default=spec["default"],
+                help=spec["label"],
+            )
+    for key in (
+        "keep_checkpoints",
+        "warmup_steps",
+        "weight_decay",
+        "grad_clip",
+        "adam_beta1",
+        "adam_beta2",
+        "adam_eps",
+    ):
+        spec = settings.FIELDS[key]
+        fit.add_argument(
+            "--" + key.replace("_", "-"),
+            type=int if spec["integer"] else float,
+            default=spec["default"],
+            help=spec["label"],
+        )
     out.add_argument("checkpoint", type=Path)
     out.add_argument("output", type=Path)
     args = vars(cli.parse_args())
     mode = args.pop("command")
     try:
         if mode == "prepare":
-            summary = prepare(**args)
+            search_options = {k: args.pop(k) for k in settings.AB_KEYS}
+            summary = prepare(**args, search_options=search_options)
             summary["games"] = len(summary["games"])
             report(summary)
         else:

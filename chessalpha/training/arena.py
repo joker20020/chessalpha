@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 
 from ..bindings import Runtime
+from . import settings
 from .registry import models, read, verify, write
 
 TACTICS = {
@@ -11,13 +12,16 @@ TACTICS = {
 }
 
 
-def engine(home, selection, threads=1):
+def engine(home, selection, threads=1, config=None):
+    config = config or settings.defaults("policy")
     paths = models(home, selection)
     return Runtime(
         threads=threads,
         models={home.name: paths["nnue"]} if "nnue" in paths else {},
         policies={home.name: paths["policy"]} if "policy" in paths else {},
-        batch_size=min(threads, 8),
+        batch_size=config["inference_batch"] or min(threads, 8),
+        batch_us=config["batch_us"],
+        queue_size=config["queue_size"],
     )
 
 
@@ -46,7 +50,7 @@ def openings(runtime, variant, count):
     return [[a, b] for _, a, b in sorted(lines)[:count]]
 
 
-def choose(game, ids, ms, stop):
+def choose(game, ids, ms, stop, config):
     if stop():
         raise InterruptedError
     with game.search(
@@ -54,8 +58,9 @@ def choose(game, ids, ms, stop):
         profile="eval",
         bootstrap=ids["policy"] == "bootstrap",
         time_ms=ms,
-        simulations=1000000 if ms else 96,
-        threads=1,
+        simulations=config["eval_simulations"] if ms else config["tactical_simulations"],
+        threads=config["eval_threads"],
+        **settings.search(config, evaluation=True),
     ) as job:
         while not job.wait(100):
             if stop():
@@ -73,13 +78,13 @@ def choose(game, ids, ms, stop):
     return report["bestmove"]
 
 
-def duel(engines, ids, variant, opening, first, ms, plies, stop):
+def duel(engines, ids, variant, opening, first, ms, plies, stop, config):
     with ExitStack() as stack:
         games = [stack.enter_context(e.game(variant, moves=opening)) for e in engines]
         moves = []
         for i in range(plies):
             side = first ^ (i % 2)
-            move = choose(games[side], ids[side], ms, stop)
+            move = choose(games[side], ids[side], ms, stop, config)
             moves.append(move)
             for game in games:
                 game.play(move)
@@ -97,7 +102,7 @@ def duel(engines, ids, variant, opening, first, ms, plies, stop):
         }
 
 
-def summarize(pairs, tactical):
+def summarize(pairs, tactical, min_pairs=100, min_score=0.5):
     import numpy as np
 
     games = [g for pair in pairs for g in pair["games"]]
@@ -116,8 +121,8 @@ def summarize(pairs, tactical):
         "score": float(samples.mean()),
         "ci": [lower, upper],
         "tactical": tactical,
-        "eligible": len(pairs) >= 100
-        and lower > 0.5
+        "eligible": len(pairs) >= min_pairs
+        and lower > min_score
         and not truncated
         and tactical[1] >= tactical[0],
     }
@@ -128,11 +133,20 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
     entries = [baseline, {**baseline, "policy": candidate}]
     ids = [identity(home, s) for s in entries]
     with ExitStack() as stack:
-        engines = [stack.enter_context(engine(home, s)) for s in entries]
+        # Each side owns a runtime and only one tree. Waiting for a larger
+        # batch than its worker count can consume an entire short move clock.
+        evaluation = {
+            **config,
+            "inference_batch": min(config["inference_batch"] or 8, config["eval_threads"]),
+        }
+        engines = [
+            stack.enter_context(engine(home, s, config["eval_threads"], evaluation))
+            for s in entries
+        ]
         tactical = []
         for runtime, model in zip(engines, ids):
             with runtime.game(variant, start=TACTICS[variant]) as game:
-                game.play(choose(game, model, 0, stop))
+                game.play(choose(game, model, 0, stop, config))
                 tactical.append(int(game.snapshot()["result"] == "1-0"))
         starts = openings(engines[0], variant, config["pairs"])
         spec = {
@@ -141,16 +155,23 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
             "plies": config["eval_plies"],
             "openings": starts,
         }
+        if config.get("parameters", 1) > 1:
+            spec.update(
+                search=settings.search(config, evaluation=True),
+                threads=config["eval_threads"],
+                simulations=config["eval_simulations"],
+                tactical_simulations=config["tactical_simulations"],
+            )
         log = read(path, {"spec": spec, "pairs": []})
         if log["spec"] != spec:
             raise ValueError("arena configuration changed")
         pairs = log["pairs"]
         for opening in starts[len(pairs) :]:
             games = [
-                duel(engines, ids, variant, opening, f, spec["ms"], spec["plies"], stop)
+                duel(engines, ids, variant, opening, f, spec["ms"], spec["plies"], stop, config)
                 for f in (1, 0)
             ]
             pairs.append({"opening": opening, "games": games})
             write(path, log)
             progress(pairs_done=len(pairs))
-    return summarize(pairs, tactical)
+    return summarize(pairs, tactical, config["min_pairs"], config["min_score"])

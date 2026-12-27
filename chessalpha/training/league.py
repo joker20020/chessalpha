@@ -4,16 +4,18 @@ import argparse
 import gc
 import re
 import time
+from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
-from . import arena, corpus
+from . import arena, corpus, settings
 from .data import atomic_output, prepare
 from .registry import (
     FILES,
     current,
     digest,
     exclusive,
+    models,
     namespace,
     read,
     select,
@@ -22,24 +24,6 @@ from .registry import (
     write,
 )
 
-LIMITS = {
-    "rounds": (2, 1, 9999),
-    "games": (4, 1, 100000),
-    "active": (2, 1, 32),
-    "threads": (4, 1, 32),
-    "plies": (160, 1, 2048),
-    "simulations": (64, 1, 1000000),
-    "ab_nodes": (100000, 0, 100000000),
-    "batch": (32, 1, 1024),
-    "epochs": (1, 1, 10000),
-    "seed": (42, 0, 2147483647),
-    "pairs": (1, 1, 400),
-    "eval_ms": (50, 10, 60000),
-    "eval_plies": (160, 1, 2048),
-    "depth": (2, 0, 32),
-    "limit": (0, 0, 200000),
-}
-FLAGS = ("bootstrap", "follow_candidate", "amp")
 KINDS = ("generate", "policy", "rounds", "nnue", "import")
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,19 +41,20 @@ def replay_dir(home, key):
 
 
 def create(home, kind, *, source=None, **options):
-    cfg = {k: v[0] for k, v in LIMITS.items()}
-    cfg.update({k: False for k in FLAGS}, device="auto", candidate=None, replay=None, dataset=None)
-    if kind not in KINDS or options.keys() - cfg.keys():
-        raise ValueError("训练参数无效")
-    cfg.update(options)
-    for k, (_, lo, hi) in LIMITS.items():
-        if type(cfg[k]) is not int or not lo <= cfg[k] <= hi:
-            raise ValueError(f"{k} 范围为 {lo}–{hi}")
-    if any(type(cfg[k]) is not bool for k in FLAGS) or cfg["device"] not in ("auto", "cpu", "cuda"):
-        raise ValueError("训练配置错误")
-    if kind in ("rounds", "generate") and cfg["active"] > min(cfg["threads"], cfg["games"]):
-        raise ValueError("并发局数不能超过线程数或总局数")
+    if kind not in KINDS:
+        raise ValueError("训练任务类型无效")
+    cfg = settings.normalize(kind, options)
+    if kind in settings.PLAY and cfg["starts"] != ["startpos"]:
+        from ..bindings import Runtime
+
+        with Runtime() as rt:
+            for start in cfg["starts"]:
+                with rt.game(home.name, start=start) as game:
+                    if game.snapshot()["result"] != "*":
+                        raise ValueError("自博弈起始局面不能是终局")
     baseline = current(home)["selected"]
+    if kind == "nnue" and cfg["use_teacher"] and not baseline["nnue"]:
+        raise ValueError("请先选用 NNUE 教师模型")
     if cfg["candidate"]:
         verify(home, cfg["candidate"], "policy")
     if kind in ("rounds", "generate") and not (
@@ -97,13 +82,13 @@ def create(home, kind, *, source=None, **options):
         replay_dir(home, cfg["replay"])
     if kind == "nnue":
         cfg["source"] = str(Path(source or ROOT / "examples" / (home.name + ".jsonl")).resolve())
-    if kind != "rounds":
+    if kind not in settings.PLAY:
         cfg["rounds"] = 1
     uid = uuid4().hex
     folder = job_dir(home, uid)
     write(
         folder / "config.json",
-        dict(cfg, schema=1, baseline=baseline, uid=uid, variant=home.name, kind=kind),
+        dict(cfg, schema=1, parameters=2, baseline=baseline, uid=uid, variant=home.name, kind=kind),
     )
     write(
         folder / "status.json", {"uid": uid, "kind": kind, "state": "queued", "variant": home.name}
@@ -114,6 +99,23 @@ def create(home, kind, *, source=None, **options):
 def generate(home, folder, selection, key, cfg, progress, stop):
     expected = arena.identity(home, selection)
     active = cfg["active"]
+    search = settings.search(cfg)
+    search["parallel"].update(
+        active_games=active, workers_per_tree=cfg["workers_per_tree"] or cfg["threads"] // active
+    )
+    search.update(
+        {
+            k: cfg[k]
+            for k in ("temperature", "temperature_plies", "alpha", "noise", "write_queue", "starts")
+        }
+    )
+    if cfg.get("parameters", 1) == 1:
+        # Preserve exact frozen manifests from before the new parameter schema.
+        search = {
+            "ab_nodes": cfg["ab_nodes"],
+            "seed": cfg["seed"],
+            "parallel": {"active_games": active, "workers_per_tree": cfg["threads"] // active},
+        }
     progress(
         phase="generate",
         policy_id=expected["policy"],
@@ -123,7 +125,7 @@ def generate(home, folder, selection, key, cfg, progress, stop):
         rows=0,
     )
     with (
-        arena.engine(home, selection, cfg["threads"]) as runtime,
+        arena.engine(home, selection, cfg["threads"], cfg) as runtime,
         runtime.selfplay(
             home.name,
             folder,
@@ -132,9 +134,7 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             max_plies=cfg["plies"],
             bootstrap=not selection["policy"],
             simulations=cfg["simulations"],
-            ab_nodes=cfg["ab_nodes"],
-            parallel={"active_games": active, "workers_per_tree": cfg["threads"] // active},
-            seed=cfg["seed"],
+            **search,
         ) as job,
     ):
         while not job.wait(250):
@@ -192,7 +192,8 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
     if stop():
         raise InterruptedError
     checkpoint = folder / "train.pt"
-    options = {k: cfg[k] for k in ("device", "epochs", "seed", "batch")}
+    options = {k: cfg[k] for k in settings.OPTIMIZER}
+    options.update(threads=cfg["train_threads"], history_root=folder.parent)
     progress(phase="train")
     if kind == "nnue":
         from . import nnue
@@ -204,11 +205,18 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         )
         if not shard.exists():
             progress(phase="annotate")
+            teacher = None
+            if cfg["use_teacher"]:
+                teacher = models(home, selection)["nnue"]
             prepare(
                 cfg["source"],
                 shard,
                 home.name,
                 depth=cfg["depth"],
+                valid=cfg["valid"],
+                teacher=teacher,
+                seed=cfg["seed"] if cfg.get("parameters") == 2 else 42,
+                search_options={k: cfg[k] for k in settings.AB_KEYS},
                 threads=cfg["threads"],
                 stop=stop,
                 progress=progress,
@@ -220,7 +228,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             checkpoint,
             **options,
             resume=checkpoint.exists(),
-            save_every=100,
+            beta=cfg["beta"],
             progress=lambda m: progress(**m, loss=m["train_loss"]),
             stop=stop,
         )
@@ -241,6 +249,12 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             **options,
             initial=initial,
             amp=cfg["amp"],
+            updates_per_round=cfg["updates_per_round"],
+            shuffle_rows=cfg["shuffle_rows"],
+            replay_capacity=cfg["replay_capacity"] if cfg["kind"] == "rounds" else 0,
+            lr_decay=cfg["lr_decay"],
+            policy_weight=cfg["policy_weight"],
+            value_weight=cfg["value_weight"],
             progress=progress,
             stop=stop,
         )
@@ -267,12 +281,35 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
     return info
 
 
+class ReplayWindow:
+    """Keep whole source paths. Native replay slices the oldest retained game."""
+
+    def __init__(self, cfg):
+        self.rounds = cfg["replay_rounds"]
+        self.capacity = cfg["replay_capacity"]
+        self.sources = deque()
+        self.total = 0
+
+    def append(self, path, rows):
+        self.sources.append((path, rows))
+        self.total += rows
+        while (self.rounds and len(self.sources) > self.rounds) or (
+            self.capacity and self.total - self.sources[0][1] >= self.capacity
+        ):
+            self.total -= self.sources.popleft()[1]
+        return min(self.total, self.capacity or self.total)
+
+    def paths(self):
+        return [path for path, _ in self.sources]
+
+
 def execute(home, uid):
     job = job_dir(home, uid)
     with exclusive(job):
         cfg = read(job / "config.json")
         if not cfg or (cfg["schema"], cfg["uid"], cfg["variant"]) != (1, uid, home.name):
             raise ValueError("任务配置不兼容")
+        cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"], **cfg}
         status = read(job / "status.json")
         stop = (job / "stop").exists
         start = time.monotonic()
@@ -285,6 +322,7 @@ def execute(home, uid):
         baseline = cfg["baseline"]
         selection = {**baseline, "policy": cfg["candidate"] or baseline["policy"]}
         replays = []
+        window = ReplayWindow(cfg)
         try:
             if cfg["kind"] == "import":
                 info = corpus.ingest(
@@ -315,10 +353,8 @@ def execute(home, uid):
                 folder = job / str(num)
                 key = f"{uid}-{num}"
                 kind = cfg["kind"]
-                if kind in ("rounds", "generate"):
-                    replays.append(folder / "replay")
-                elif kind == "policy":
-                    replays.append(dataset or replay_dir(home, cfg["replay"]))
+                if kind == "policy":
+                    replays = [dataset or replay_dir(home, cfg["replay"])]
                 result = read(folder / "result.json")
                 if result and result.get("candidate"):
                     verify(home, key, "nnue" if kind == "nnue" else "policy")
@@ -339,6 +375,12 @@ def execute(home, uid):
                         candidate=None,
                         pairs_done=0,
                         promoted=False,
+                        steps=0,
+                        lr=None,
+                        warming_up=False,
+                        seen=0,
+                        replay_rows=None,
+                        update_target=0,
                     )
                     result = {
                         "round": num,
@@ -348,17 +390,28 @@ def execute(home, uid):
                     }
                     if kind in ("rounds", "generate"):
                         result.update(
-                            generate(home, replays[-1], selection, key, cfg, progress, stop)
+                            generate(home, folder / "replay", selection, key, cfg, progress, stop)
                         )
+                    if kind == "rounds":
+                        pool = window.append(folder / "replay", result["rows"])
+                        replays = window.paths()
+                        result.update(
+                            replay_rows=pool,
+                            replay_sources=[p.parent.name for p in replays],
+                            warmup_samples=cfg["warmup_samples"],
+                            warming_up=pool < cfg["warmup_samples"],
+                        )
+                        if result["warming_up"]:
+                            write(folder / "result.json", result)
+                            progress(phase="warmup", **result)
+                            continue
                     if kind == "policy" and not dataset:
                         result.update(statistics(read(replays[0] / "manifest.json")))
                     progress(**result)
                     if stop():
                         raise InterruptedError
                     if kind != "generate":
-                        version = fit(
-                            home, folder, key, selection, replays[-2:], cfg, progress, stop
-                        )
+                        version = fit(home, folder, key, selection, replays, cfg, progress, stop)
                         result.update(
                             candidate=key, candidate_id=version["id"], **version["metrics"]
                         )
@@ -376,16 +429,22 @@ def execute(home, uid):
                         result["arena"] = score
                         if stop():
                             raise InterruptedError
-                        if score["eligible"]:
+                        if cfg["auto_promote"] and score["eligible"]:
                             result["promoted"] = select(home, key, expected=baseline) or (
                                 current(home)["selected"] == {**baseline, "policy": key}
                             )
                     write(folder / "result.json", result)
+                elif kind == "rounds":
+                    window.append(folder / "replay", result["rows"])
+                    if result.get("warming_up"):
+                        progress(phase="warmup", **result)
+                        continue
                 progress(**result)
                 if result["promoted"]:
                     baseline = {**baseline, "policy": key}
-                selection = {**baseline, "policy": key} if cfg["follow_candidate"] else baseline
-            progress(state="done", phase="complete")
+                if kind == "rounds":
+                    selection = {**baseline, "policy": key} if cfg["follow_candidate"] else baseline
+            progress(state="done", phase="warmup" if status.get("warming_up") else "complete")
         except (InterruptedError, KeyboardInterrupt):
             progress(state="cancelled")
         except Exception as e:
@@ -404,12 +463,20 @@ def main():
     parser.add_argument("--resume")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    for k, (_, lo, hi) in LIMITS.items():
-        parser.add_argument(
-            "--" + k.replace("_", "-"), type=int, default=argparse.SUPPRESS, help=f"{lo}..{hi}"
-        )
-    for k in FLAGS:
-        parser.add_argument("--" + k.replace("_", "-"), action="store_true")
+    for k, f in settings.FIELDS.items():
+        spec = {"default": argparse.SUPPRESS, "help": f["label"]}
+        if "min" in f:
+            spec.update(type=int if f["integer"] else float)
+        else:
+            spec.update(action=argparse.BooleanOptionalAction)
+        parser.add_argument("--" + k.replace("_", "-"), **spec)
+    parser.add_argument(
+        "--start",
+        dest="starts",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="repeat for additional selfplay FENs",
+    )
     for k in ("source", "candidate", "replay", "dataset"):
         parser.add_argument("--" + k)
     opts = vars(parser.parse_args())
