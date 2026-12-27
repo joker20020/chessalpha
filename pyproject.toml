@@ -1,0 +1,14 @@
+[project]
+name = "chessalpha"
+version = "0.1.0"
+description = "Native dual-variant chess engine and training studio"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "nlohmann-json>=3.11,<4",
+]

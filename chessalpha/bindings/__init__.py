@@ -1,0 +1,148 @@
+"""Typed ctypes boundary for the native ChessAlpha game API."""
+import ctypes as C
+import json
+import os
+from pathlib import Path
+from threading import RLock
+from weakref import finalize
+
+from ..build import library_path
+
+ABI_VERSION = 1
+BUFFER_SMALL = 1
+
+
+class EngineError(RuntimeError):
+    """An unexpected native operation failed."""
+
+
+class VersionError(EngineError):
+    """The library or request has an incompatible version."""
+
+
+class StateError(EngineError):
+    """The operation is unavailable in this state."""
+
+
+def load_library(path=None, *, expected=ABI_VERSION):
+    if path is None:
+        path = library_path(debug=os.environ.get("CHESSALPHA_DEBUG") == "1")
+    dll = C.CDLL(str(Path(path).resolve()))
+    handle, string = C.c_void_p, C.c_char_p
+    output = [C.POINTER(C.c_char), C.c_uint64, C.POINTER(C.c_uint64)]
+    dll.ca_abi_version.argtypes = []
+    dll.ca_abi_version.restype = C.c_uint32
+    version = dll.ca_abi_version()
+    if version != expected:
+        raise VersionError(f"ABI {version}, expected {expected}")
+    dll.ca_last_error.argtypes = []
+    dll.ca_last_error.restype = string
+    signatures = {
+        "ca_runtime_create": [string, C.POINTER(handle)],
+        "ca_runtime_destroy": [handle],
+        "ca_game_create": [handle, string, C.POINTER(handle)],
+        "ca_game_destroy": [handle],
+        "ca_game_play": [handle, string],
+        "ca_game_undo": [handle],
+        "ca_game_snapshot": [handle, *output],
+        "ca_game_perft": [handle, C.c_uint32, C.c_uint32, *output],
+    }
+    for name, args in signatures.items():
+        function = getattr(dll, name)
+        function.argtypes = args
+        function.restype = C.c_int32
+    return dll
+
+
+def _check(dll, status):
+    if status:
+        error = {-1: ValueError, -2: VersionError, -3: StateError}.get(status, EngineError)
+        raise error(dll.ca_last_error().decode("utf-8", "replace"))
+
+
+class _Resource:
+    def _own(self, dll, handle, destroy, owner=None):
+        self._dll = dll
+        self._handle = handle
+        self._lock = RLock()
+        # A game keeps its runtime alive through native destruction.
+        self._cleanup = finalize(self, _Resource._release, destroy, handle, owner)
+
+    @staticmethod
+    def _release(destroy, handle, owner):
+        destroy(handle)
+
+    def _open(self):
+        if not self._handle:
+            raise StateError("resource closed")
+        return self._handle
+
+    def close(self):
+        with self._lock:
+            if self._handle:
+                _check(self._dll, self._destroy(self._handle))
+                self._cleanup.detach()
+                self._handle = None
+
+    def __enter__(self):
+        self._open()
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class Runtime(_Resource):
+    def __init__(self, library=None):
+        dll = load_library(library)
+        handle = C.c_void_p()
+        _check(dll, dll.ca_runtime_create(b'{"schema":1}', C.byref(handle)))
+        self._destroy = dll.ca_runtime_destroy
+        self._own(dll, handle, self._destroy)
+
+    def game(self, variant="chess", *, start="startpos", moves=(), rules=None):
+        config = dict(schema=1, variant=variant, start=start, moves=list(moves))
+        if rules is not None:
+            config["rules"] = rules
+        return Game(self, config)
+
+
+class Game(_Resource):
+    def __init__(self, runtime, config):
+        payload = json.dumps(config, ensure_ascii=False).encode("utf-8")
+        dll = runtime._dll
+        handle = C.c_void_p()
+        with runtime._lock:
+            _check(dll, dll.ca_game_create(runtime._open(), payload, C.byref(handle)))
+            self._destroy = dll.ca_game_destroy
+            self._own(dll, handle, self._destroy, runtime)
+
+    def play(self, move: str):
+        if not isinstance(move, str) or "\0" in move:
+            raise ValueError("expected a coordinate move")
+        with self._lock:
+            _check(self._dll, self._dll.ca_game_play(self._open(), move.encode("utf-8")))
+
+    def undo(self):
+        with self._lock:
+            _check(self._dll, self._dll.ca_game_undo(self._open()))
+
+    def _read(self, function, *args, capacity=4096):
+        with self._lock:
+            needed = C.c_uint64()
+            while True:
+                dst = C.create_string_buffer(capacity)
+                status = function(self._open(), *args, dst, capacity, C.byref(needed))
+                if status == BUFFER_SMALL and needed.value > capacity:
+                    capacity = needed.value
+                    continue
+                _check(self._dll, status)
+                return json.loads(dst.value)
+
+    def snapshot(self):
+        return self._read(self._dll.ca_game_snapshot)
+
+    def perft(self, depth: int, *, divide=False):
+        if type(depth) is not int or not 0 <= depth <= 6:
+            raise ValueError("perft depth must be an integer in 0..6")
+        return self._read(self._dll.ca_game_perft, depth, int(bool(divide)), capacity=16384)
