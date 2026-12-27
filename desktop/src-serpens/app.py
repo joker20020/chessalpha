@@ -41,7 +41,7 @@ def create_app():
             action = "snapshot"
         try:
             return {"data": studio.dispatch(action, params)}
-        except (ValueError, KeyError, TypeError, RuntimeError) as error:
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
             return {"error": str(error)}
 
     return app

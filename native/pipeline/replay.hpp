@@ -1,0 +1,234 @@
+#pragma once
+#include "../inference/features.hpp"
+#include "../include/chessalpha.h"
+#include <nlohmann/json.hpp>
+#include <random>
+#include <unordered_set>
+#include <map>
+
+namespace ca::replay {
+using Json=nlohmann::json;
+using File=std::filesystem::path;
+inline void check(bool valid) {
+    if (!valid) throw std::invalid_argument("invalid policy replay or incompatible manifest");
+}
+inline std::string bytes(const File& file) {
+    std::ifstream f(file,std::ios::binary|std::ios::ate);
+    auto n=f.tellg();
+    check(n>0 && n<=64*1024*1024);
+    std::string data(size_t(n),'\0');
+    check(bool(f.seekg(0).read(data.data(),n)));
+    return data;
+}
+inline uint32_t checksum(const std::string& data) {
+    return nnue::crc32(data.data(),data.size());
+}
+inline Json unpack(const std::string& data) {
+    check(data.size()>=16 && !data.compare(0,8,"CAPV0001"));
+    uint32_t fields[2];
+    std::memcpy(fields,data.data()+8,8);
+    check(fields[0]==data.size()-16 && fields[1]==nnue::crc32(data.data()+16,fields[0]));
+    return Json::parse(data.begin()+16,data.end());
+}
+inline Json entry(const Json& game,const std::string& data) {
+    return {{"id",game.at("id")},{"index",game.at("index")},{"rows",game.at("steps").size()},
+            {"result",game.at("result")},{"reason",game.at("reason")},
+            {"bytes",data.size()},{"crc",checksum(data)}};
+}
+inline File shard(const File& dir,int index) {
+    return dir/("game-"+std::to_string(index)+".capv");
+}
+inline int seed_for(const Json& meta,int index,int ply) {
+    auto key=random_key(meta.at("seed").get<uint32_t>()^checksum(meta.at("run").get<std::string>()));
+    return int(random_key(key^(uint64_t(index)<<32)^uint32_t(ply))&0x7fffffff);
+}
+
+struct Row {
+    pv::Input input;
+    std::vector<int> legal;
+    std::vector<std::pair<int,float>> policy;
+    float value;
+    uint8_t valid;
+};
+
+// Validate both the stored supervision and the actual sequence of legal moves.
+// Passing no destination verifies a recovered game without preparing tensors.
+template<class P>
+void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
+    int index=game.at("index").get<int>();
+    const auto& steps=game.at("steps");
+    auto result=game.at("result").get<std::string>();
+    check(game.at("meta")==meta && meta.at("schema")==1 && meta.at("encoding")==1 &&
+          meta.at("rules")==P::rules && meta.at("variant")==P::variant &&
+          meta.at("plan").at("profile")=="selfplay" && meta.at("plan").at("mode")=="hybrid" &&
+          meta.at("plan").at("exploration")==true && meta.at("generator")=="ca-selfplay-v1" &&
+          meta.at("plan").at("fusion").at("final").at("strategy")=="visit_sample" &&
+          meta.at("plan").at("fusion").at("leaf").at("strategy")=="tactical_leaf" &&
+          index>=0 && index<meta.at("games").get<int>() &&
+          game.at("id")==meta.at("run").get<std::string>()+"-"+std::to_string(index) &&
+          game.at("seed")==seed_for(meta,index,0) && steps.is_array() && !steps.empty() &&
+          steps.size()<=meta.at("max_plies").get<size_t>() && game.at("d_nodes")==0);
+    P p(game.at("start").get<std::string>());
+    const auto& starts=meta.at("starts");
+    check(starts.is_array() && !starts.empty() && game.at("start")==starts.at(index%starts.size()));
+    for (size_t i=0;i<steps.size();++i) {
+        auto& step=steps.at(i);
+        auto legal=p.legal();
+        bool black=p.state().black;
+        check(!p.adjudicate(legal).over() && step.at("black")==black && step.at("in_flight")==0 &&
+              step.at("d_nodes")==0 && step.at("valid")== (result!="*") &&
+              step.at("seed")==seed_for(meta,index,int(i)) && step.at("visits").is_array() &&
+              step.at("simulations").is_number_unsigned() && step.at("simulations")>0 &&
+              step.at("simulations")<=meta.at("plan").at("simulations"));
+        Row row;
+        row.valid=result!="*";
+        row.value=(result=="1-0"?1.f:result=="0-1"?-1.f:0.f)*(black?-1.f:1.f);
+        check(step.at("z")==row.value);
+        for (auto m:legal) row.legal.push_back(pv::action<P>(m,black));
+        std::unordered_set<int> unique;
+        uint64_t sum=0;
+        auto total=step.at("simulations").get<uint64_t>();
+        for (auto& pair:step.at("visits")) {
+            check(pair.is_array() && pair.size()==2 && pair[0].is_number_unsigned() &&
+                  pair[0]<=(P::W==9?8099:4183) && pair[1].is_number_unsigned() &&
+                  pair[1]>0 && pair[1]<=total);
+            int action=pair[0].get<int>();
+            auto visits=pair[1].get<uint64_t>();
+            check(unique.insert(action).second &&
+                  std::find(row.legal.begin(),row.legal.end(),action)!=row.legal.end());
+            sum+=visits;
+            row.policy.emplace_back(action,float(double(visits)/total));
+        }
+        auto action=step.at("action").get<int>();
+        check(sum==total && unique.count(action));
+        auto move=pv::decode<P>(action,black,legal);
+        check(step.at("move")==P::text(move));
+        if (rows) {
+            row.input=pv::planes(p);
+            rows->push_back(std::move(row));
+        }
+        p.make(move);
+    }
+    auto end=p.adjudicate(p.legal());
+    check(end.score==result && (end.over()?game.at("reason")==end.reason:
+          game.at("reason")=="truncated" && steps.size()==meta.at("max_plies").get<size_t>()));
+}
+
+class Reader {
+    struct Item { File path; Json info; std::shared_ptr<const Json> meta; };
+    std::vector<Item> items;
+    std::vector<Row> cache;
+    size_t position=0,offset=0,consumed=0;
+    bool xq;
+    std::mt19937 rng;
+    Json signature;
+    template<class T>
+    void shuffle(std::vector<T>& values) {
+        for (size_t n=values.size();n>1;--n) {
+            constexpr uint64_t range=uint64_t(1)<<32;
+            uint64_t draw;
+            do { draw=rng(); } while (draw>=range-range%n);
+            std::swap(values[n-1],values[draw%n]);
+        }
+    }
+    bool available() {
+        if (offset<cache.size()) return true;
+        cache.clear();
+        offset=0;
+        while (position<items.size() && cache.size()<512) {
+            const auto& item=items[position++];
+            auto data=bytes(item.path);
+            auto game=unpack(data);
+            check(entry(game,data)==item.info);
+            if (xq) decode<Xiangqi>(game,*item.meta,&cache);
+            else decode<Chess>(game,*item.meta,&cache);
+        }
+        shuffle(cache);
+        return !cache.empty();
+    }
+public:
+    explicit Reader(const Json& cfg):xq(cfg.at("variant")=="xiangqi"),rng(cfg.at("seed").get<uint32_t>()) {
+        auto& paths=cfg.at("paths");
+        check(paths.is_array() && !paths.empty() && (xq || cfg.at("variant")=="chess"));
+        std::unordered_set<std::string> ids;
+        signature={{"schema",1},{"seed",cfg.at("seed")},{"variant",cfg.at("variant")},{"manifests",Json::array()}};
+        for (auto& path:paths) {
+            auto dir=nnue::utf8_path(path.get<std::string>());
+            auto raw=bytes(dir/"manifest.json");
+            auto manifest=Json::parse(raw);
+            auto meta=std::make_shared<Json>(manifest.at("meta"));
+            check(meta->at("variant")==cfg.at("variant") && meta->at("encoding")==1 &&
+                  meta->at("rules")== (xq?Xiangqi::rules:Chess::rules) &&
+                  manifest.at("complete")==true && manifest.at("games").is_array() &&
+                  manifest.at("games").size()==meta->at("games").get<size_t>());
+            signature["manifests"].push_back({meta->at("run"),checksum(raw)});
+            size_t rows=0,truncated=0,index=0;
+            for (auto& info:manifest.at("games")) {
+                check(info.at("index")==index++ && info.at("rows").is_number_unsigned() &&
+                      info.at("rows")>0 && info.at("rows")<=2048 &&
+                      ids.insert(info.at("id").get<std::string>()).second);
+                rows+=info.at("rows").get<size_t>();
+                truncated+=info.at("result")=="*";
+                items.push_back({shard(dir,info.at("index").get<int>()),info,meta});
+            }
+            check(manifest.at("rows")==rows && manifest.at("truncated")==truncated);
+        }
+        check(!items.empty());
+        shuffle(items);
+        if (cfg.contains("cursor")) {
+            auto current=cfg.at("cursor");
+            check(current.at("rows").is_number_unsigned());
+            auto skip=current.at("rows").get<size_t>();
+            current.erase("rows");
+            check(current==signature);
+            while (consumed<skip) {
+                check(available());
+                auto n=std::min(skip-consumed,cache.size()-offset);
+                consumed+=n;
+                offset+=n;
+            }
+        }
+    }
+    Json cursor() const {
+        auto result=signature;
+        result["rows"]=consumed;
+        return result;
+    }
+    uint32_t next(ca_tensor* b,uint32_t count) {
+        check(b && count==5);
+        uint32_t n=b[0].shape[0],a=xq?8100:4184,c=xq?66:60,h=xq?10:8,w=xq?9:8;
+        uint32_t shapes[5][4]={{n,c,h,w},{n,a,1,1},{n,a,1,1},{n,1,1,1},{n,1,1,1}};
+        uint32_t ranks[]={4,2,2,1,1},types[]={CA_F32,CA_U8,CA_F32,CA_F32,CA_U8};
+        uintptr_t start[5],end[5];
+        for (int i=0;i<5;++i) {
+            auto unit=types[i]==CA_U8?1:4;
+            uint64_t size=uint64_t(n)*shapes[i][1]*shapes[i][2]*shapes[i][3]*unit;
+            start[i]=uintptr_t(b[i].data);
+            end[i]=start[i]+size;
+            check(n && start[i] && start[i]%unit==0 && end[i]>start[i] &&
+                  b[i].byte_capacity>=size && b[i].dtype==types[i] && b[i].rank==ranks[i] &&
+                  std::equal(shapes[i],shapes[i]+4,b[i].shape));
+            for (int j=0;j<i;++j) check(end[j]<=start[i] || start[j]>=end[i]);
+        }
+        auto* input=static_cast<float*>(b[0].data);
+        auto* mask=static_cast<uint8_t*>(b[1].data);
+        auto* pi=static_cast<float*>(b[2].data);
+        uint32_t written=0;
+        while (written<n && available()) {
+            auto& row=cache[offset++];
+            input=std::copy(row.input.begin(),row.input.end(),input);
+            std::fill_n(mask,a,0);
+            std::fill_n(pi,a,0.f);
+            for (int action:row.legal) mask[action]=1;
+            for (auto [action,p]:row.policy) pi[action]=p;
+            static_cast<float*>(b[3].data)[written]=row.value;
+            static_cast<uint8_t*>(b[4].data)[written]=row.valid;
+            mask+=a;
+            pi+=a;
+            ++written;
+            ++consumed;
+        }
+        return written;
+    }
+};
+} // namespace ca::replay

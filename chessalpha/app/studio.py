@@ -5,7 +5,9 @@ from threading import RLock, Thread, current_thread
 from uuid import uuid4
 
 from ..bindings import Runtime
+from ..training import registry
 from .records import Records
+from .training import Trainer
 
 
 def path(tree, cursor):
@@ -19,17 +21,19 @@ def path(tree, cursor):
 class Studio:
     def __init__(self, db, emit=lambda data: None):
         self.lock = RLock()
-        models = {
+        self.trainer = Trainer(db)
+        self.default_models = {
             v: file
             for v in ("chess", "xiangqi")
             if (file := os.getenv(f"CHESSALPHA_{v.upper()}_NNUE"))
         }
-        self.policies = {
+        self.default_policies = {
             v: file
             for v in ("chess", "xiangqi")
             if (file := os.getenv(f"CHESSALPHA_{v.upper()}_POLICY"))
         }
-        self.runtime = Runtime(threads=8, models=models, policies=self.policies, batch_size=4)
+        self.versions = {}
+        self.runtime = None
         self.records = Records(db)
         self.emit = emit
         self.version = self.seq = 0
@@ -47,7 +51,25 @@ class Studio:
         self.progress = None
 
     def _new(self, variant, start="startpos"):
-        game = self.runtime.game(variant, start=start)
+        # Runtime lifetime extends through any watcher still draining an old search.
+        home = registry.namespace(self.trainer.root, variant)
+        selected = registry.current(home)["selected"]
+        versions = {**self.versions, variant: selected}
+        runtime = self.runtime
+        if not runtime or self.versions.get(variant, registry.EMPTY) != selected:
+            models = self.default_models.copy()
+            policies = self.default_policies.copy()
+            for v, s in versions.items():
+                files = registry.models(registry.namespace(self.trainer.root, v), s)
+                if "nnue" in files:
+                    models[v] = files["nnue"]
+                if "policy" in files:
+                    policies[v] = files["policy"]
+            runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4)
+        game = runtime.game(variant, start=start)
+        if runtime is not self.runtime:
+            self.runtime, self.policies = runtime, policies
+        self.versions = versions
         self._invalidate()
         if self.game:
             self.game.close()
@@ -151,6 +173,7 @@ class Studio:
         return dict(
             **self.game.snapshot(),
             policy_variants=list(self.policies),
+            versions=self.versions,
             version=self.version,
             seq=self.seq,
             record_id=self.record_id,
@@ -232,6 +255,8 @@ class Studio:
         with self.lock:
             if self.closed:
                 raise RuntimeError("session closed")
+            if action.startswith("training."):
+                return self.trainer.dispatch(action.removeprefix("training."), params)
             if action == "snapshot":
                 return self._snapshot()
             if action == "list":
@@ -284,3 +309,4 @@ class Studio:
         self.game.close()
         self.runtime.close()
         self.records.close()
+        self.trainer.close()

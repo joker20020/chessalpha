@@ -1,8 +1,8 @@
 # ChessAlpha 架构设计
 
-**版本 0.5 · M4 已完成 · Windows x64 优先**
+**版本 0.6 · M5 已完成 · Windows x64 优先**
 
-已实现[双棋种规则与绑定](m1-validation.md)、[传统搜索、任务调度与桌面端](m2-validation.md)、[NNUE 训练和部署](m3-validation.md)以及[并行融合 MCTS 与策略价值推理](m4-validation.md)。整局自博弈训练和发布闭环在 M5 实现。参见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
+已实现[双棋种规则与绑定](m1-validation.md)、[传统搜索、任务调度与桌面端](m2-validation.md)、[NNUE 训练和部署](m3-validation.md)以及[并行融合 MCTS 与策略价值推理](m4-validation.md)。[M5 自博弈训练与版本管理](m5-validation.md)已接入同一桌面端。参见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
 
 ## 1. 主要决策
 
@@ -118,7 +118,8 @@ Vue 通过 `@serpens-app/api/core` 的 `invoke` 调用 Python 的 `@app.command`
 | `search / cancel / snapshot` | 启动立即返回任务 ID。主动取消必须传到 `ca_job_cancel`，仅停止前端等待无法终止原生任务 |
 | `studio.progress` | 推送局面版本、序号、搜索统计和终态。AI 落子后前一位置的分析保存在对应棋谱节点 |
 | `save / load / list / import` | 保存、载入、列出或校验导入棋谱树 |
-| `training.start / stop / status`（后续阶段） | 由 Python 调度独立训练进程，合并进度后发送 `training.progress`，支持重新连接 |
+| `training.start / stop / status / resume` | 宿主调度独立进程。训练面板每 600 ms 读取状态，重连后读取同一任务。关闭应用时停止并回收进程 |
+| `training.select / rollback` | 只接受本地注册的模型版本，校验后切换当前清单，新局加载 |
 
 对局页以棋盘为主，侧栏提供引擎模式、时间预算与候选着法。分析页按着法展示网络先验、MCTS 访问占比、AB 评估和最终选择，未评估的字段显示空值。训练页分开展示每小时有效样本数和对战得分，便于比较不同融合策略。
 
@@ -146,20 +147,20 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ## 5. 跨语言契约
 
-[M4 头文件](../native/include/chessalpha.h)定义 ABI 4 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
+[M5 头文件](../native/include/chessalpha.h)定义 ABI 5 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
 
 | 资源 | 创建与所有权 | 生命周期 |
 |---|---|---|
 | Runtime | 每进程创建，拥有工作线程与已校验的模型集合 | 模型版本切换时创建新实例，旧任务结束后释放旧实例 |
 | Game | 归应用服务单线程使用 | 每次提交复制快照，允许原局继续前进 |
-| Job | 搜索、自博弈、教师标注、对战评测通用句柄 | queued → running → done / cancelled / failed。取消幂等，终态后释放 |
+| Job | 搜索、自博弈、教师标注通用句柄。评测器逐步提交搜索 | queued → running → done / cancelled / failed。取消幂等，终态后释放 |
 | Dataset | 每个训练读取器独享 | 写入调用方预分配的连续 CPU 张量，返回前完成写入，不留存指针 |
 
 低频配置与快照用有版本的 UTF-8 JSON，所有路径按 UTF-8 处理。输入字符串只在调用期间有效。变长结果使用调用方缓冲区，空间不足时返回所需长度并允许重试。异步错误随任务状态返回，同步错误提供当前线程错误信息。线程池捕获所有异常并转换成错误码，模型不兼容时明确报错。
 
 ### 接口交互示例
 
-M4 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnue"}}`。教师请求使用 `{"schema":1,"kind":"annotate","depth":3,"moves":["e2e4"]}`，传入起始 Game。策略网络用 `policies` 对象按棋种加载，`ort` 指定 ONNX Runtime 动态库绝对路径。M4 支持 `kind=search` 下的单步自博弈。下文的整局 `kind=selfplay` 请求属于 M5 设计。同一局面的历史由引擎重放，不接受由客户端直接传入的哈希或合法着法表。
+M4 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnue"}}`。教师请求使用 `{"schema":1,"kind":"annotate","depth":3,"moves":["e2e4"]}`，传入起始 Game。策略网络用 `policies` 对象按棋种加载，`ort` 指定 ONNX Runtime 动态库绝对路径。M4 支持 `kind=search` 下的单步自博弈。M5 整局 `kind=selfplay` 传入空 Game。示例需至少 8 个搜索线程。同一局面的历史由引擎重放，不接受由客户端直接传入的哈希或合法着法表。
 
 传给 `ca_game_create` 的局面示例
 
@@ -191,7 +192,7 @@ M4 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnu
 {
   "schema": 1, "kind": "selfplay", "request_id": "round-1",
   "variant": "chess", "rules": "chess-casual-v1",
-  "mode": "hybrid", "profile": "selfplay", "games": 32, "seed": 42,
+  "mode": "hybrid", "profile": "selfplay", "games": 32, "seed": 42, "bootstrap": true,
   "max_plies": 320, "output": "runs/chess/round-1",
   "limits": {"simulations": 256, "ab_nodes": 100000},
   "fusion": {
@@ -203,7 +204,7 @@ M4 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnu
 }
 ```
 
-`ca_job_poll` 返回状态和单次一致的进度快照。M4 融合结果包含 `request_id`、`model_id`、`policy_id`、`bestmove`、`pv`、`elapsed_ms`、`nodes`、`simulations`、`visits` 和 `stop_reason`，另记录生效策略、在途数、B 触发率、复核前首选、D 共同深度和改选原因。失败时提供停止原因，取消时不得自动落子。M5 整局自博弈将轮询汇总进度与分片清单路径。
+`ca_job_poll` 返回状态和单次一致的进度快照。M4 融合结果包含 `request_id`、`model_id`、`policy_id`、`bestmove`、`pv`、`elapsed_ms`、`nodes`、`simulations`、`visits` 和 `stop_reason`，另记录生效策略、在途数、B 触发率、复核前首选、D 共同深度和改选原因。失败时提供停止原因，取消时不得自动落子。M5 整局任务提供 `games`、`target`、`reused`、`rows`、`truncated`、`moves` 和 `simulations` 等统计。输出目录的 `manifest.json` 列出已提交分片。
 
 ## 6. 实施顺序与验收
 

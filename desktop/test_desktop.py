@@ -140,11 +140,93 @@ def exercise(t):
     wait("document.querySelector('#tree-stats')?.textContent.includes('模拟 32')")
     assert state()["analysis"]["mode"] == "puct"
     assert state()["analysis"]["policy_id"] == "bootstrap"
+    click("#training")
+    wait(
+        "!!document.querySelector('#train-start') && !document.querySelector('#train-start').disabled"
+    )
+    if os.getenv("CHESSALPHA_TEST_TRAINING"):
+
+        def finished():
+            t.wait(
+                lambda: t.js(
+                    "['done','failed'].includes(document.querySelector('#train-job')?.dataset.state)"
+                ),
+                timeout=90,
+                description="training worker",
+            )
+            if t.js("document.querySelector('#train-job').dataset.state") != "done":
+                raise AssertionError(t.js("document.querySelector('.lab').innerText"))
+            wait("!!document.querySelector('#train-start')")
+
+        click("#task-generate")
+        fill("#train-sims", "4")
+        fill("#train-plies", "8")
+        click("#train-bootstrap")
+        click("#train-start")
+        click("#train-stop")
+        wait("!!document.querySelector('#train-resume')")
+        click("#train-resume")
+        finished()
+        click("#task-policy")
+        fill("#eval-plies", "4")
+        fill("#train-device", "cpu", "change")
+        click("#train-start")
+        wait("!!document.querySelector('#train-stop')")
+        old = state()["version"]
+        t.js("setTimeout(()=>location.reload(),50)")
+        t.wait(lambda: t.app.state["studio"].version > old, description="reload with training")
+        ready()
+        click("#training")
+        finished()
+        click(".use-model")
+        wait("!!document.querySelector('.version span')")
+        assert not state()["versions"]["chess"]["policy"]
+        click("#task-nnue")
+        fill("#train-source", "false", "change")
+        click("#train-start")
+        wait("!!document.querySelector('#train-stop')")
+        finished()
+        click(".use-model")
+        wait("document.querySelectorAll('.version span').length===2")
+        click(".modal .icon")
+        click("#new")
+        click("#confirm-new")
+        wait("!document.querySelector('.modal')")
+        selected = state()["versions"]["chess"]
+        assert all(selected.values())
+        catalog = t.invoke(
+            "studio.action",
+            {"scope": "desktop", "action": "training.status", "params": {"variant": "chess"}},
+        )["data"]
+        ids = {v["key"]: v["id"] for v in catalog["versions"]}
+        click("#settings")
+        fill("#engine", "auto", "change")
+        click("#apply-settings")
+        wait("!document.querySelector('.modal')")
+        click("#analyze")
+        wait("!!document.querySelector('#analyze') && !!document.querySelector('#tree-stats')")
+        report = state()["analysis"]
+        assert (
+            report["policy_id"] == ids[selected["policy"]]
+            and report["model_id"] == ids[selected["nnue"]]
+        )
+        assert report["mode"] == "hybrid"
+        click("#training")
+        click("#train-rollback")
+        wait("document.querySelectorAll('.version span').length===1")
+        assert all(state()["versions"]["chess"].values())
+        print(
+            "Training worker, stop, resume, reload, policy/NNUE export, switch and rollback OK",
+            flush=True,
+        )
+    click(".modal .icon")
+    wait("!document.querySelector('.modal')")
     old_version = state()["version"]
     t.js("setTimeout(()=>location.reload(),50)")
     t.wait(lambda: t.app.state["studio"].version > old_version, description="reload disconnect")
     ready()
-    wait("document.querySelectorAll('.branches button').length===2")
+    if not os.getenv("CHESSALPHA_TEST_TRAINING"):
+        wait("document.querySelectorAll('.branches button').length===2")
     result = t.invoke(
         "studio.action",
         {
@@ -169,5 +251,5 @@ if __name__ == "__main__":
             exercise(test)
         assert studio.active is None, "window closed with active search"
         studio.close()
-        assert not studio.watchers
+        assert not studio.watchers and not studio.trainer.running
         print("WebView close and job cleanup OK")

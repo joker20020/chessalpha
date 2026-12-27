@@ -4,6 +4,7 @@
 #include "inference/batcher.hpp"
 #include "runtime/scheduler.hpp"
 #include "pipeline/dataset.hpp"
+#include "pipeline/selfplay.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -22,16 +23,18 @@ struct ca_runtime {
     std::atomic<unsigned> games{0}, jobs{0}, datasets{0};
     ca::nnue::Model chess,xiangqi;
     ca::pv::Service policy[2];
+    Json batching=Json::object();
     ca::Scheduler scheduler;
     explicit ca_runtime(int threads):scheduler(threads) {}
 };
 struct ca_dataset {
     ca_runtime* parent;
-    ca::Dataset reader;
+    std::variant<ca::Dataset,ca::replay::Reader> reader;
 };
 struct ca_job {
     ca_runtime* parent;
     std::shared_ptr<ca::Task> task;
+    std::jthread generator{};
 };
 struct ca_game {
     ca_runtime* parent;
@@ -136,6 +139,8 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
         if (j.contains("policies")) {
             require(j.at("policies").is_object(),"expected policy paths");
             int n=r->scheduler.capacity();
+            r->batching={{"batch_size",limit(j,"batch_size",std::min(8,n),1,128)},
+                {"queue_size",limit(j,"queue_size",64,1,4096)},{"batch_us",limit(j,"batch_us",500,0,100000)}};
             for (auto& [name,path]:j.at("policies").items()) {
                 require(name=="chess" || name=="xiangqi","unknown policy variant");
                 bool xq=name=="xiangqi";
@@ -268,9 +273,13 @@ int32_t CA_CALL ca_dataset_open(ca_runtime* r,const char* raw,ca_dataset** out) 
         require(out,"null dataset output");
         *out=nullptr;
         require(r,"null runtime");
-        auto j=parse(raw,{"path","variant","split","seed","beta","cursor"});
+        auto j=parse(raw,{"path","variant","split","seed","beta","cursor","paths"});
         require(j.at("seed").is_number_unsigned() && j.at("seed")<=UINT32_MAX,"invalid seed");
-        *out=new ca_dataset{r,ca::Dataset(j)};
+        if (j.contains("paths")) {
+            require(!j.contains("path") && !j.contains("split") && !j.contains("beta"),"mixed dataset options");
+            *out=new ca_dataset{r,ca::replay::Reader(j)};
+        }
+        else *out=new ca_dataset{r,ca::Dataset(j)};
         ++r->datasets;
     });
 }
@@ -279,7 +288,7 @@ int32_t CA_CALL ca_dataset_next(ca_dataset* d,ca_tensor* buffers,uint32_t count,
     return protect([&] {
         require(d && rows,"invalid dataset argument");
         *rows=0;
-        *rows=d->reader.next(buffers,count);
+        *rows=std::visit([&](auto& reader){return reader.next(buffers,count);},d->reader);
         if (!*rows) throw ApiError{CA_END,"end of dataset"};
     });
 }
@@ -287,7 +296,7 @@ int32_t CA_CALL ca_dataset_next(ca_dataset* d,ca_tensor* buffers,uint32_t count,
 int32_t CA_CALL ca_dataset_cursor(const ca_dataset* d,char* dst,uint64_t size,uint64_t* needed) {
     return protect([&] {
         require(d && needed && (dst || !size),"invalid cursor argument");
-        write_json(d->reader.cursor(),dst,size,needed);
+        write_json(std::visit([](auto& reader){return reader.cursor();},d->reader),dst,size,needed);
     });
 }
 
@@ -303,7 +312,26 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
     return protect([&] {
         require(out,"null job output");
         *out=nullptr;
-        require(r && g && g->parent==r,"invalid game owner");
+        require(r && raw,"invalid runtime or job");
+        if (!g) {
+            auto j=Json::parse(raw);
+            require(j.at("schema")==1 && j.at("kind")=="selfplay","expected selfplay job");
+            bool xq=j.at("variant")=="xiangqi";
+            ca::replay::Generation spec(j,r->scheduler.capacity(),r->policy[xq],
+                                        xq?r->xiangqi:r->chess,r->batching);
+            auto task=std::make_shared<ca::Task>(Board(ca::Chess{}),ca::Options{},
+                                                 j.at("request_id").get<std::string>());
+            task->state=CA_RUNNING;
+            task->report.reason="generating";
+            auto job=std::make_unique<ca_job>(r,task);
+            job->generator=std::jthread([r,task,spec=std::move(spec)]{
+                ca::replay::generate(r->scheduler,*task,spec);
+            });
+            ++r->jobs;
+            *out=job.release();
+            return;
+        }
+        require(g->parent==r,"invalid game owner");
         auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
                           "tt","ordering","pvs","lmr","quiescence","moves","profile","bootstrap",
                           "simulations","limits","ab_nodes","tree_mb","parallel","virtual_loss",
@@ -370,6 +398,7 @@ int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t s
                 report["stop_reason"]=v.reason;
             }
         }
+        if (j->generator.joinable()) report.update(t.detail);
         if (t.annotate && t.state==CA_DONE) {
             report["scores"]=t.scores;
             report["inputs"]=t.inputs;

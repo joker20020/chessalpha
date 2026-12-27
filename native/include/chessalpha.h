@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v4 - M4. Game calls on the same handle must be serialized.
+/* ChessAlpha ABI v5 - M5. Game calls on the same handle must be serialized.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 4u
+#define CA_ABI_VERSION 5u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
 typedef struct ca_job ca_job;
@@ -81,7 +81,7 @@ CA_API int32_t CA_CALL ca_game_policy(const ca_game*, char*, uint64_t, uint64_t*
  */
 CA_API int32_t CA_CALL ca_game_perft(const ca_game *game, uint32_t depth, uint32_t divide,
                                     char *dst, uint64_t capacity, uint64_t *needed);
-/* Search copies the current game. Destroy only terminal jobs after readers exit. */
+/* Selfplay requires a null game. Search copies the current game. Destroy only terminal jobs after readers exit. */
 CA_API int32_t CA_CALL ca_job_submit(ca_runtime*, const ca_game*, const char*, ca_job**);
 CA_API int32_t CA_CALL ca_job_poll(const ca_job*, uint32_t*, char*, uint64_t, uint64_t*);
 CA_API int32_t CA_CALL ca_job_cancel(ca_job*);

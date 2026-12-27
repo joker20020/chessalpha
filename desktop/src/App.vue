@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue"
 import { invoke } from "@serpens-app/api/core"
 import { listen } from "@serpens-app/api/event"
 import {
+  FlaskConical,
   BookOpen,
   Plus,
   Save,
@@ -24,6 +25,7 @@ import {
   ArrowRight,
   Check,
 } from "lucide-vue-next"
+import Training from "./Training.vue"
 import Board from "./Board.vue"
 import type { Snapshot, Config, RecordItem, Variant } from "./model"
 
@@ -42,6 +44,7 @@ const exchange = ref("")
 const startsBlack = computed(() => game.value?.start.split(" ")[1] === "b")
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const titles: Record<string, string> = {
+  training: "训练与模型",
   settings: "搜索设置",
   library: "本地棋谱",
   new: "新对局",
@@ -303,6 +306,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <div class="tools">
+      <button id="training" @click="dialog = 'training'"><FlaskConical/>训练</button>
       <button id="library" @click="library"><BookOpen />棋谱库</button>
       <button
         v-if="game"
@@ -473,11 +477,12 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal">
+    <section class="panel modal" :class="{wide:dialog==='training'}">
       <div class="row">
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
+      <Training v-if="dialog==='training'" :variant="game.variant" :rpc="rpc"/>
       <template v-if="dialog === 'settings'">
         <label>搜索方式
           <select id="engine" v-model="config.mode">

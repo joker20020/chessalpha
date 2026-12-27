@@ -1,0 +1,156 @@
+"""Fixed openings, reversed colours and paired uncertainty for policy promotion."""
+
+from contextlib import ExitStack
+
+from ..bindings import Runtime
+from .registry import models, read, verify, write
+
+TACTICS = {
+    "chess": "7k/8/5KQ1/8/8/8/8/8 w - - 0 1",
+    "xiangqi": "4k4/9/3R1R3/R8/9/9/9/9/9/3K5 w - - 0 1",
+}
+
+
+def engine(home, selection, threads=1):
+    paths = models(home, selection)
+    return Runtime(
+        threads=threads,
+        models={home.name: paths["nnue"]} if "nnue" in paths else {},
+        policies={home.name: paths["policy"]} if "policy" in paths else {},
+        batch_size=min(threads, 8),
+    )
+
+
+def identity(home, selection):
+    return {
+        kind: verify(home, key, kind)["id"] if key else default
+        for kind, key, default in (
+            ("policy", selection["policy"], "bootstrap"),
+            ("nnue", selection["nnue"], "classical-v1"),
+        )
+    }
+
+
+def openings(runtime, variant, count):
+    # Interleave all first moves before revisiting one with a different reply.
+    with runtime.game(variant) as game:
+        lines = []
+        for first in sorted(game.snapshot()["legal_moves"]):
+            game.play(first)
+            lines.extend(
+                (i, first, move) for i, move in enumerate(sorted(game.snapshot()["legal_moves"]))
+            )
+            game.undo()
+    if count > len(lines):
+        raise ValueError("not enough distinct openings")
+    return [[a, b] for _, a, b in sorted(lines)[:count]]
+
+
+def choose(game, ids, ms, stop):
+    if stop():
+        raise InterruptedError
+    with game.search(
+        mode="hybrid",
+        profile="eval",
+        bootstrap=ids["policy"] == "bootstrap",
+        time_ms=ms,
+        simulations=1000000 if ms else 96,
+        threads=1,
+    ) as job:
+        while not job.wait(100):
+            if stop():
+                raise InterruptedError
+        report = job.poll()
+    if (
+        report["state"] != "done"
+        or report["policy_id"] != ids["policy"]
+        or report["model_id"] != ids["nnue"]
+        or report["plan"]["exploration"]
+        or report["bestmove"] not in game.snapshot()["legal_moves"]
+        or not report["simulations"]
+    ):
+        raise RuntimeError("invalid arena search: " + report["stop_reason"])
+    return report["bestmove"]
+
+
+def duel(engines, ids, variant, opening, first, ms, plies, stop):
+    with ExitStack() as stack:
+        games = [stack.enter_context(e.game(variant, moves=opening)) for e in engines]
+        moves = []
+        for i in range(plies):
+            side = first ^ (i % 2)
+            move = choose(games[side], ids[side], ms, stop)
+            moves.append(move)
+            for game in games:
+                game.play(move)
+            snap = games[side].snapshot()
+            if snap["result"] != "*":
+                break
+        result = snap["result"]
+        score = 0.5 if result in ("*", "1/2-1/2") else float((result == "1-0") == (first == 1))
+        return {
+            "candidate_first": bool(first),
+            "moves": moves,
+            "result": result,
+            "score": score,
+            "reason": snap["reason"] if result != "*" else "truncated",
+        }
+
+
+def summarize(pairs, tactical):
+    import numpy as np
+
+    games = [g for pair in pairs for g in pair["games"]]
+    scores = [g["score"] for g in games]
+    samples = np.array(scores).reshape(-1, 2).mean(axis=1)
+    rng = np.random.default_rng(42)
+    means = rng.choice(samples, size=(4096, len(samples))).mean(axis=1)
+    lower, upper = np.quantile(means, [0.025, 0.975]).tolist()
+    truncated = sum(g["result"] == "*" for g in games)
+    return {
+        "pairs": len(pairs),
+        "wins": scores.count(1),
+        "losses": scores.count(0),
+        "draws": scores.count(0.5) - truncated,
+        "truncated": truncated,
+        "score": float(samples.mean()),
+        "ci": [lower, upper],
+        "tactical": tactical,
+        "eligible": len(pairs) >= 100
+        and lower > 0.5
+        and not truncated
+        and tactical[1] >= tactical[0],
+    }
+
+
+def evaluate(home, baseline, candidate, path, config, progress, stop):
+    variant = home.name
+    entries = [baseline, {**baseline, "policy": candidate}]
+    ids = [identity(home, s) for s in entries]
+    with ExitStack() as stack:
+        engines = [stack.enter_context(engine(home, s)) for s in entries]
+        tactical = []
+        for runtime, model in zip(engines, ids):
+            with runtime.game(variant, start=TACTICS[variant]) as game:
+                game.play(choose(game, model, 0, stop))
+                tactical.append(int(game.snapshot()["result"] == "1-0"))
+        starts = openings(engines[0], variant, config["pairs"])
+        spec = {
+            "models": ids,
+            "ms": config["eval_ms"],
+            "plies": config["eval_plies"],
+            "openings": starts,
+        }
+        log = read(path, {"spec": spec, "pairs": []})
+        if log["spec"] != spec:
+            raise ValueError("arena configuration changed")
+        pairs = log["pairs"]
+        for opening in starts[len(pairs) :]:
+            games = [
+                duel(engines, ids, variant, opening, f, spec["ms"], spec["plies"], stop)
+                for f in (1, 0)
+            ]
+            pairs.append({"opening": opening, "games": games})
+            write(path, log)
+            progress(pairs_done=len(pairs))
+    return summarize(pairs, tactical)

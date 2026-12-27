@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import struct
 import tempfile
+import time
 import zlib
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -22,7 +23,15 @@ def atomic_output(path):
         tmp = Path(f.name)
     try:
         yield tmp
-        os.replace(tmp, path)
+        # A short-lived WebView status reader can deny delete sharing on Windows.
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -75,7 +84,18 @@ def line(record):
     return selected[::-1]
 
 
-def prepare(source, output, variant, *, depth=3, threads=1, valid=0.1, seed=42, teacher=None):
+def prepare(
+    source,
+    output,
+    variant,
+    *,
+    depth=3,
+    threads=1,
+    valid=0.1,
+    seed=42,
+    teacher=None,
+    stop=lambda: False,
+):
     if (
         not 0 <= valid < 1
         or not 0 <= depth <= 64
@@ -86,6 +106,8 @@ def prepare(source, output, variant, *, depth=3, threads=1, valid=0.1, seed=42, 
     games = {}
     with Runtime(threads=threads, models={variant: teacher} if teacher else {}) as runtime:
         for record in records(source, variant):
+            if stop():
+                raise InterruptedError
             if record["variant"] != variant:
                 raise ValueError("mixed variants")
             moves = line(record)
@@ -143,7 +165,10 @@ def prepare(source, output, variant, *, depth=3, threads=1, valid=0.1, seed=42, 
                     game.annotate(record["moves"], depth=depth) as job,
                 ):
                     while not job.wait(200):
-                        pass
+                        if stop():
+                            raise InterruptedError
+                    if stop():
+                        raise InterruptedError
                     report = job.poll()
                 if report["state"] != "done":
                     raise ValueError(f"{gid}: {report['stop_reason']}")

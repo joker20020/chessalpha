@@ -1,6 +1,6 @@
 # ChessAlpha
 
-面向中国象棋和国际象棋的本地对弈、分析与训练软件。M4 支持多线程 Alpha-Beta、可训练的自有 NNUE、并行 PUCT 和融合 MCTS。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。加载策略价值模型后默认采用 B+D 对弈。未加载时默认采用 Alpha-Beta。M4 提供自博弈单步 B 搜索，整局生成和训练闭环列入 M5。
+面向中国象棋和国际象棋的本地对弈、分析与训练软件。M5 支持多线程 Alpha-Beta、可训练的自有 NNUE、并行 PUCT 和融合 MCTS。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。加载策略价值模型后默认采用 B+D 对弈。未加载时默认采用 Alpha-Beta。自博弈固定使用 B，已支持并行整局生成、训练、配对评测与模型回滚。
 
 ## 构建与运行
 
@@ -8,7 +8,7 @@
 
 ### 桌面端
 
-在 Windows x64 上另需 Node.js 24、npm 和 WebView2。首次从仓库根目录运行以下命令。升级到 M4 需要重新编译原生库以使用 ABI 4。
+在 Windows x64 上另需 Node.js 24、npm 和 WebView2。首次从仓库根目录运行以下命令。升级到 M5 需要重新编译原生库以使用 ABI 5。
 
 ```powershell
 uv sync --locked
@@ -23,6 +23,20 @@ npm.cmd --prefix desktop run dev
 默认打开中国象棋，人执红方。点击棋子后选择落点，可在侧栏切换先后手、本地双人和 AI 对战。分析局面只显示评估与主变化，AI 走棋会执行所选着法。搜索设置可调整线程、深度、限时和 LMR。局面分以行棋方视角显示，正数有利，M 表示将杀距离。
 
 点击着法回到历史节点后可另走分支。点保存将整棵棋谱及节点分析写入本机应用数据目录的 `games.sqlite3`，可用 `CHESSALPHA_DATA` 覆盖目录。切换棋种、新对局或关闭前请保存所需棋谱。棋谱库可交换包含分支的 JSON，FEN 可单独导入或复制。
+
+### 训练面板与自博弈
+
+需要训练时，先在仓库根目录执行下面的命令。选择 NVIDIA CUDA 12.6 环境时，将两处 `train` 换成 `cuda`。构建时会把 ONNX Runtime 动态库放到引擎旁，桌面端无需安装 PyTorch。
+
+```powershell
+uv sync --locked --group train
+uv run --locked --group train python -m chessalpha.build
+npm.cmd --prefix desktop run dev
+```
+
+打开顶部的「训练」，选择棋种和任务。「训练闭环」包含自博弈、策略价值训练、导出校验和配对评测。首次无权重时勾选「无权重时允许冷启动」。想验证第二轮使用第一轮候选时，再勾选「下轮沿用实验候选」。模型列表中的「选用」和「回滚」对新对局生效，搜索方式可设为「自动」。独立的「NNUE」任务可使用本地棋谱或内置验证示例。
+
+[运行命令、恢复方式和双棋种实测](docs/m5-validation.md)包含 CLI 参数、数据目录与晋级门槛。当前版本从源码运行，Windows 安装包属于 M6。
 
 ### 训练和使用 NNUE
 
@@ -104,7 +118,7 @@ with Runtime(threads=4) as runtime, runtime.game("xiangqi") as game:
             print(job.poll())
 ```
 
-参阅 [M1 规则验收](docs/m1-validation.md)、[M2 搜索与桌面验收](docs/m2-validation.md)、[M3 训练与部署验收](docs/m3-validation.md)、[M4 融合搜索验收](docs/m4-validation.md)和[当前 C 头文件](native/include/chessalpha.h)。
+参阅 [M1 规则验收](docs/m1-validation.md)、[M2 搜索与桌面验收](docs/m2-validation.md)、[M3 训练与部署验收](docs/m3-validation.md)、[M4 融合搜索验收](docs/m4-validation.md)、[M5 自博弈训练验收](docs/m5-validation.md)和[当前 C 头文件](native/include/chessalpha.h)。
 
 ## 架构与后续设计
 

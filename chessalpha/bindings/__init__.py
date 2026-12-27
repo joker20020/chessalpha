@@ -9,7 +9,7 @@ from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 BUFFER_SMALL = 1
 
 
@@ -38,7 +38,7 @@ class Tensor(C.Structure):
     def from_cpu(cls, tensor):
         if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.requires_grad:
             raise ValueError("expected writable contiguous CPU tensor")
-        dtype = {"torch.int32": 2, "torch.float32": 3}.get(str(tensor.dtype))
+        dtype = {"torch.uint8": 1, "torch.int32": 2, "torch.float32": 3}.get(str(tensor.dtype))
         if not dtype or tensor.ndim > 4 or any(n > 0xFFFFFFFF for n in tensor.shape):
             raise ValueError("invalid batch type or dimensions")
         return cls(
@@ -202,6 +202,25 @@ class Runtime(_Resource):
             config["rules"] = rules
         return Game(self, config)
 
+    def selfplay(self, variant, output, *, request_id, **options):
+        with self._lock:
+            return Job(
+                self,
+                dict(variant=variant, output=os.fspath(output), request_id=request_id, **options),
+                kind="selfplay",
+            )
+
+    def policy_dataset(self, directories, variant, *, seed=0, cursor=None):
+        cfg = {
+            "schema": 1,
+            "paths": [os.fspath(d) for d in directories],
+            "variant": variant,
+            "seed": seed,
+        }
+        if cursor is not None:
+            cfg["cursor"] = cursor
+        return Dataset(self, cfg)
+
     def dataset(self, path, variant, *, split="train", seed=0, beta=0.7, cursor=None):
         cfg = {
             "schema": 1,
@@ -231,11 +250,11 @@ class Dataset(_Resource):
     def cursor(self):
         return self._read(self._dll.ca_dataset_cursor)
 
-    def read_into(self, indices, targets):
-        buffers = (Tensor * 2)(Tensor.from_cpu(indices), Tensor.from_cpu(targets))
+    def read_into(self, *tensors):
+        buffers = (Tensor * len(tensors))(*(Tensor.from_cpu(t) for t in tensors))
         n = C.c_uint32()
         with self._lock:
-            status = self._dll.ca_dataset_next(self._open(), buffers, 2, C.byref(n))
+            status = self._dll.ca_dataset_next(self._open(), buffers, len(tensors), C.byref(n))
             if status != 2:
                 _check(self._dll, status)
         return n.value
@@ -289,11 +308,16 @@ class Job(_Resource):
     """A snapshot search. Closing an unfinished job cancels and drains it."""
 
     def __init__(self, game, options, kind="search"):
-        runtime = game._runtime
+        runtime = game if kind == "selfplay" else game._runtime
         dll = runtime._dll
         handle = C.c_void_p()
         data = json.dumps(dict(schema=1, kind=kind, **options)).encode()
-        _check(dll, dll.ca_job_submit(runtime._open(), game._open(), data, C.byref(handle)))
+        _check(
+            dll,
+            dll.ca_job_submit(
+                runtime._open(), None if kind == "selfplay" else game._open(), data, C.byref(handle)
+            ),
+        )
         self._readers = 0
         self._destroy = dll.ca_job_destroy
         self._own(dll, handle, self._destroy, runtime)

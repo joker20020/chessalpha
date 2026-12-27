@@ -148,6 +148,7 @@ def train(
     save_epochs=1,
     threads=2,
     progress=None,
+    stop=lambda: False,
 ):
     if (
         epochs < 1
@@ -247,6 +248,9 @@ def train(
                     steps += 1
                     seen += n
                     total += n * value
+                    if stop():
+                        save(data.cursor())
+                        raise InterruptedError
                     if save_every and steps % save_every == 0:
                         save(data.cursor())
             if not seen:
@@ -258,6 +262,8 @@ def train(
                 if data.cursor()["id"] != shard_id:
                     raise ValueError("validation shard changed during training")
                 while n := data.read_into(indices, targets):
+                    if stop():
+                        raise InterruptedError
                     valid_total += n * loss(n).item()
                     valid += n
             if not math.isfinite(valid_total):
