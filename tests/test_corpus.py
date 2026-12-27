@@ -92,6 +92,7 @@ class Corpus(unittest.TestCase):
         self.assertEqual(result["job"]["state"], "done", result["job"])
         item = next(s for s in result["datasets"] if s["id"] == uid)
         self.assertEqual(item["rows"], 4)
+        self.assertFalse(list(worker.root.rglob("对局.pgn")))
         with self.assertRaises(ValueError):
             call("start", kind="nnue", options={"dataset": "../bad"})
 

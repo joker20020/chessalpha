@@ -158,6 +158,8 @@ class Parameters(unittest.TestCase):
             weight_decay=0.03,
             adam_beta1=0.75,
             warmup_steps=10,
+            lr=0.003,
+            epochs=1,
         )
         status = league.execute(self.home, uid)
         folder = league.job_dir(self.home, uid) / "1"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue"
+import { nextTick, computed, onMounted, onUnmounted, ref, watch } from "vue"
 import {
   Play,
   Square,
@@ -10,9 +10,12 @@ import {
   SlidersHorizontal,
   ArrowRight,
 } from "lucide-vue-next"
+import DataManager from "./DataManager.vue"
+import Presets from "./Presets.vue"
 import type { Variant } from "./model"
 
 type Model = {
+  name?: string
   key: string
   kind: "policy" | "nnue"
   id: string
@@ -78,10 +81,11 @@ type Status = {
   datasets: Data[]
 }
 const props = defineProps<{
+  history?: boolean
   variant: Variant
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
-const emit = defineEmits<{ play: [v: Variant] }>()
+const emit = defineEmits<{ view: [boolean]; preview: [record: object]; play: [v: Variant] }>()
 const variant = ref(props.variant)
 const names = { xiangqi: "中国象棋", chess: "国际象棋" }
 const tasks = { nnue: "局面评估", policy: "策略与价值", generate: "只生成棋谱", rounds: "自博弈训练" }
@@ -133,7 +137,11 @@ type Field = {
   max?: number
   integer?: boolean
 }
-type Schema = { fields: Record<string, Field>; defaults: Record<string, Form> }
+type Schema = {
+  quick: Record<string, Form>
+  fields: Record<string, Field>
+  defaults: Record<string, Form>
+}
 const schema = ref<Schema>()
 const forms = ref<Record<string, Form>>({})
 const formKey = computed(() => variant.value + "/" + kind.value)
@@ -156,40 +164,22 @@ const notes: Record<string, string> = {
   评测与晋级: "每对评测交换先后手。至少 100 对且通过置信区间与战术检查才可自动晋级。",
 }
 const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-active" }
-const presetNotice = ref("")
-const presetKey = computed(() => "chessalpha.training.v2/" + formKey.value)
-function preset(save: boolean) {
-  try {
-    if (save) {
-      localStorage.setItem(
-        presetKey.value,
-        JSON.stringify({
-          fields: fields.value,
-          device: device.value,
-          starts: starts.value[formKey.value],
-        }),
-      )
-      presetNotice.value = "已保存本棋种、当前任务的设置。数据集与模型需单独选择。"
-    } else {
-      const raw = localStorage.getItem(presetKey.value)
-      if (!raw) {
-        presetNotice.value = "当前棋种和任务还没有预设。"
-        return
-      }
-      const data = JSON.parse(raw)
-      forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
-      device.value = data.device
-      starts.value[formKey.value] = data.starts ?? ""
-      presetNotice.value = "已载入预设，请核对数据集和模型。"
-    }
-  } catch {
-    presetNotice.value = "无法访问本机预设，仍可手动设置参数。"
-  }
+const manager = ref(!!props.history),
+  replayKey = ref("")
+watch(manager, (value) => emit("view", value))
+function switchHistory(v: Variant) {
+  variant.value = v
+  change()
 }
-function resetForm() {
-  presetNotice.value = ""
+const advanced = ref<HTMLDetailsElement>()
+function applyPreset(data: { fields: Form; device: string; starts?: string }) {
+  forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
+  device.value = data.device
+  starts.value[formKey.value] = data.starts ?? ""
+}
+function resetForm(quick = false) {
   if (!schema.value) return
-  forms.value[formKey.value] = { ...schema.value.defaults[kind.value] }
+  forms.value[formKey.value] = { ...(quick ? schema.value.quick : schema.value.defaults)[kind.value] }
   device.value = "auto"
   candidate.value = ""
   if (kind.value === "nnue" && selected.value?.known) fields.value.depth = 0
@@ -245,7 +235,6 @@ const problem = computed(() => {
 watch(
   formKey,
   () => {
-    presetNotice.value = ""
     if (!forms.value[formKey.value]) resetForm()
   },
   { flush: "sync" },
@@ -269,6 +258,7 @@ const ready = computed(() =>
   generating.value
     ? !!(fields.value.bootstrap || candidate.value || info.value?.selected.policy)
     : !!selected.value ||
+      (kind.value === "policy" && source.value === "history" && !!replayKey.value) ||
       ["true", "false"].includes(source.value) ||
       !!(info.value?.replay && source.value === "replay"),
 )
@@ -295,7 +285,9 @@ function explain(reason: string) {
     .replace(/ply (\d+):/, "第 $1 个半回合 ·")
 }
 function recommend() {
-  const sample = datasets.value.find((d) => d.limit === 128)
+  const sample =
+    datasets.value.find((d) => d.limit === (kind.value === "nnue" ? 8192 : 2048)) ??
+    datasets.value.find((d) => d.limit === 128)
   source.value =
     sample?.id ??
     datasets.value.find((d) => d.games <= 1000)?.id ??
@@ -321,6 +313,7 @@ async function request(action = "status", args: object = {}) {
     if (
       data.job?.kind === "import" &&
       data.job.state === "done" &&
+      data.datasets.some((d) => d.id === data.job?.uid) &&
       (initial || waiting === data.job.uid)
     ) {
       source.value = data.job.uid
@@ -335,6 +328,7 @@ async function request(action = "status", args: object = {}) {
 }
 function change() {
   candidate.value = ""
+  replayKey.value = ""
   info.value = undefined
   source.value = ""
   error.value = ""
@@ -344,6 +338,56 @@ function change() {
 function resume() {
   waiting = job.value!.uid
   request("resume")
+}
+async function refreshManager() {
+  await request()
+  if (candidate.value && !info.value?.versions.some((m) => m.key === candidate.value))
+    candidate.value = ""
+  if (!generating.value && !ready.value) recommend()
+}
+function resumeJob(uid: string) {
+  manager.value = false
+  waiting = uid
+  request("resume", { uid })
+}
+async function fromLibrary(action: string, key: string) {
+  manager.value = false
+  if (action === "select") {
+    await request("select", { key })
+    return
+  }
+  kind.value = action === "nnue" ? "nnue" : "policy"
+  await nextTick()
+  if (action === "replay") {
+    replayKey.value = key
+    source.value = "history"
+  } else source.value = key
+}
+async function reuse(type: string, options: Record<string, unknown>) {
+  manager.value = false
+  kind.value = type as keyof typeof tasks
+  await nextTick()
+  if (typeof options.dataset === "string" && datasets.value.some((d) => d.id === options.dataset))
+    source.value = options.dataset
+  if (
+    typeof options.candidate === "string" &&
+    info.value?.versions.some((m) => m.key === options.candidate)
+  )
+    candidate.value = options.candidate
+  else candidate.value = ""
+  await nextTick()
+  const fields: Form = {}
+  for (const [key, value] of Object.entries(options)) {
+    if (schema.value?.fields[key] && (typeof value === "number" || typeof value === "boolean"))
+      fields[key] = value
+  }
+  applyPreset({
+    fields,
+    device: String(options.device ?? "auto"),
+    starts: Array.isArray(options.starts) ? options.starts.join("\n") : "",
+  })
+  if (advanced.value) advanced.value.open = true
+  error.value = ""
 }
 function start() {
   const dataset = generating.value ? null : (selected.value?.id ?? null)
@@ -362,6 +406,7 @@ function start() {
           }
         : {}),
       dataset,
+      replay: kind.value === "policy" && source.value === "history" ? replayKey.value : null,
       device: device.value,
       candidate: kind.value === "nnue" ? null : candidate.value || null,
       amp: evaluating.value && device.value !== "cpu" && !!fields.value.amp,
@@ -409,9 +454,26 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="lab">
+  <DataManager
+    v-if="manager"
+    :key="variant"
+    @variant="switchHistory"
+    :variant="variant"
+    :locked="!!locked || !info"
+    :rpc="rpc"
+    @back="manager = false"
+    @refresh="refreshManager"
+    @preview="emit('preview', $event)"
+    @resume="resumeJob"
+    @use="fromLibrary"
+    @reuse="reuse"
+  />
+  <div class="lab" v-else>
     <div class="row">
       <h4><b>1</b> 选择训练目标</h4>
+      <button id="data-manager" :disabled="pending || upload != null" @click="manager = true">
+        <Database />训练记录与数据管理
+      </button>
       <select
         id="train-variant"
         v-model="variant"
@@ -445,6 +507,9 @@ onUnmounted(() => {
             </option>
             <option v-if="kind === 'nnue'" value="true">本地已保存棋谱</option>
             <option v-if="kind === 'nnue'" value="false">内置 6 个示例局面 · 仅体验</option>
+            <option v-if="kind === 'policy' && replayKey" value="history">
+              历史自博弈 · {{ replayKey.slice(0, 8) }} 第 {{ replayKey.split("-")[1] }} 轮
+            </option>
             <option v-if="kind === 'policy' && info?.replay" value="replay">最近一批自博弈</option>
           </select>
           <button id="add-dataset" @click="file?.click()"><Upload />添加数据集</button>
@@ -486,6 +551,7 @@ onUnmounted(() => {
           >使用棋谱库中本棋种当前保存的主线，请先保存至少一局。</small
         >
         <small v-else-if="source === 'false'">可以直接开始体验。正式训练请添加自己的棋谱。</small>
+        <small v-else-if="source === 'history'">使用所选历史轮次的自博弈分片。</small>
         <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，按实际搜索比例学习。</small>
       </template>
       <div class="fields" v-else>
@@ -502,6 +568,9 @@ onUnmounted(() => {
           >每局半回合上限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
         /></label>
       </div>
+      <small v-if="generating"
+        >常规参数适合持续训练，可能耗时数小时。初次试跑可在「高级设置与预设」选择快速测试。</small
+      >
       <div class="flags" v-if="generating">
         <label
           ><input
@@ -536,20 +605,22 @@ onUnmounted(() => {
             ($refs.advanced as HTMLDetailsElement).open = !($refs.advanced as HTMLDetailsElement).open
           "
         >
-          <SlidersHorizontal />高级设置
+          <SlidersHorizontal />高级设置与预设
         </button>
       </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
-        <div class="row">
-          <strong>训练参数</strong>
-          <div class="controls">
-            <button @click="preset(true)" :disabled="!!problem" id="save-preset">保存预设</button
-            ><button @click="preset(false)" id="load-preset">载入预设</button
-            ><button @click="resetForm"><RotateCcw />恢复默认</button>
-          </div>
-        </div>
-        <small v-if="presetNotice">{{ presetNotice }}</small>
+        <Presets
+          v-if="schema"
+          :key="formKey"
+          :kind="kind"
+          :variant="variant"
+          :rpc="rpc"
+          :invalid="!!problem"
+          :data="{ fields, device, starts: starts[formKey] }"
+          @apply="applyPreset"
+          @reset="resetForm"
+        />
         <label v-if="generating"
           >自博弈起始局面 · 每行一条 FEN
           <textarea
@@ -603,7 +674,7 @@ onUnmounted(() => {
               :key="m.key"
               :value="m.key"
             >
-              {{ m.id }}
+              {{ m.name || m.id }}
             </option>
           </select></label
         >
@@ -741,7 +812,7 @@ onUnmounted(() => {
       <div>
         <strong>{{ label(m) }}</strong
         >　{{ new Date(m.created * 1000).toLocaleString()
-        }}<small>{{ m.id }} · 误差 {{ m.validation.max_error.toExponential(2) }}</small>
+        }}<small>{{ m.name || m.id }} · 误差 {{ m.validation.max_error.toExponential(2) }}</small>
       </div>
       <span v-if="info?.selected[m.kind] === m.key"
         ><Check />已选用 <button @click="emit('play', variant)">新开一局<ArrowRight /></button

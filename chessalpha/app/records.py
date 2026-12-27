@@ -17,6 +17,9 @@ class Records:
                 rules TEXT NOT NULL, start TEXT NOT NULL, cursor INTEGER NOT NULL,
                 result TEXT NOT NULL, reason TEXT NOT NULL, config TEXT NOT NULL,
                 updated TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS game_labels(
+                game INTEGER PRIMARY KEY REFERENCES games ON DELETE CASCADE,
+                favorite INTEGER DEFAULT 0, note TEXT DEFAULT '', trashed INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS moves(
                 game INTEGER REFERENCES games ON DELETE CASCADE,
                 idx INTEGER, parent INTEGER, move TEXT, PRIMARY KEY(game,idx));
@@ -61,16 +64,73 @@ class Records:
             )
         return record_id
 
-    def list(self):
+    def list(self, *, trash=False):
         return [
             dict(r)
-            for r in self.db.execute("""
-            SELECT id,title,variant,result,datetime(updated,'localtime') AS updated
-            FROM games ORDER BY updated DESC,id DESC""")
+            for r in self.db.execute(
+                """
+            SELECT id,title,variant,result,datetime(updated,'localtime') AS updated,
+                   COALESCE(favorite,0) AS favorite, COALESCE(note,'') AS note,
+                   (SELECT COUNT(*)-1 FROM moves WHERE game=id) AS nodes
+            FROM games LEFT JOIN game_labels ON game=id
+            WHERE COALESCE(trashed,0)=? ORDER BY games.updated DESC,id DESC""",
+                (int(trash),),
+            )
         ]
 
+    def manage(self, ids, op, *, title="", note="", confirm=False):
+        if (
+            not isinstance(ids, list)
+            or not 1 <= len(ids) <= 500
+            or not all(type(i) is int and 0 < i < 2**63 for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("请选择 1–500 份棋谱")
+        if op == "edit" and (
+            len(ids) != 1
+            or not isinstance(title, str)
+            or not 1 <= len(title.strip()) <= 80
+            or not isinstance(note, str)
+            or len(note) > 500
+        ):
+            raise ValueError("名称需为 1–80 个字符，备注最多 500 字")
+        with self.db:
+            for key in ids:
+                row = self.db.execute(
+                    """SELECT COALESCE(trashed,0) FROM games
+                    LEFT JOIN game_labels ON game=id WHERE id=?""",
+                    (key,),
+                ).fetchone()
+                if not row or bool(row[0]) != (op in ("restore", "purge")):
+                    raise ValueError("棋谱状态已变化，请刷新后重试")
+                if op == "purge" and confirm is True:
+                    self.db.execute("DELETE FROM games WHERE id=?", (key,))
+                    continue
+                self.db.execute("INSERT OR IGNORE INTO game_labels(game) VALUES(?)", (key,))
+                if op == "edit":
+                    self.db.execute(
+                        "UPDATE games SET title=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+                        (title.strip(), key),
+                    )
+                    self.db.execute(
+                        "UPDATE game_labels SET note=? WHERE game=?", (note.strip(), key)
+                    )
+                elif op in ("star", "unstar"):
+                    self.db.execute(
+                        "UPDATE game_labels SET favorite=? WHERE game=?", (op == "star", key)
+                    )
+                elif op in ("trash", "restore"):
+                    self.db.execute(
+                        "UPDATE game_labels SET trashed=? WHERE game=?", (op == "trash", key)
+                    )
+                else:
+                    raise ValueError("请确认棋谱操作")
+
     def load(self, record_id):
-        row = self.db.execute("SELECT * FROM games WHERE id=?", (record_id,)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM games WHERE id=? AND NOT EXISTS (SELECT 1 FROM game_labels WHERE game=id AND trashed=1)",
+            (record_id,),
+        ).fetchone()
         if not row:
             raise ValueError("棋谱不存在")
         data = dict(row)

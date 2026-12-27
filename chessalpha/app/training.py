@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..training import corpus, league, registry, settings
+from . import library, presets
 
 
 class Trainer:
@@ -105,21 +106,51 @@ class Trainer:
         if file.stat().st_size != size:
             raise ValueError("文件不完整")
         uid = league.create(home, "import", source=file, limit=p.get("limit", 0))
+        folder = league.job_dir(home, uid)
+        # Keep incomplete uploads with the resumable job so they share its lifecycle.
+        target = folder / "upload"
+        file.parent.rename(target)
         self.upload = None
+        cfg = registry.read(folder / "config.json")
+        registry.write(folder / "config.json", {**cfg, "source": str(target / file.name)})
         self.start(home, uid)
         return {"uid": uid}
 
     def dispatch(self, action, params):
         home = registry.namespace(self.root, params["variant"])
+        if action == "presets":
+            return presets.manage(home, params)
         if action == "parameters":
             return {
                 "fields": settings.FIELDS,
                 "defaults": {k: settings.defaults(k) for k in settings.ALL},
+                "quick": {k: settings.quick(k) for k in settings.ALL},
             }
         if action in ("begin", "chunk", "finish"):
             return self.transfer(home, action, params)
         if action == "endings":
             return registry.read(corpus.locate(home, params["dataset"]) / "endings.json", [])
+        if action == "inventory":
+            return library.inventory(home, self.folder if self.running else None)
+        if action == "detail":
+            detail = library.detail(home, params["category"], params["key"])
+            if params["category"] == "job":
+                err = registry.read(league.job_dir(home, params["key"]) / "status.json").get(
+                    "error"
+                )
+                if err:
+                    detail["data"]["error"] = (
+                        str(err).replace(str(self.db.parent), "…").replace(str(league.ROOT), "…")
+                    )
+            return detail
+        if action == "preview":
+            return library.preview(home, params["key"], params["index"])
+        if action == "manage":
+            if self.running and params["op"] not in ("edit", "restore"):
+                raise ValueError("请先停止训练任务再清理")
+            library.change(home, params["category"], params["key"], params["op"], params)
+            action = "status"
+        meta = library.labels(home)
         uid = registry.read(home / "desktop-job.json")
         if action in ("start", "resume"):
             if self.running:
@@ -132,12 +163,29 @@ class Trainer:
                     or "source" in options
                 ):
                     raise ValueError("训练参数无效")
+                if options.get("replay") and not isinstance(options["replay"], str):
+                    raise ValueError("回放编号无效")
+                for category, key in (
+                    ("model", options.get("candidate")),
+                    ("dataset", options.get("dataset")),
+                    ("job", (options.get("replay") or "").split("-")[0]),
+                ):
+                    if key and meta.get(f"{category}.{key}", {}).get("trash"):
+                        raise ValueError("数据已移至回收站，请先恢复")
                 uid = league.create(
                     home,
                     params["kind"],
                     source=self.db if params.get("records") else None,
                     **options,
                 )
+            else:
+                uid = params.get("uid", uid)
+                if uid:
+                    if meta.get(f"job.{uid}", {}).get("trash"):
+                        raise ValueError("请先恢复任务记录")
+                    folder = library.locate(home, "job", uid)
+                    with registry.exclusive(folder):
+                        pass
             if not uid:
                 raise ValueError("没有可恢复的任务")
             self.start(home, uid)
@@ -147,6 +195,8 @@ class Trainer:
         elif action == "select":
             if not params.get("key"):
                 raise ValueError("请选择版本")
+            if meta.get("model." + params["key"], {}).get("trash"):
+                raise ValueError("请先恢复模型")
             registry.select(home, params["key"])
         elif action == "rollback":
             registry.select(home)
@@ -166,8 +216,7 @@ class Trainer:
                 status["error"].replace(str(self.db.parent), "…").replace(str(league.ROOT), "…")
             )
         return {
-            **registry.catalog(home),
-            "datasets": corpus.datasets(home),
+            **library.visible(home, meta),
             "job": status,
             "busy": busy,
             "active": self.folder.parents[1].name if busy else None,

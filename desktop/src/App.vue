@@ -28,6 +28,7 @@ import {
 } from "lucide-vue-next"
 import Endgames from "./Endgames.vue"
 import { puzzles, type Ending } from "./endgames"
+import Library from "./Library.vue"
 import Training from "./Training.vue"
 import Board from "./Board.vue"
 import type { Snapshot, Config, RecordItem, Variant } from "./model"
@@ -55,12 +56,14 @@ const dialog = ref(""),
   message = ref(""),
   name = ref(""),
   fen = ref("")
+const trash=ref(false)
 const records = ref<RecordItem[]>([])
 const exchange = ref("")
 const startsBlack = computed(() => game.value?.start.split(" ")[1] === "b")
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const titles: Record<string, string> = {
   training: "训练与模型",
+  history: "训练记录与数据管理",
   endings: "残局练习",
   settings: "搜索设置",
   library: "本地棋谱",
@@ -237,13 +240,21 @@ async function modelGame(v:Variant){
     await act("configure",{config:config.value})
   }
 }
-async function library() {
+async function library(recycled=false) {
   try {
-    records.value = await rpc<RecordItem[]>("list")
+    records.value = await rpc<RecordItem[]>("list",{trash:recycled})
+    trash.value=recycled
     dialog.value = "library"
   } catch (e) {
     notify(String(e))
   }
+}
+async function manageRecords(change:object){
+  if(await act("records.manage",change))await library(trash.value)
+}
+async function preview(record:object){
+  exchange.value=JSON.stringify(record)
+  await importTree()
 }
 function exportTree() {
   const g = game.value!
@@ -302,8 +313,8 @@ function openSave() {
   name.value = g.title || variants[g.variant] + " · " + new Date().toLocaleString("zh-CN")
   dialog.value = "save"
 }
-async function save() {
-  if (await act("save", { title: name.value })) {
+async function save(copy=false) {
+  if (await act("save", { title: name.value,copy })) {
     dialog.value = ""
     notify("已保存至本地棋谱")
   }
@@ -365,7 +376,8 @@ onUnmounted(() => {
     <div class="tools">
       <button id="endings" @click="dialog='endings'"><Puzzle/>残局</button>
       <button id="training" @click="dialog = 'training'"><FlaskConical/>训练</button>
-      <button id="library" @click="library"><BookOpen />棋谱库</button>
+      <button id="training-history" @click="dialog = 'history'"><History/>训练记录</button>
+      <button id="library" @click="library()"><BookOpen />棋谱库</button>
       <button
         v-if="game"
         id="new"
@@ -545,12 +557,14 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal" :class="{wide:dialog==='training'||dialog==='endings'}">
+    <section class="panel modal" :class="{wide:dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
       <div class="row">
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
-      <Training v-if="dialog==='training'" :variant="game.variant" :rpc="rpc" @play="modelGame"/>
+      <Training v-if="dialog==='training'||dialog==='history'" :history="dialog==='history'"
+        :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview"
+        @view="dialog=$event?'history':'training'"/>
       <Endgames v-if="dialog==='endings'" :game="game" :rpc="rpc" @open="beginEnding" @training="dialog='training'"/>
       <template v-if="dialog === 'settings'">
         <label>搜索方式
@@ -616,21 +630,14 @@ onUnmounted(() => {
         </button>
       </template>
       <template v-if="dialog === 'save'">
-        <label>棋谱名称<input id="title" maxlength="80" v-model="name" @keyup.enter="save" /></label>
-        <button class="primary" id="confirm-save" @click="save">
+        <label>棋谱名称<input id="title" maxlength="80" v-model="name" @keyup.enter="save()" /></label>
+        <button class="primary" id="confirm-save" @click="save()">
           <Save />{{ game.record_id ? "更新棋谱" : "保存棋谱" }}
         </button>
+        <button v-if="game.record_id" id="save-copy" @click="save(true)">另存为新棋谱</button>
       </template>
-      <template v-if="dialog === 'library'">
-        <button id="exchange" @click="exportTree">导入 / 导出 JSON 棋谱</button>
-        <p v-if="!records.length">还没有保存的棋谱</p>
-        <button class="record" v-for="r in records" :key="r.id" @click="load(r.id)">
-          <span
-            >{{ r.title
-            }}<small>{{ variants[r.variant] }} · {{ r.updated }} · {{ r.result }}</small></span
-          ><ArrowRight />
-        </button>
-      </template>
+      <Library v-if="dialog==='library'" :records="records" :trash="trash" :busy="busy"
+        :current="game.record_id" @manage="manageRecords" @refresh="library" @open="load" @exchange="exportTree"/>
       <template v-if="dialog === 'exchange'">
         <label
           >当前棋谱（包含分支）<textarea

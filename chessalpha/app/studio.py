@@ -266,10 +266,24 @@ class Studio:
             if action == "snapshot":
                 return self._snapshot()
             if action == "list":
-                return self.records.list()
+                return self.records.list(trash=params.get("trash") is True)
             if params.get("version") != self.version:
                 raise ValueError("局面已变化，请重新操作")
-            if action == "import":
+            if action == "records.manage":
+                ids, op = params["ids"], params["op"]
+                self.records.manage(
+                    ids,
+                    op,
+                    title=params.get("title", ""),
+                    note=params.get("note", ""),
+                    confirm=params.get("confirm"),
+                )
+                if self.record_id in ids:
+                    if op == "trash":
+                        self.record_id = None
+                    elif op == "edit":
+                        self.title = params["title"].strip()
+            elif action == "import":
                 self._import_tree(params["record"])
             elif action == "configure":
                 if self.active:
@@ -294,7 +308,10 @@ class Studio:
                 name = params["title"].strip()
                 if not 1 <= len(name) <= 80:
                     raise ValueError("棋谱名称需为 1–80 个字符")
-                self.record_id = self.records.save(self.record_id, {**self._data(), "title": name})
+                self.record_id = self.records.save(
+                    None if params.get("copy") is True else self.record_id,
+                    {**self._data(), "title": name},
+                )
                 self.title = name
             elif action == "load":
                 data = self.records.load(params["id"])

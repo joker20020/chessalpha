@@ -209,6 +209,7 @@ class Learning(unittest.TestCase):
                 "rounds",
                 bootstrap=True,
                 follow_candidate=True,
+                rounds=2,
                 simulations=4,
                 games=2,
                 active=2,

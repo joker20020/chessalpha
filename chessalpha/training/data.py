@@ -46,7 +46,12 @@ def records(path, variant):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            for game in db.execute("SELECT * FROM games WHERE variant=? ORDER BY id", (variant,)):
+            sql = "SELECT * FROM games WHERE variant=?"
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='game_labels'"
+            ).fetchone():
+                sql += " AND NOT EXISTS (SELECT 1 FROM game_labels WHERE game=id AND trashed=1)"
+            for game in db.execute(sql + " ORDER BY id", (variant,)):
                 moves = db.execute(
                     "SELECT parent,move FROM moves WHERE game=? AND idx>0 ORDER BY idx",
                     (game["id"],),

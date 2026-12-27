@@ -100,6 +100,23 @@ def exercise(t):
         wait("document.querySelector('#last').disabled")
         assert state()["fen"] == final["fen"]
         click("#library")
+        if variant == "chess":
+            wait("!!document.querySelector('#record-query')")
+            fill("#record-query", "chess")
+            click(".edit-record")
+            fill("#record-note", "复盘测试")
+            click("#record-edit-save")
+            wait("document.querySelector('.record').textContent.includes('复盘测试')")
+            click(".star-record")
+            wait("document.querySelector('.star-record').getAttribute('aria-pressed')==='true'")
+            click(".trash-record")
+            wait("!document.querySelector('.record')")
+            click("#library-trash")
+            click(".restore-record")
+            wait("!document.querySelector('.restore-record')")
+            click(".books .bar button")
+            wait("!!document.querySelector('.record:not(:disabled)')")
+            fill("#record-query", "chess")
         click(".record")
         wait("!document.querySelector('.modal')")
         assert state()["fen"] == final["fen"]
@@ -140,7 +157,21 @@ def exercise(t):
     wait("document.querySelector('#tree-stats')?.textContent.includes('模拟 32')")
     assert state()["analysis"]["mode"] == "puct"
     assert state()["analysis"]["policy_id"] == "bootstrap"
-    click("#training")
+    assert t.js(
+        "document.querySelector('nav').getBoundingClientRect().right<=document.querySelector('header .tools').getBoundingClientRect().left"
+    )
+    click("#training-history")
+    wait("!!document.querySelector('#manage-job.on')")
+    wait("!document.querySelector('#history-variant').disabled")
+    fill("#history-variant", "xiangqi", "change")
+    wait(
+        "document.querySelector('#history-variant').value==='xiangqi'&&!document.querySelector('#history-variant').disabled"
+    )
+    fill("#history-variant", "chess", "change")
+    wait(
+        "document.querySelector('#history-variant').value==='chess'&&!document.querySelector('#history-variant').disabled"
+    )
+    click("#return-training")
     wait(
         "!!document.querySelector('#train-start') && !document.querySelector('#train-start').disabled"
     )
@@ -178,8 +209,20 @@ def exercise(t):
         fill("#param-keep_checkpoints", "2")
         fill("#param-inference_batch", "3")
         fill("#param-q_depth", "5")
+        fill("#preset-name", "五次更新")
         click("#save-preset")
+        wait("document.querySelector('#preset-list').value!==''")
+        first = t.js("document.querySelector('#preset-list').value")
         fill("#param-updates_per_round", "8")
+        fill("#preset-name", "八次更新")
+        click("#save-preset")
+        wait("document.querySelector('#preset-list').options.length===2")
+        fill("#preset-name", "备用")
+        click("#rename-preset")
+        wait("document.querySelector('#preset-list').selectedOptions[0].textContent==='备用'")
+        click("#delete-preset")
+        click("#preset-confirm")
+        wait("document.querySelector('#preset-list').value===" + json.dumps(first))
         click("#load-preset")
         assert t.js("document.querySelector('#param-updates_per_round').value") == "5"
         fill("#train-device", "cpu", "change")
@@ -189,9 +232,22 @@ def exercise(t):
         t.js("setTimeout(()=>location.reload(),50)")
         t.wait(lambda: t.app.state["studio"].version > old, description="reload with training")
         ready()
-        click("#training")
+        click("#training-history")
+        wait("!!document.querySelector('.manager .entry')")
+        click("#return-training")
         finished()
         assert "5 / 5" in t.js("document.querySelector('#train-updates').textContent")
+        click("#data-manager")
+        click(".manager .entry")
+        wait("!!document.querySelector('.manager tbody tr')")
+        click("#manage-edit")
+        fill("#manage-name", "策略实验")
+        click("#manage-save")
+        wait("document.querySelector('.manager .entry')?.textContent.includes('策略实验')")
+        click("#manage-model")
+        click(".manager .entry")
+        click("#manage-back")
+        click("#return-training")
         click(".use-model")
         wait("!!document.querySelector('.version span')")
         assert not state()["versions"]["chess"]["policy"]

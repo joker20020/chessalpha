@@ -21,15 +21,15 @@ def group(title, modes, *specs):
 group(
     "基本参数",
     PLAY,
-    ("rounds", "自博弈轮数", 2, 1, 9999),
-    ("games", "每轮局数", 4, 1, 100000),
-    ("plies", "每局最大半回合数", 160, 1, 2048),
-    ("simulations", "每步模拟数", 64, 1, 10000000),
+    ("rounds", "自博弈轮数", 8, 1, 9999),
+    ("games", "每轮局数", 32, 1, 100000),
+    ("plies", "每局最大半回合数", 512, 1, 2048),
+    ("simulations", "每步模拟数", 96, 1, 10000000),
     ("bootstrap", "允许无权重引导", False),
 )
-group("基本参数", TRAIN, ("epochs", "训练遍数", 1, 1, 10000))
+group("基本参数", TRAIN, ("epochs", "训练遍数", 2, 1, 10000))
 group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
-group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", False))
+group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 
 group(
@@ -41,19 +41,19 @@ group(
 group(
     "更新与回放",
     ("rounds",),
-    ("replay_capacity", "回放容量 · 局面，0 不限", 0, 0, 1000000000),
-    ("replay_rounds", "保留最近轮数 · 0 不限", 2, 0, 9999),
+    ("replay_capacity", "回放容量 · 局面，0 不限", 50000, 0, 1000000000),
+    ("replay_rounds", "保留最近轮数 · 0 不限", 6, 0, 9999),
     ("warmup_samples", "回放预热 · 最少局面数", 0, 0, 1000000000),
 )
 
 group(
     "优化器",
     TRAIN,
-    ("batch", "训练批大小", 32, 1, 1024),
-    ("lr", "目标学习率", 0.001, 1e-10, 10.0),
-    ("warmup_steps", "学习率预热更新次数", 0, 0, 10000000),
+    ("batch", "训练批大小", 128, 1, 1024),
+    ("lr", "目标学习率", 0.0005, 1e-10, 10.0),
+    ("warmup_steps", "学习率预热更新次数", 50, 0, 10000000),
     ("weight_decay", "权重衰减", 0.01, 0.0, 1.0),
-    ("grad_clip", "梯度范数上限 · 0 关闭", 0.0, 0.0, 10000.0),
+    ("grad_clip", "梯度范数上限 · 0 关闭", 1.0, 0.0, 10000.0),
     ("adam_beta1", "AdamW β₁", 0.9, 0.0, 0.99999999),
     ("adam_beta2", "AdamW β₂", 0.999, 0.0, 0.99999999),
     ("adam_eps", "AdamW ε", 1e-8, 1e-12, 1.0),
@@ -69,9 +69,9 @@ group(
 group(
     "检查点",
     TRAIN,
-    ("save_every", "每隔多少次更新保存 · 0 关闭", 100, 0, 10000000),
+    ("save_every", "每隔多少次更新保存 · 0 关闭", 500, 0, 10000000),
     ("save_epochs", "每隔多少遍保存 · 0 关闭", 1, 0, 10000),
-    ("keep_checkpoints", "保留检查点总数", 3, 1, 1000),
+    ("keep_checkpoints", "保留检查点总数", 2, 1, 1000),
 )
 
 group(
@@ -84,11 +84,11 @@ group(
 )
 
 group("并行与批推理", ALL, ("seed", "随机种子", 42, 0, 2147483647))
-group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索线程总数", 4, 1, 32))
+group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索线程总数", 8, 1, 32))
 group(
     "并行与批推理",
     PLAY,
-    ("active", "并发局数", 2, 1, 32),
+    ("active", "并发局数", 4, 1, 32),
     ("workers_per_tree", "每树线程 · 0 自动分配", 0, 0, 32),
     ("write_queue", "待写入队列 · 局", 4, 1, 256),
 )
@@ -96,7 +96,7 @@ group(
     "并行与批推理",
     TREE,
     ("inference_batch", "批推理上限 · 0 自动", 0, 0, 128),
-    ("batch_us", "组批等待 · 微秒", 500, 0, 100000),
+    ("batch_us", "组批等待 · 微秒", 0, 0, 100000),
     ("queue_size", "推理队列容量", 64, 1, 4096),
 )
 group(
@@ -156,10 +156,10 @@ group(
     "评测与晋级",
     POLICY,
     ("pairs", "评测开局对数", 1, 1, 400),
-    ("eval_ms", "每步毫秒", 50, 10, 60000),
-    ("eval_plies", "每局半回合上限", 160, 1, 2048),
+    ("eval_ms", "每步毫秒", 150, 10, 60000),
+    ("eval_plies", "每局半回合上限", 512, 1, 2048),
     ("eval_threads", "评测搜索线程", 1, 1, 32),
-    ("eval_simulations", "评测每步模拟上限", 1000000, 1, 10000000),
+    ("eval_simulations", "评测每步模拟上限", 64, 1, 10000000),
     ("tactical_simulations", "战术题模拟数", 96, 1, 10000000),
     ("auto_promote", "允许合格版本自动晋级", True),
     ("min_pairs", "晋级最低对数", 100, 100, 400),
@@ -188,10 +188,34 @@ OPTIMIZER = (
 def defaults(kind):
     values = {k: f["default"] for k, f in FIELDS.items()}
     if kind == "nnue":
-        values["lr"] = 0.003
+        values.update(batch=512)
+    if kind == "policy":
+        values["epochs"] = 3
+    if kind == "rounds":
+        values["warmup_steps"] = 20
     if kind == "generate":
         values["rounds"] = 1
     return values
+
+
+def quick(kind):
+    return {
+        **defaults(kind),
+        "rounds": 1 if kind == "generate" else 2,
+        "games": 4,
+        "simulations": 16,
+        "threads": 4,
+        "epochs": 1,
+        "batch": 32,
+        "warmup_steps": 0,
+        "eval_ms": 100,
+        "eval_simulations": 32,
+        "eval_plies": 160,
+        "plies": 512,
+        "save_every": 100,
+        "replay_rounds": 2,
+        "replay_capacity": 0,
+    }
 
 
 def normalize(kind, options):
@@ -215,6 +239,12 @@ def normalize(kind, options):
     if cfg["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("设备无效")
     if kind in PLAY:
+        if "active" not in options:
+            cfg["active"] = min(
+                cfg["active"], cfg["games"], cfg["threads"] // (cfg["workers_per_tree"] or 1)
+            )
+            if not cfg["active"]:
+                raise ValueError("每树线程不能超过搜索线程总数")
         if cfg["active"] > min(cfg["threads"], cfg["games"]):
             raise ValueError("并发局数不能超过线程数或每轮局数")
         if cfg["active"] * cfg["workers_per_tree"] > cfg["threads"]:

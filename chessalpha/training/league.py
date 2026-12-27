@@ -309,7 +309,24 @@ def execute(home, uid):
         cfg = read(job / "config.json")
         if not cfg or (cfg["schema"], cfg["uid"], cfg["variant"]) != (1, uid, home.name):
             raise ValueError("任务配置不兼容")
-        cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"], **cfg}
+        # Jobs before schema 2 predate tunable clipping, batch latency and arena limits.
+        legacy = (
+            {}
+            if cfg.get("parameters")
+            else {
+                "grad_clip": 0.0,
+                "batch_us": 500,
+                "eval_simulations": 1000000,
+                "follow_candidate": False,
+                "warmup_steps": 0,
+                "replay_capacity": 0,
+                "replay_rounds": 2,
+                "save_every": 100,
+                "keep_checkpoints": 3,
+                "lr": 0.003 if cfg["kind"] == "nnue" else 0.001,
+            }
+        )
+        cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"], **legacy, **cfg}
         status = read(job / "status.json")
         stop = (job / "stop").exists
         start = time.monotonic()
@@ -335,6 +352,14 @@ def execute(home, uid):
                     games=info["games"],
                     rows=info["rows"],
                 )
+                # The desktop stages its own copy below this job for restart.
+                # The original selected by the user and CLI input paths are never removed.
+                staged = Path(cfg["source"])
+                if (
+                    staged.parent == job / "upload"
+                    and staged.resolve().parent == job.resolve() / "upload"
+                ):
+                    staged.unlink(missing_ok=True)
                 return status
             dataset = None
             if cfg.get("dataset"):

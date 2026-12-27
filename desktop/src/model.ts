@@ -1,5 +1,13 @@
 export type Variant = "chess" | "xiangqi"
-export type Config = { mode?: "auto" | "ab" | "puct" | "hybrid"; bootstrap?: boolean; simulations?: number; threads: number; depth: number; time_ms: number; lmr: boolean }
+export type Config = {
+  mode?: "auto" | "ab" | "puct" | "hybrid"
+  bootstrap?: boolean
+  simulations?: number
+  threads: number
+  depth: number
+  time_ms: number
+  lmr: boolean
+}
 export type Report = {
   mode?: string
   simulations?: number
@@ -47,4 +55,13 @@ export type Snapshot = {
   analysis: Report | null
   running: boolean
 }
-export type RecordItem = { id: number; title: string; variant: Variant; updated: string; result: string }
+export type RecordItem = {
+  note: string
+  favorite: number
+  nodes: number
+  id: number
+  title: string
+  variant: Variant
+  updated: string
+  result: string
+}
