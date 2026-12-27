@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v1 - M1. Game calls on the same handle must be serialized.
+/* ChessAlpha ABI v2 - M2. Game calls on the same handle must be serialized.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,9 +23,13 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 1u
+#define CA_ABI_VERSION 2u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
+typedef struct ca_job ca_job;
+enum ca_job_state {
+    CA_QUEUED=0, CA_RUNNING=1, CA_DONE=2, CA_CANCELLED=3, CA_FAILED=4
+};
 enum ca_status {
     CA_OK = 0, CA_BUFFER_SMALL = 1, CA_END = 2, CA_TIMEOUT = 3,
     CA_INVALID = -1, CA_BAD_VERSION = -2, CA_STATE = -3,
@@ -56,6 +60,12 @@ CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
  */
 CA_API int32_t CA_CALL ca_game_perft(const ca_game *game, uint32_t depth, uint32_t divide,
                                     char *dst, uint64_t capacity, uint64_t *needed);
+/* Search copies the current game. Destroy only terminal jobs after readers exit. */
+CA_API int32_t CA_CALL ca_job_submit(ca_runtime*, const ca_game*, const char*, ca_job**);
+CA_API int32_t CA_CALL ca_job_poll(const ca_job*, uint32_t*, char*, uint64_t, uint64_t*);
+CA_API int32_t CA_CALL ca_job_cancel(ca_job*);
+CA_API int32_t CA_CALL ca_job_wait(ca_job*, uint32_t timeout_ms);
+CA_API int32_t CA_CALL ca_job_destroy(ca_job*);
 #ifdef __cplusplus
 }
 #endif

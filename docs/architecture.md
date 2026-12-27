@@ -1,8 +1,8 @@
 # ChessAlpha 架构设计
 
-**版本 0.3 · M1 已完成 · Windows x64 优先**
+**版本 0.3 · M2 已完成 · Windows x64 优先**
 
-目前已交付原生规则、C ABI、ctypes 绑定、命令行与回归测试，见 [M1 验收记录](m1-validation.md)。下文的搜索、桌面和训练模块属于后续设计，分别见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
+已实现[双棋种规则与绑定](m1-validation.md)以及[传统搜索、任务调度与桌面端](m2-validation.md)。下文的 NNUE、MCTS 和训练模块属于后续设计，分别见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
 
 ## 1. 主要决策
 
@@ -104,16 +104,17 @@ flowchart TB
 
 ### Serpens + Vue 桌面端
 
-按 [Serpens Vue 模板](https://github.com/joker20020/serpens/blob/main/docs/development.md)规划。前端使用 npm 锁定依赖，Python 由 uv 管理。计划将仓库根目录的 Python 核心打包为本地依赖，桌面宿主按模板在 `desktop/src-serpens/` 使用独立 uv 环境，训练依赖留在根项目。发布时将原生库及其依赖作为资源显式纳入安装包，验收时在无源码目录的环境验证 DLL 加载。
+按 [Serpens Vue 模板](https://github.com/joker20020/serpens/blob/main/docs/development.md)规划。前端使用 npm 锁定依赖，Python 由 uv 管理。已将仓库根目录的 Python 核心打包为本地依赖，桌面宿主按模板在 `desktop/src-serpens/` 使用独立 uv 环境，训练依赖留在根项目。发布时将原生库及其依赖作为资源显式纳入安装包，验收时在无源码目录的环境验证 DLL 加载。
 
-Vue 通过 `@serpens-app/api/core` 的 `invoke` 调用 Python 的 `@app.command`。在 `capabilities.toml` 中按窗口、来源和作用域配置权限。前端仅传递业务 ID、坐标和经校验的搜索参数。禁止暴露任意 Python 调用、原生指针和任意文件执行能力。以下命令和事件为 ChessAlpha 自定义协议。
+Vue 通过 `@serpens-app/api/core` 的 `invoke` 调用 Python 的 `@app.command`。在 `capabilities.toml` 中按窗口、来源和作用域配置权限。前端仅传递业务 ID、坐标和经校验的搜索参数。禁止暴露任意 Python 调用、原生指针和任意文件执行能力。M2 由 `studio.action` 接收带 `scope`、`action` 和 `params` 的请求。宿主以锁串行处理同一局面的读写，向当前文档发出 `studio.progress` 事件。
 
 | 入口 | 数据与行为 |
 |---|---|
-| `game.create / snapshot / play / undo` | 返回局面、合法着法和版本号。写操作携带预期版本，冲突时重新取快照 |
-| `search.start / cancel / status` | 启动立即返回任务 ID。主动取消必须传到 `ca_job_cancel`，仅停止前端等待无法终止原生任务 |
-| `search.progress / search.finished` | 推送任务 ID、局面版本、序号、主变化、访问数、融合策略、AB 耗时及终态 |
-| `training.start / stop / status` | 由 Python 调度独立训练进程，合并进度后发送 `training.progress`，支持重新连接 |
+| `new / snapshot / play / undo / goto` | 返回局面、合法着法和版本号。写操作携带预期版本，冲突时重新取快照 |
+| `search / cancel / snapshot` | 启动立即返回任务 ID。主动取消必须传到 `ca_job_cancel`，仅停止前端等待无法终止原生任务 |
+| `studio.progress` | 推送局面版本、序号、搜索统计和终态。AI 落子后前一位置的分析保存在对应棋谱节点 |
+| `save / load / list / import` | 保存、载入、列出或校验导入棋谱树 |
+| `training.start / stop / status`（后续阶段） | 由 Python 调度独立训练进程，合并进度后发送 `training.progress`，支持重新连接 |
 
 对局页以棋盘为主，侧栏提供引擎模式、时间预算与候选着法。分析页按着法展示网络先验、MCTS 访问占比、AB 评估和最终选择，未评估的字段显示空值。训练页分开展示每小时有效样本数和对战得分，便于比较不同融合策略。
 
@@ -121,7 +122,7 @@ Vue 通过 `@serpens-app/api/core` 的 `invoke` 调用 Python 的 `@app.command`
 
 1. Vue 管理绘制和用户输入。Serpens 命令通过单一对局执行队列访问原生对局句柄，同一局的走子、撤销和搜索快照严格串行。耗时搜索在 C++ 工作线程执行。提供人机、双人、AI 对战、提示、悔棋、翻转和复盘。
 2. 每次走子、悔棋、切换棋种或加载棋谱均更新对局版本号。提交搜索时 C++ 复制局面与历史快照，固定模型版本，立即返回任务句柄。
-3. Python 每 100 ms 轮询原生任务，合并统计后通过 Serpens 事件发给 Vue。页面重新加载时先订阅，再读取快照，按序号去重。只接收与当前对局版本、任务 ID 匹配的结果，落子前由对局服务再校验合法性。
+3. Python 每次等待原生任务至多 90 ms，合并统计后通过 Serpens 事件发给 Vue。页面重新加载时先订阅，再读取快照，按序号去重。只接收与当前对局版本、任务 ID 匹配的结果，落子前由对局服务再校验合法性。
 4. 悔棋或切换局面时发出取消信号，后台回收任务。主线程禁止阻塞等待搜索退出。关闭应用时先停止提交，再取消、等待、释放，最后卸载运行时。
 
 ### 自博弈、训练与资源
@@ -141,7 +142,7 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ## 5. 跨语言契约
 
-[M1 头文件](../native/include/chessalpha.h)定义当前已导出的符号。[扩展草案](contracts/chessalpha.h)保留后续 Job 和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
+[M2 头文件](../native/include/chessalpha.h)定义 ABI 2 与当前已导出的符号。[扩展草案](contracts/chessalpha.h)保留后续 Dataset 等接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
 
 | 资源 | 创建与所有权 | 生命周期 |
 |---|---|---|

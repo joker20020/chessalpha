@@ -1,0 +1,38 @@
+export type Variant = "chess" | "xiangqi"
+export type Config = { threads: number; depth: number; time_ms: number; lmr: boolean }
+export type Report = {
+  score: number
+  depth: number
+  pv: string[]
+  bestmove: string
+  nodes: number
+  elapsed_ms: number
+  state: string
+  stop_reason: string
+  request_id: string
+  config: Config
+}
+export type Snapshot = {
+  seq: number
+  version: number
+  variant: Variant
+  start: string
+  fen: string
+  turn: "w" | "b"
+  in_check: boolean
+  legal_moves: string[]
+  last_move: string
+  result: string
+  reason: string
+  ply: number
+  cursor: number
+  tree: [number | null, string][]
+  line: number[]
+  record_id: number | null
+  title: string
+  rules: string
+  config: Config
+  analysis: Report | null
+  running: boolean
+}
+export type RecordItem = { id: number; title: string; variant: Variant; updated: string; result: string }

@@ -1,14 +1,15 @@
 """Typed ctypes boundary for the native ChessAlpha game API."""
+
 import ctypes as C
 import json
 import os
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 BUFFER_SMALL = 1
 
 
@@ -46,6 +47,11 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_game_undo": [handle],
         "ca_game_snapshot": [handle, *output],
         "ca_game_perft": [handle, C.c_uint32, C.c_uint32, *output],
+        "ca_job_submit": [handle, handle, string, C.POINTER(handle)],
+        "ca_job_poll": [handle, C.POINTER(C.c_uint32), *output],
+        "ca_job_cancel": [handle],
+        "ca_job_wait": [handle, C.c_uint32],
+        "ca_job_destroy": [handle],
     }
     for name, args in signatures.items():
         function = getattr(dll, name)
@@ -77,6 +83,18 @@ class _Resource:
             raise StateError("resource closed")
         return self._handle
 
+    def _read(self, function, *args, capacity=4096):
+        with self._lock:
+            needed = C.c_uint64()
+            while True:
+                dst = C.create_string_buffer(capacity)
+                status = function(self._open(), *args, dst, capacity, C.byref(needed))
+                if status == BUFFER_SMALL and needed.value > capacity:
+                    capacity = needed.value
+                    continue
+                _check(self._dll, status)
+                return json.loads(dst.value)
+
     def close(self):
         with self._lock:
             if self._handle:
@@ -93,15 +111,16 @@ class _Resource:
 
 
 class Runtime(_Resource):
-    def __init__(self, library=None):
+    def __init__(self, library=None, *, threads=1):
         dll = load_library(library)
         handle = C.c_void_p()
-        _check(dll, dll.ca_runtime_create(b'{"schema":1}', C.byref(handle)))
+        config = json.dumps({"schema": 1, "threads": threads}).encode()
+        _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
         self._destroy = dll.ca_runtime_destroy
         self._own(dll, handle, self._destroy)
 
     def game(self, variant="chess", *, start="startpos", moves=(), rules=None):
-        config = dict(schema=1, variant=variant, start=start, moves=list(moves))
+        config = {"schema": 1, "variant": variant, "start": start, "moves": list(moves)}
         if rules is not None:
             config["rules"] = rules
         return Game(self, config)
@@ -109,6 +128,7 @@ class Runtime(_Resource):
 
 class Game(_Resource):
     def __init__(self, runtime, config):
+        self._runtime = runtime
         payload = json.dumps(config, ensure_ascii=False).encode("utf-8")
         dll = runtime._dll
         handle = C.c_void_p()
@@ -127,22 +147,71 @@ class Game(_Resource):
         with self._lock:
             _check(self._dll, self._dll.ca_game_undo(self._open()))
 
-    def _read(self, function, *args, capacity=4096):
-        with self._lock:
-            needed = C.c_uint64()
-            while True:
-                dst = C.create_string_buffer(capacity)
-                status = function(self._open(), *args, dst, capacity, C.byref(needed))
-                if status == BUFFER_SMALL and needed.value > capacity:
-                    capacity = needed.value
-                    continue
-                _check(self._dll, status)
-                return json.loads(dst.value)
-
     def snapshot(self):
         return self._read(self._dll.ca_game_snapshot)
+
+    def search(self, **options):
+        with self._lock:
+            return Job(self, options)
 
     def perft(self, depth: int, *, divide=False):
         if type(depth) is not int or not 0 <= depth <= 6:
             raise ValueError("perft depth must be an integer in 0..6")
         return self._read(self._dll.ca_game_perft, depth, int(bool(divide)), capacity=16384)
+
+
+class Job(_Resource):
+    """A snapshot search. Closing an unfinished job cancels and drains it."""
+
+    def __init__(self, game, options):
+        runtime = game._runtime
+        dll = runtime._dll
+        handle = C.c_void_p()
+        data = json.dumps(dict(schema=1, kind="search", **options)).encode()
+        _check(dll, dll.ca_job_submit(runtime._open(), game._open(), data, C.byref(handle)))
+        self._readers = 0
+        self._destroy = dll.ca_job_destroy
+        self._own(dll, handle, self._destroy, runtime)
+        self._idle = Condition(self._lock)
+
+    @staticmethod
+    def _release(destroy, handle, owner):
+        owner._dll.ca_job_cancel(handle)
+        owner._dll.ca_job_wait(handle, 0xFFFFFFFF)
+        destroy(handle)
+
+    def cancel(self):
+        with self._lock:
+            _check(self._dll, self._dll.ca_job_cancel(self._open()))
+
+    def wait(self, timeout_ms=0xFFFFFFFF):
+        if not 0 <= timeout_ms <= 0xFFFFFFFF:
+            raise ValueError("invalid timeout")
+        # Pin the handle without blocking cancel or poll while the GIL is released.
+        with self._idle:
+            handle = self._open()
+            self._readers += 1
+        try:
+            status = self._dll.ca_job_wait(handle, timeout_ms)
+            if status == 3:
+                return False
+            _check(self._dll, status)
+            return True
+        finally:
+            with self._idle:
+                self._readers -= 1
+                self._idle.notify_all()
+
+    def poll(self):
+        state = C.c_uint32()
+        result = self._read(self._dll.ca_job_poll, C.byref(state))
+        result["state"] = ("queued", "running", "done", "cancelled", "failed")[state.value]
+        return result
+
+    def close(self):
+        with self._lock:
+            if self._handle:
+                self.cancel()
+                self.wait()
+                self._idle.wait_for(lambda: not self._readers)
+                super().close()

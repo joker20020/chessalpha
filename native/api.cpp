@@ -1,6 +1,7 @@
 #define CA_BUILD_DLL
 #include "include/chessalpha.h"
 #include "core/position.hpp"
+#include "runtime/scheduler.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -12,7 +13,13 @@ using Json = nlohmann::json;
 using Board = std::variant<ca::Chess,ca::Xiangqi>;
 
 struct ca_runtime {
-    std::atomic<unsigned> games{0};
+    std::atomic<unsigned> games{0}, jobs{0};
+    ca::Scheduler scheduler;
+    explicit ca_runtime(int threads):scheduler(threads) {}
+};
+struct ca_job {
+    ca_runtime* parent;
+    std::shared_ptr<ca::Task> task;
 };
 struct ca_game {
     ca_runtime* parent;
@@ -49,6 +56,13 @@ int protect(F action) noexcept {
 
 void require(bool ok,const char* msg) {
     if (!ok) throw ApiError{CA_INVALID,msg};
+}
+
+int limit(const Json& j,const char* name,int fallback,int low,int high) {
+    if (!j.contains(name)) return fallback;
+    const auto& n=j.at(name);
+    require(n.is_number_integer() && n>=low && n<=high,"invalid search limit");
+    return n.get<int>();
 }
 
 Json parse(const char* raw, std::initializer_list<std::string_view> fields) {
@@ -95,15 +109,15 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
     return protect([&] {
         require(out,"null output");
         *out=nullptr;
-        parse(raw,{});
-        *out=new ca_runtime;
+        auto j=parse(raw,{"threads"});
+        *out=new ca_runtime(limit(j,"threads",1,1,32));
     });
 }
 
 int32_t CA_CALL ca_runtime_destroy(ca_runtime* r) {
     return protect([&] {
         require(r,"null runtime");
-        if (r->games.load()) throw ApiError{CA_STATE,"close games before runtime"};
+        if (r->games || r->jobs) throw ApiError{CA_STATE,"close games and jobs before runtime"};
         delete r;
     });
 }
@@ -158,6 +172,76 @@ int32_t CA_CALL ca_game_snapshot(const ca_game* g,char* dst,uint64_t size,uint64
         require(g && needed && (dst || !size),"invalid snapshot argument");
         auto copy=g->board;
         write_json(std::visit([](auto& p){ return snapshot(p); }, copy),dst,size,needed);
+    });
+}
+
+int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_job** out) {
+    return protect([&] {
+        require(out,"null job output");
+        *out=nullptr;
+        require(r && g && g->parent==r,"invalid game owner");
+        auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
+                          "tt","ordering","pvs","lmr","quiescence"});
+        require(j.at("kind")=="search" && j.value("mode","ab")=="ab","expected AB search");
+        ca::Options opt;
+        int max=r->scheduler.capacity();
+        opt.threads=limit(j,"threads",max,1,max);
+        opt.depth=limit(j,"depth",4,1,64);
+        opt.time_ms=limit(j,"time_ms",0,0,3600000);
+        opt.max_nodes=limit(j,"nodes",0,0,2000000000);
+        opt.tt=j.value("tt",true);
+        opt.pvs=j.value("pvs",true);
+        opt.ordering=j.value("ordering",true);
+        opt.lmr=j.value("lmr",true);
+        opt.quiescence=j.value("quiescence",true);
+        auto task=std::make_shared<ca::Task>(g->board,opt,j.value("request_id",""));
+        auto job=std::make_unique<ca_job>(r,task);
+        r->scheduler.submit(task);
+        ++r->jobs;
+        *out=job.release();
+    });
+}
+
+int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(j && state && needed && (dst || !size),"invalid poll arguments");
+        auto& t=*j->task;
+        std::lock_guard lock(t.mutex);
+        auto& b=t.budget;
+        auto& v=t.report;
+        *state=t.state;
+        write_json({{"schema",1},{"request_id",t.id},{"depth",v.depth},{"score",v.score},
+                    {"bestmove",v.pv.empty() ? "" : v.pv[0]},{"pv",v.pv},
+                    {"elapsed_ms",t.state==CA_RUNNING ? b.elapsed() : v.elapsed},
+                    {"nodes",b.nodes.load()},{"qnodes",b.quiet_nodes.load()},
+                    {"tt_hits",b.hits.load()},{"reductions",b.reductions.load()},
+                    {"threads",b.opt.threads},{"stop_reason",v.reason}},dst,size,needed);
+    });
+}
+
+int32_t CA_CALL ca_job_cancel(ca_job* j) {
+    return protect([&]{require(j,"null job"); j->task->cancel();});
+}
+
+int32_t CA_CALL ca_job_wait(ca_job* j,uint32_t ms) {
+    return protect([&] {
+        require(j,"null job");
+        auto& t=*j->task;
+        std::unique_lock lock(t.mutex);
+        if (!t.done.wait_for(lock,std::chrono::milliseconds(ms),[&]{return t.state>=CA_DONE;}))
+            throw ApiError{CA_TIMEOUT,"job not finished"};
+    });
+}
+
+int32_t CA_CALL ca_job_destroy(ca_job* j) {
+    return protect([&] {
+        require(j,"null job");
+        {
+            std::lock_guard lock(j->task->mutex);
+            if (j->task->state<CA_DONE) throw ApiError{CA_STATE,"job still active"};
+        }
+        --j->parent->jobs;
+        delete j;
     });
 }
 

@@ -1,0 +1,12 @@
+[[capabilities]]
+windows = ["main"]
+platforms = ["windows", "linux", "macos"]
+origin = "app"
+
+[[capabilities.grants]]
+permission = "studio:command"
+allow = ["desktop"]
+
+[[capabilities.grants]]
+permission = "studio:watch"
+allow = ["desktop"]

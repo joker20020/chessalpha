@@ -1,4 +1,5 @@
 """Command-line access to game snapshots and native perft."""
+
 import argparse
 import json
 from pathlib import Path
@@ -16,6 +17,11 @@ def main():
     parser.add_argument("--undo", type=int, default=0, help="number of half-moves to take back")
     parser.add_argument("--perft", type=int, choices=range(7))
     parser.add_argument("--divide", action="store_true", help="report counts per root move")
+    parser.add_argument("--search", type=int, metavar="DEPTH", help="search with Alpha-Beta")
+    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--time-ms", type=int, default=0)
+    parser.add_argument("--nodes", type=int, default=0)
+    parser.add_argument("--no-lmr", action="store_true")
     args = parser.parse_args()
     if args.divide and args.perft is None:
         parser.error("--divide requires --perft")
@@ -23,12 +29,22 @@ def main():
         parser.error("--undo cannot be negative")
     try:
         fen = args.fen_file.read_text(encoding="utf-8-sig").strip() if args.fen_file else args.fen
-        with Runtime() as runtime, runtime.game(args.variant, start=fen, moves=args.moves) as game:
+        with (
+            Runtime(threads=args.threads) as runtime,
+            runtime.game(args.variant, start=fen, moves=args.moves) as game,
+        ):
             for _ in range(args.undo):
                 game.undo()
             result = game.snapshot()
             if args.perft is not None:
                 result["perft"] = game.perft(args.perft, divide=args.divide)
+            if args.search is not None:
+                with game.search(
+                    depth=args.search, time_ms=args.time_ms, nodes=args.nodes, lmr=not args.no_lmr
+                ) as job:
+                    while not job.wait(100):
+                        pass
+                    result["search"] = job.poll()
             print(json.dumps(result, indent=2))
     except (OSError, EngineError, ValueError) as error:
         parser.error(str(error))

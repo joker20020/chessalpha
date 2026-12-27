@@ -1,0 +1,8 @@
+[app]
+id = "chessalpha"
+version = "0.2.0"
+title = "ChessAlpha"
+entry = "app:create_app"
+windows = ["main"]
+width = 1180
+height = 850

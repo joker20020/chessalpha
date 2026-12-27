@@ -73,6 +73,15 @@ public:
     explicit Position(std::string_view fen = "startpos") { load(fen == "startpos" ? start : fen); }
     bool operator==(const Position&) const = default;
     const State& state() const { return st; }
+    char piece(int i) const { return board[i]; }
+    // TT bounds depend on the reversible path, not just the board.
+    Key context_key() const {
+        Key h=random_key(st.half);
+        auto count=std::min<std::size_t>(st.half,history.size());
+        for (auto i=history.size()-count; i<history.size(); ++i)
+            h=random_key(h ^ history[i].before.key);
+        return h;
+    }
     std::size_t ply() const { return history.size(); }
     std::string last_move() const { return history.empty() ? "" : text(history.back().move); }
     static std::string coord(int sq) { return {char('a'+sq%W), char(base+sq/W)}; }

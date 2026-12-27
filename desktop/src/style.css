@@ -1,0 +1,520 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  font:
+    14px "Microsoft YaHei UI",
+    "Segoe UI",
+    sans-serif;
+  color: #213c36;
+  background: #f2f3ef;
+  --green: #166348;
+  --muted: #687c75;
+  --border: #dfe5df;
+}
+body,
+h3,
+p {
+  margin: 0;
+}
+body {
+  min-width: 740px;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button,
+select {
+  cursor: pointer;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #fff;
+  padding: 9px 14px;
+  transition: background 0.14s;
+}
+button:hover:not(:disabled) {
+  background: #edf4ee;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.38;
+}
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid #d2994b;
+}
+svg.lucide {
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.8;
+  flex: none;
+}
+header,
+.row,
+.player,
+.tools,
+.buttons,
+nav,
+h3,
+.brand,
+.playback,
+.status {
+  display: flex;
+  align-items: center;
+}
+header {
+  height: 70px;
+  color: #fcfcf4;
+  background: #153c33;
+  justify-content: space-between;
+  padding: 0 4vw;
+  position: relative;
+}
+.brand {
+  font: bold 24px Georgia;
+  gap: 10px;
+  letter-spacing: -0.5px;
+}
+.brand span {
+  font: 34px "Segoe UI Symbol";
+  color: #edc481;
+  line-height: 1;
+}
+.tools {
+  gap: 14px;
+}
+header button {
+  background: transparent;
+  border: 0;
+  color: #d8e4de;
+}
+header button:hover:not(:disabled) {
+  background: #ffffff19;
+}
+.gold,
+.gold:hover:not(:disabled) {
+  background: #efc886;
+  color: #253c34;
+  font-weight: 600;
+}
+.gold:hover:not(:disabled) {
+  background: #ffda9f;
+}
+nav {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px;
+  background: #0d2b25;
+  border-radius: 12px;
+  gap: 3px;
+}
+nav button {
+  padding: 8px 20px;
+  color: #b9cec6;
+}
+nav button.active,
+nav button.active:hover:not(:disabled) {
+  background: #396358;
+  color: white;
+}
+main {
+  height: calc(100dvh - 70px);
+  min-height: 630px;
+  max-width: 1360px;
+  margin: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(322px, 32vw, 408px);
+  padding: 22px 4vw 24px;
+  gap: 3.4vw;
+}
+.arena {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  min-height: 0;
+  --size: min(100%, max(440px, calc((100dvh - 216px) * 0.9064)));
+}
+.board,
+.player {
+  width: var(--size);
+}
+.board {
+  position: relative;
+  box-shadow:
+    0 9px 24px #48381b20,
+    0 3px 5px #4b331a2b;
+  border-radius: 14px;
+  user-select: none;
+}
+.board.western {
+  width: min(100%, max(440px, calc(100dvh - 216px)));
+}
+.board > svg {
+  display: block;
+  width: 100%;
+}
+.pick {
+  cursor: pointer;
+}
+.pick:hover circle {
+  filter: brightness(1.045);
+}
+.stone,
+.river {
+  font:
+    bold 33px KaiTi,
+    STKaiti,
+    SimSun,
+    serif;
+}
+.river {
+  font-weight: normal;
+  font-size: 34px;
+}
+.player {
+  gap: 10px;
+  height: 50px;
+  flex-shrink: 0;
+}
+.player:first-child {
+  padding-bottom: 10px;
+}
+.player:last-child {
+  padding-top: 10px;
+}
+.player strong {
+  font-size: 15px;
+}
+.avatar {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  background: #f7e4cd;
+  border: 1px solid #e7d2ba;
+  color: #9b4937;
+  border-radius: 10px;
+}
+.avatar.dark {
+  background: #254a40;
+  border-color: #254a40;
+  color: #f5edcf;
+}
+small,
+.sub,
+label,
+.icon,
+p,
+.branches {
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.icon,
+.playback button {
+  background: transparent;
+  border: 0;
+  padding: 6px 9px;
+}
+.player button {
+  margin-left: auto;
+}
+aside {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+}
+.panel {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 17px 20px;
+  box-shadow: 0 2px 4px #17312504;
+}
+.row {
+  justify-content: space-between;
+  gap: 10px;
+}
+.status {
+  gap: 10px;
+  font-size: 17px;
+}
+i {
+  width: 9px;
+  height: 9px;
+  background: #37855d;
+  box-shadow: 0 0 0 4px #e5f3eb;
+  border-radius: 50%;
+  margin-left: 4px;
+}
+i.check {
+  background: #b8442d;
+  box-shadow: 0 0 0 4px #fce4dc;
+}
+.setup .row + .row {
+  margin-top: 12px;
+}
+select,
+input,
+textarea {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: #f9faf8;
+  accent-color: var(--green);
+}
+select {
+  font-size: 13px;
+  min-width: 150px;
+}
+h3 {
+  font-size: 16px;
+  gap: 9px;
+}
+h3 svg.lucide {
+  color: var(--green);
+  width: 19px;
+  height: 19px;
+}
+.sub {
+  margin: 6px 0 15px;
+}
+.metrics {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+}
+.metrics b {
+  display: block;
+  font:
+    600 16px "Segoe UI",
+    sans-serif;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.metrics div:first-child b {
+  color: var(--green);
+}
+.pv {
+  display: flex;
+  gap: 12px;
+  border-radius: 9px;
+  background: #f2f6f2;
+  padding: 11px 12px;
+  margin: 14px 0;
+  align-items: center;
+}
+.pv label {
+  flex-shrink: 0;
+}
+.pv span {
+  font:
+    13px Consolas,
+    "Microsoft YaHei UI",
+    monospace;
+  overflow-wrap: anywhere;
+  line-height: 18px;
+  max-height: 54px;
+  overflow: auto;
+  color: #355d50;
+}
+.buttons {
+  gap: 10px;
+}
+.buttons button {
+  flex: 1;
+  padding: 10px 4px;
+}
+.primary {
+  background: var(--green);
+  color: white;
+  border-color: var(--green);
+}
+.primary:hover:not(:disabled) {
+  background: #104935;
+}
+.moves {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 165px;
+  padding-bottom: 10px;
+}
+.sheet {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin-top: 10px;
+}
+.table-head,
+.turn {
+  display: grid;
+  grid-template-columns: 22% 39% 39%;
+  align-items: center;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 32px;
+}
+.table-head {
+  background: #f4f6f3;
+  position: sticky;
+  top: 0;
+  border-radius: 6px;
+}
+.empty {
+  text-align: center;
+  padding: 18px 0;
+  color: #83948e;
+  font-size: 13px;
+}
+.move {
+  font:
+    15px Consolas,
+    monospace;
+  border: 0;
+  padding: 7px;
+  color: #243c36;
+}
+.current {
+  background: #dcefe4;
+  color: var(--green);
+  font-weight: bold;
+}
+.playback {
+  border-top: 1px solid var(--border);
+  justify-content: space-around;
+  padding-top: 9px;
+}
+.playback button {
+  padding: 6px 16px;
+  color: #24433a;
+}
+.branches {
+  padding: 5px 0;
+  white-space: nowrap;
+  overflow: auto;
+}
+.branches button {
+  padding: 4px 8px;
+  margin-left: 6px;
+}
+.overlay,
+.loading {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #102c255c;
+  z-index: 1;
+}
+.loading {
+  background: #f2f3ef;
+  top: 70px;
+}
+.modal {
+  display: grid;
+  gap: 16px;
+  width: 398px;
+  max-height: 80vh;
+  overflow: auto;
+  padding: 24px;
+  box-shadow: 0 18px 58px #0d29252b;
+}
+.modal label {
+  display: grid;
+  gap: 9px;
+}
+.modal input,
+.modal select,
+.modal textarea {
+  width: 100%;
+  color: #1b4034;
+}
+.record {
+  justify-content: space-between;
+  text-align: left;
+  word-break: break-all;
+}
+.record small {
+  display: block;
+  margin-top: 6px;
+}
+.toast,
+.promotion {
+  position: fixed;
+  bottom: 42px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: white;
+  padding: 12px 20px;
+  background: #173d33;
+  z-index: 5;
+  border-radius: 12px;
+}
+.promotion {
+  position: absolute;
+  bottom: 40%;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  white-space: nowrap;
+}
+.promotion button {
+  color: #173d33;
+  font: 24px "Segoe UI Symbol";
+}
+.promotion button:last-child {
+  font-size: 14px;
+}
+@media (max-height: 760px), (max-width: 950px) {
+  header {
+    height: 58px;
+    padding: 0 2vw;
+  }
+  main {
+    height: calc(100dvh - 58px);
+    padding: 12px 2vw;
+    gap: 2vw;
+    min-height: 570px;
+  }
+  .panel {
+    padding: 10px 14px;
+  }
+  aside {
+    gap: 9px;
+  }
+  .sub {
+    margin: 3px 0 8px;
+  }
+  .pv {
+    margin: 9px 0;
+    padding: 8px;
+  }
+  .tools {
+    gap: 2px;
+  }
+  .tools button {
+    padding: 7px 10px;
+  }
+  nav button {
+    padding: 7px 12px;
+  }
+  .setup .row + .row {
+    margin-top: 6px;
+  }
+}

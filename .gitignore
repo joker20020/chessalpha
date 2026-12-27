@@ -5,3 +5,10 @@ build/
 runs/
 *.pyc
 *.tmp
+node_modules/
+dist/
+desktop/src-serpens/brownfield/
+desktop/src-serpens/isolation/
+desktop/src-serpens/sdk/
+*.sqlite3*
+*.tsbuildinfo

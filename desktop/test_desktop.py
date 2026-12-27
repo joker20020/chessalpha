@@ -1,0 +1,150 @@
+"""Exercise real Vue controls, Serpens permissions and WebView lifecycle."""
+
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from serpens.testing import InvokeError, desktop
+
+
+def exercise(t):
+    def wait(expr):
+        t.wait(lambda: t.js(expr), timeout=10, description=expr)
+
+    def click(selector):
+        node = "document.querySelector(" + json.dumps(selector) + ")"
+        wait(f"!!{node} && !{node}.disabled")
+        t.js(f"{node}.dispatchEvent(new MouseEvent('click',{{bubbles:true}}))")
+
+    def fill(selector, text, event="input"):
+        t.js(f"""(() => {{
+          const e = document.querySelector({json.dumps(selector)})
+          e.value={json.dumps(text)}
+          e.dispatchEvent(new Event('{event}',{{bubbles:true}}))
+        }})()""")
+
+    def state():
+        return t.invoke("studio.action", {"scope": "desktop", "action": "snapshot", "params": {}})[
+            "data"
+        ]
+
+    def move(m):
+        click('[data-square="' + m[:2] + '"]')
+        click('[data-square="' + m[2:] + '"]')
+
+    def ready():
+        try:
+            wait("!!document.querySelector('main')")
+        except TimeoutError:
+            print(t.js("document.body.innerText"))
+            raise
+
+    ready()
+    try:
+        t.invoke("studio.action", {"scope": "wrong", "action": "snapshot", "params": {}})
+        raise AssertionError("scope was not checked")
+    except InvokeError as err:
+        assert "PERMISSION_DENIED" in str(err)
+    assert t.js("document.querySelectorAll('[data-square]').length") == 90
+    assert t.js(
+        "document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight"
+    )
+    click("#flip")
+    click("#flip")
+    click("#settings")
+    fill("#limit", "900")
+    click("#apply-settings")
+    wait("!document.querySelector('.modal')")
+    assert state()["config"]["time_ms"] == 900
+    move("b2e2")
+    wait(
+        "document.querySelectorAll('.move').length===2 && document.querySelector('main').dataset.running==='false'"
+    )
+    assert state()["turn"] == "w"
+    click("#undo")
+    wait("document.querySelector('.move.current')?.textContent==='b2e2'")
+    click("#analyze")
+    wait("!!document.querySelector('#stop')")
+    click("#stop")
+    wait("!!document.querySelector('#analyze')")
+    assert state()["ply"] == 1
+    print("Xiangqi interaction, engine reply, undo, stop, permissions OK", flush=True)
+
+    fill("#mode", "manual", "change")
+    click("#new")
+    fill("#fen", "4k4/9/3R1R3/R8/9/9/9/9/9/3K5 w - - 0 1")
+    click("#confirm-new")
+    wait("!document.querySelector('.modal')")
+    move("a6a8")
+    wait("document.querySelector('main').dataset.result==='1-0'")
+    for variant in ("xiangqi", "chess"):
+        if variant == "chess":
+            click('[data-variant="chess"]')
+            wait("document.querySelectorAll('[data-square]').length===64")
+            for i, m in enumerate(["f2f3", "e7e5", "g2g4", "d8h4"], 1):
+                move(m)
+                wait(f"document.querySelectorAll('.move').length==={i}")
+            wait("document.querySelector('main').dataset.result==='0-1'")
+        final = state()
+        click("#save")
+        fill("#title", variant)
+        click("#confirm-save")
+        wait("!document.querySelector('.modal')")
+        click("#first")
+        wait("document.querySelector('#first').disabled")
+        click("#last")
+        wait("document.querySelector('#last').disabled")
+        assert state()["fen"] == final["fen"]
+        click("#library")
+        click(".record")
+        wait("!document.querySelector('.modal')")
+        assert state()["fen"] == final["fen"]
+        print(variant, "finished, replayed and restored", flush=True)
+    click("#first")
+    wait("document.querySelector('#first').disabled")
+    move("e2e4")
+    wait("document.querySelector('.move.current')?.textContent==='e2e4'")
+    click("#undo")
+    wait("document.querySelectorAll('.branches button').length===2")
+    click("#library")
+    click("#exchange")
+    assert len(json.loads(t.js("document.querySelector('#json').value"))["moves"]) == 5
+    click("#import")
+    wait("!document.querySelector('.modal')")
+    assert len(state()["tree"]) == 6
+    click("#analyze")
+    wait("/[a-h][1-8][a-h][1-8]/.test(document.querySelector('#pv').textContent)")
+    wait("!!document.querySelector('#analyze')")
+    assert state()["analysis"]["depth"] > 0
+    old_version = state()["version"]
+    t.js("setTimeout(()=>location.reload(),50)")
+    t.wait(lambda: t.app.state["studio"].version > old_version, description="reload disconnect")
+    ready()
+    wait("document.querySelectorAll('.branches button').length===2")
+    result = t.invoke(
+        "studio.action",
+        {
+            "scope": "desktop",
+            "action": "search",
+            "params": {
+                "version": state()["version"],
+                "apply": True,
+                "config": {"threads": 4, "time_ms": 30000, "depth": 24, "lmr": True},
+            },
+        },
+    )
+    assert result["data"]["running"]
+    print("Branch navigation, analysis, reload OK", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        os.environ["CHESSALPHA_DATA"] = directory
+        with desktop(Path(__file__).parent / "src-serpens") as test:
+            studio = test.app.state["studio"]
+            exercise(test)
+        assert studio.active is None, "window closed with active search"
+        studio.close()
+        assert not studio.watchers
+        print("WebView close and job cleanup OK")

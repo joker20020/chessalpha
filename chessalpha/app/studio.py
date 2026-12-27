@@ -1,0 +1,256 @@
+"""One serialized game session. Native jobs own their snapshot until drained."""
+
+from threading import RLock, Thread, current_thread
+from uuid import uuid4
+
+from ..bindings import Runtime
+from .records import Records
+
+
+def path(tree, cursor):
+    indices = []
+    while cursor:
+        indices.append(cursor)
+        cursor = tree[cursor]["parent"]
+    return indices[::-1]
+
+
+class Studio:
+    def __init__(self, db, emit=lambda data: None):
+        self.lock = RLock()
+        self.runtime = Runtime(threads=8)
+        self.records = Records(db)
+        self.emit = emit
+        self.version = self.seq = 0
+        self.game = self.active = None
+        self.watchers = set()
+        self.closed = False
+        self.config = {"depth": 6, "time_ms": 1500, "threads": 4, "lmr": True}
+        self._new("xiangqi")
+
+    def _invalidate(self):
+        self.version += 1
+        if self.active:
+            self.active.cancel()
+            self.active = None
+        self.progress = None
+
+    def _new(self, variant, start="startpos"):
+        game = self.runtime.game(variant, start=start)
+        self._invalidate()
+        if self.game:
+            self.game.close()
+        self.game = game
+        self.start = game.snapshot()["fen"]
+        self.tree = [{"parent": None, "move": "", "analysis": None}]
+        self.cursor = 0
+        self.record_id = None
+        self.title = ""
+
+    def _play(self, move):
+        self.game.play(move)
+        self._invalidate()
+        for i, node in enumerate(self.tree):
+            if node["parent"] == self.cursor and node["move"] == move:
+                self.cursor = i
+                return
+        self.tree.append({"parent": self.cursor, "move": move, "analysis": None})
+        self.cursor = len(self.tree) - 1
+
+    def _restore(self, data, cursor):
+        tree = data["tree"]
+        if type(cursor) is not int or not 0 <= cursor < len(tree):
+            raise ValueError("无效的棋谱位置")
+        game = self.runtime.game(
+            data["variant"],
+            start=data["start"],
+            rules=data["rules"],
+            moves=[tree[i]["move"] for i in path(tree, cursor)],
+        )
+        self._invalidate()
+        self.game.close()
+        self.game, self.cursor, self.tree = game, cursor, tree
+        self.start, self.record_id, self.title = data["start"], data["id"], data["title"]
+        self.config = data["config"]
+
+    def _data(self):
+        snap = self.game.snapshot()
+        return {
+            "id": self.record_id,
+            "title": self.title,
+            "variant": snap["variant"],
+            "rules": snap["rules"],
+            "start": self.start,
+            "cursor": self.cursor,
+            "result": snap["result"],
+            "reason": snap["reason"],
+            "config": self.config,
+            "tree": self.tree,
+        }
+
+    def _import_tree(self, record):
+        # Immutable ancestry by index. Replay every branch on a temporary game
+        # before touching the current board, including branches off the cursor.
+        if (
+            not isinstance(record, dict)
+            or record["schema"] != 1
+            or not isinstance(record["moves"], list)
+        ):
+            raise ValueError("棋谱格式不兼容")
+        if len(record["moves"]) > 2000:
+            raise ValueError("棋谱超过 2000 手")
+        tree = [{"parent": None, "move": "", "analysis": None}]
+        with self.runtime.game(
+            record["variant"], start=record["start"], rules=record["rules"]
+        ) as tmp:
+            start = tmp.snapshot()["fen"]
+            current = 0
+            for parent, move in record["moves"]:
+                if type(parent) is not int or not 0 <= parent < len(tree):
+                    raise ValueError("无效的棋谱分支")
+                if current != parent:
+                    while current:
+                        tmp.undo()
+                        current = tree[current]["parent"]
+                    for idx in path(tree, parent):
+                        tmp.play(tree[idx]["move"])
+                tmp.play(move)
+                current = len(tree)
+                tree.append({"parent": parent, "move": move, "analysis": None})
+        title = record.get("title", "")
+        if not isinstance(title, str) or len(title) > 80:
+            raise ValueError("无效的棋谱名称")
+        self._restore(
+            {
+                "tree": tree,
+                "start": start,
+                "variant": record["variant"],
+                "rules": record["rules"],
+                "title": title,
+                "id": None,
+                "config": self.config,
+            },
+            record["cursor"],
+        )
+
+    def _snapshot(self):
+        self.seq += 1
+        return dict(
+            **self.game.snapshot(),
+            version=self.version,
+            seq=self.seq,
+            record_id=self.record_id,
+            title=self.title,
+            cursor=self.cursor,
+            start=self.start,
+            line=path(self.tree, self.cursor),
+            config=self.config,
+            tree=[[n["parent"], n["move"]] for n in self.tree],
+            analysis=self.progress or self.tree[self.cursor]["analysis"],
+            running=self.active is not None,
+        )
+
+    def _configure(self, config):
+        if (
+            not isinstance(config, dict)
+            or config.keys() != self.config.keys()
+            or type(config["lmr"]) is not bool
+        ):
+            raise ValueError("搜索参数无效")
+        for key, low, high in (("depth", 1, 32), ("time_ms", 1, 60000), ("threads", 1, 8)):
+            if type(config[key]) is not int or not low <= config[key] <= high:
+                raise ValueError("搜索参数超出范围")
+        self.config = dict(config)
+
+    def _search(self, apply, config):
+        if self.game.snapshot()["result"] != "*":
+            raise ValueError("对局已结束")
+        self._configure(config)
+        self._invalidate()
+        job = self.game.search(request_id=uuid4().hex, **config)
+        self.active = job
+        self.progress = {**job.poll(), "config": self.config}
+        worker = Thread(target=self._watch, args=(job, self.version, apply), daemon=True)
+        self.watchers.add(worker)
+        worker.start()
+
+    def _watch(self, job, version, apply):
+        try:
+            while True:
+                done = job.wait(90)
+                result = job.poll()
+                with self.lock:
+                    if self.closed or self.active is not job or self.version != version:
+                        return
+                    self.progress = {**result, "config": self.config}
+                    if done:
+                        self.active = None
+                        if result["state"] == "done":
+                            self.tree[self.cursor]["analysis"] = self.progress
+                            if apply and result["bestmove"] in self.game.snapshot()["legal_moves"]:
+                                self._play(result["bestmove"])
+                    snapshot = self._snapshot()
+                self.emit(snapshot)
+                if done:
+                    return
+        finally:
+            job.close()
+            with self.lock:
+                self.watchers.discard(current_thread())
+
+    def dispatch(self, action, params):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("session closed")
+            if action == "snapshot":
+                return self._snapshot()
+            if action == "list":
+                return self.records.list()
+            if params.get("version") != self.version:
+                raise ValueError("局面已变化，请重新操作")
+            if action == "import":
+                self._import_tree(params["record"])
+            elif action == "configure":
+                if self.active:
+                    raise ValueError("请先停止搜索")
+                self._configure(params["config"])
+            elif action == "new":
+                self._new(params["variant"], params.get("start", "startpos"))
+            elif action == "play":
+                self._play(params["move"])
+            elif action == "goto":
+                self._restore(self._data(), params["cursor"])
+            elif action == "undo":
+                parent = self.tree[self.cursor]["parent"]
+                if parent is None:
+                    raise ValueError("已经是初始局面")
+                self._restore(self._data(), parent)
+            elif action == "search":
+                self._search(params.get("apply") is True, params["config"])
+            elif action == "cancel":
+                self._invalidate()
+            elif action == "save":
+                name = params["title"].strip()
+                if not 1 <= len(name) <= 80:
+                    raise ValueError("棋谱名称需为 1–80 个字符")
+                self.record_id = self.records.save(self.record_id, {**self._data(), "title": name})
+                self.title = name
+            elif action == "load":
+                data = self.records.load(params["id"])
+                self._restore(data, data["cursor"])
+            else:
+                raise ValueError("未知操作")
+            return self._snapshot()
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self._invalidate()
+            workers = list(self.watchers)
+        for worker in workers:
+            worker.join()
+        self.game.close()
+        self.runtime.close()
+        self.records.close()

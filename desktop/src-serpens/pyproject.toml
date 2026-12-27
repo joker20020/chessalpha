@@ -1,0 +1,8 @@
+[project]
+name = "chessalpha-desktop"
+version = "0.2.0"
+requires-python = ">=3.11"
+dependencies = ["chessalpha", "serpens-desktop==0.5.1"]
+
+[tool.uv.sources]
+chessalpha = { path = "../..", editable = true }

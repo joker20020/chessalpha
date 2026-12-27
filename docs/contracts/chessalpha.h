@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v1 - design draft only. No implementation is shipped here.
+/* ChessAlpha ABI v2 - design draft. See native/include/chessalpha.h for shipped symbols.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 1u
+#define CA_ABI_VERSION 2u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
 typedef struct ca_job ca_job;

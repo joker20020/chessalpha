@@ -1,4 +1,5 @@
 #include "core/position.hpp"
+#include "search/alpha_beta.hpp"
 #include <iostream>
 #include <random>
 
@@ -48,6 +49,39 @@ void roundtrip() {
     std::cout << Pos::variant << " verified " << count << " random moves + undos\n";
 }
 
+// Independent exhaustive reference: no windows, sorting, cache or leaf extensions.
+template<class Pos>
+int exhaustive(Pos& p,int depth,int ply) {
+    auto moves=p.legal();
+    auto result=p.adjudicate(moves);
+    if (result.over()) return ca::terminal_score(result,p.state().black,ply);
+    if (!depth) return ca::evaluate(p);
+    int best=-ca::INF;
+    for (auto m:moves) {
+        p.make(m);
+        best=std::max(best,-exhaustive(p,depth-1,ply+1));
+        p.unmake();
+    }
+    return best;
+}
+
+template<class Pos>
+void compare_search(Pos p) {
+    ca::Budget budget;
+    budget.opt.quiescence=false;
+    budget.opt.lmr=false;
+    ca::Searcher engine(budget);
+    ca::Line pv;
+    const auto before=p;
+    int exact=exhaustive(p,3,0);
+    REQUIRE(engine.negamax(p,3,0,exact-2,exact-1,pv)>=exact-1);
+    REQUIRE(engine.negamax(p,3,0,exact+1,exact+2,pv)<=exact+1);
+    REQUIRE(engine.negamax(p,3,0,-ca::INF,ca::INF,pv)==exact);
+    REQUIRE(p==before);
+    REQUIRE(!pv.empty());
+    for (auto m:pv) p.play(Pos::text(m));
+}
+
 int main() try {
     perft<ca::Chess>({1,20,400,8902,197281});
     perft<ca::Xiangqi>({1,44,1920,79666,3290240});
@@ -62,6 +96,11 @@ int main() try {
     REQUIRE(ep.state().key!=no_ep.state().key);
     ca::Chess tactical("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1");
     REQUIRE(tactical.perft(4)==43238);
+    compare_search(ca::Chess{});
+    compare_search(ca::Xiangqi{});
+    compare_search(tactical);
+    REQUIRE(ca::mate_offset(ca::mate_offset(31995,3),-1)==31997);
+    REQUIRE(ca::mate_offset(ca::mate_offset(-31995,3),-1)==-31997);
     std::cout << "Native rules OK\n";
 } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';
