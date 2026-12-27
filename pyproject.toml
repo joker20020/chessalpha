@@ -17,8 +17,8 @@ dev = [
     "nlohmann-json>=3.11,<4",
 ]
 policy = ["onnx==1.18.0", "onnxruntime==1.23.2"]
-train = ["torch==2.8.0", "numpy>=1.26,<3", { include-group = "policy" }]
-cuda = ["torch==2.8.0", "numpy>=1.26,<3", { include-group = "policy" }]
+train = ["torch==2.8.0", "numpy>=1.26,<3", "zstandard>=0.23,<1", { include-group = "policy" }]
+cuda = ["torch==2.8.0", "numpy>=1.26,<3", "zstandard>=0.23,<1", { include-group = "policy" }]
 
 [tool.uv]
 conflicts = [[{ group = "train" }, { group = "cuda" }]]

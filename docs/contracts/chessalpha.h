@@ -1,4 +1,4 @@
-/* ChessAlpha ABI v5 - design draft. See native/include/chessalpha.h for shipped symbols.
+/* ChessAlpha ABI v6 - design draft. See native/include/chessalpha.h for shipped symbols.
  * All input strings are NUL-terminated UTF-8, copied during the call.
  * All handles are opaque and process-local. Never free a handle with free().
  * Exported entry points use the C calling convention (ctypes.CDLL).
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define CA_ABI_VERSION 5u
+#define CA_ABI_VERSION 6u
 typedef struct ca_runtime ca_runtime;
 typedef struct ca_game ca_game;
 typedef struct ca_job ca_job;
@@ -62,6 +62,8 @@ CA_API const char *CA_CALL ca_last_error(void);
 CA_API int32_t CA_CALL ca_runtime_create(const char *config_json, ca_runtime **out);
 CA_API int32_t CA_CALL ca_runtime_destroy(ca_runtime *runtime);
 
+/* Validate one main line and normalize SAN / ICCS to coordinates. */
+CA_API int32_t CA_CALL ca_record_parse(ca_runtime*, const char*, char*, uint64_t, uint64_t*);
 CA_API int32_t CA_CALL ca_game_create(ca_runtime *runtime, const char *position_json,
                                       ca_game **out);
 CA_API int32_t CA_CALL ca_game_play(ca_game *game, const char *move);

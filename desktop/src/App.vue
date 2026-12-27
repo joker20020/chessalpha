@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue"
 import { invoke } from "@serpens-app/api/core"
 import { listen } from "@serpens-app/api/event"
 import {
+  Puzzle,
   FlaskConical,
   BookOpen,
   Plus,
@@ -25,11 +26,26 @@ import {
   ArrowRight,
   Check,
 } from "lucide-vue-next"
+import Endgames from "./Endgames.vue"
+import { puzzles, type Ending } from "./endgames"
 import Training from "./Training.vue"
 import Board from "./Board.vue"
 import type { Snapshot, Config, RecordItem, Variant } from "./model"
 
 const game = ref<Snapshot>()
+const practice = ref<Ending>()
+const hint = ref("")
+const expired = computed(()=>!!practice.value?.line && game.value!.line.length>=practice.value.line.length)
+const practiceText = computed(()=>{
+  const g=game.value!, e=practice.value!
+  if(g.result!=="*"){
+    const won=g.result===(e.fen.split(" ")[1]==="b"?"0-1":"1-0")
+    if(e.line)return won&&g.line.length<=e.line.length?"挑战成功 · "+outcome.value:"未过关 · "+outcome.value
+    return outcome.value
+  }
+  if(expired.value)return "未在限定步数内取胜，试试其他走法"
+  return hint.value||e.goal+" · "+outcome.value
+})
 const config = ref<Config>({ depth: 6, time_ms: 1500, threads: 4, lmr: true })
 const mode = ref("black")
 const flipped = ref(false),
@@ -45,6 +61,7 @@ const startsBlack = computed(() => game.value?.start.split(" ")[1] === "b")
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const titles: Record<string, string> = {
   training: "训练与模型",
+  endings: "残局练习",
   settings: "搜索设置",
   library: "本地棋谱",
   new: "新对局",
@@ -116,6 +133,7 @@ function accept(g: Snapshot) {
   if (game.value && g.seq <= game.value.seq) return
   const changed = g.cursor !== game.value?.cursor
   game.value = g
+  if (changed) hint.value=""
   if (changed)
     nextTick(() => document.querySelector(".move.current")?.scrollIntoView({ block: "nearest" }))
 }
@@ -133,6 +151,7 @@ async function act(action: string, params: object = {}) {
   busy.value = true
   try {
     const g = await rpc<Snapshot>(action, params)
+    if(["new","import","load"].includes(action))practice.value=undefined
     accept(g)
     if (["connect", "load", "new", "configure"].includes(action)) config.value = { mode: "auto", simulations: 256, bootstrap: false, ...g.config }
     return true
@@ -149,11 +168,13 @@ async function act(action: string, params: object = {}) {
 
 async function start(apply: boolean) {
   pending.value = apply
-  if (!(await act("search", { apply, config: config.value }))) pending.value = false
+  const fallback=practice.value && !hasPolicy.value && !config.value.bootstrap && engine.value!=="ab"
+  const searchConfig=fallback?{...config.value,mode:"auto"}:config.value
+  if (!(await act("search", { apply, config: searchConfig }))) pending.value = false
 }
 function maybeAuto() {
   const g = game.value!
-  if (g.result === "*" && !g.running && ai(g.turn === "b")) void start(true)
+  if (!expired.value && g.result === "*" && !g.running && ai(g.turn === "b")) void start(true)
 }
 function receive(g: Snapshot) {
   const before = game.value
@@ -181,6 +202,39 @@ async function fresh(variant: Variant, start = "startpos") {
     dialog.value = ""
     flipped.value = mode.value === "white"
     maybeAuto()
+  }
+}
+async function beginEnding(variant:Variant,e:Ending) {
+  pending.value=false
+  if(!await act("new",{variant,start:e.fen}))return
+  practice.value=e
+  mode.value=game.value!.turn==="b"?"white":"black"
+  flipped.value=mode.value==="white"
+  hint.value=""
+  dialog.value=""
+}
+function endingHint(){
+  const g=game.value!, line=practice.value?.line
+  if(line && line[g.line.length] && g.line.every((id,i)=>g.tree[id]?.[1]===line[i])){
+    const m=line[g.line.length]!
+    hint.value="提示 · "+m.slice(0,2)+" → "+m.slice(2)
+  }else{
+    hint.value="参考下方引擎分析的第一步"
+    void start(false)
+  }
+}
+function nextEnding(){
+  const v=game.value!.variant,list=puzzles[v]
+  const index=list.findIndex(p=>p.fen===practice.value?.fen)
+  void beginEnding(v,list[(index+1)%list.length]!)
+}
+async function modelGame(v:Variant){
+  mode.value="black"
+  await fresh(v)
+  if(!dialog.value){
+    config.value.mode="auto"
+    config.value.bootstrap=false
+    await act("configure",{config:config.value})
   }
 }
 async function library() {
@@ -235,7 +289,10 @@ function openPosition(kind: "new" | "fen") {
 }
 function undo() {
   pending.value = false
-  void act("undo")
+  const g=game.value!
+  if(practice.value&&g.line.length>=2&&g.turn===g.start.split(" ")[1]){
+    void navigate(g.line.at(-3)??0)
+  }else void act("undo")
 }
 async function configure() {
   if (await act("configure", { config: config.value })) dialog.value = ""
@@ -306,6 +363,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <div class="tools">
+      <button id="endings" @click="dialog='endings'"><Puzzle/>残局</button>
       <button id="training" @click="dialog = 'training'"><FlaskConical/>训练</button>
       <button id="library" @click="library"><BookOpen />棋谱库</button>
       <button
@@ -330,7 +388,7 @@ onUnmounted(() => {
           <RefreshCw />翻转
         </button>
       </div>
-      <Board :game="game" :flipped="flipped" :locked="busy || game.running" @play="playMove" />
+      <Board :game="game" :flipped="flipped" :locked="busy || game.running || expired" @play="playMove" />
       <div class="player">
         <span class="avatar" :class="{ dark: flipped }"><Cpu v-if="ai(flipped)" /><User v-else /></span>
         <strong>{{ ai(flipped) ? "ChessAlpha" : "本地棋手" }}</strong
@@ -346,7 +404,17 @@ onUnmounted(() => {
       </div>
     </section>
     <aside>
-      <section class="panel setup">
+      <section v-if="practice" class="panel setup practice">
+        <div class="row"><strong>{{practice.title}}</strong><button class="icon" @click="dialog='endings'">换题</button></div>
+        <p id="ending-status">{{practiceText}}</p>
+        <div class="row">
+          <button id="ending-hint" :disabled="game.running||game.result!=='*'||expired" @click="endingHint">提示</button>
+          <button id="ending-retry" @click="beginEnding(game.variant,practice)">重试</button>
+          <button v-if="practice.line" id="ending-next" @click="nextEnding">下一题</button>
+          <button @click="practice=undefined;mode='manual'">自由复盘</button>
+        </div>
+      </section>
+      <section v-else class="panel setup">
         <div class="row">
           <strong class="status"><i :class="{ check: game.in_check }"></i>{{ outcome }}</strong>
           <button
@@ -423,7 +491,7 @@ onUnmounted(() => {
             <button :disabled="game.result !== '*' || busy" id="analyze" @click="start(false)">
               <ScanSearch />分析局面
             </button>
-            <button :disabled="game.result !== '*' || busy" id="ai" class="primary" @click="start(true)">
+            <button :disabled="game.result !== '*' || busy || !!practice?.line" id="ai" class="primary" @click="start(true)">
               <Play />AI 走棋
             </button>
           </template>
@@ -477,12 +545,13 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal" :class="{wide:dialog==='training'}">
+    <section class="panel modal" :class="{wide:dialog==='training'||dialog==='endings'}">
       <div class="row">
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
-      <Training v-if="dialog==='training'" :variant="game.variant" :rpc="rpc"/>
+      <Training v-if="dialog==='training'" :variant="game.variant" :rpc="rpc" @play="modelGame"/>
+      <Endgames v-if="dialog==='endings'" :game="game" :rpc="rpc" @open="beginEnding" @training="dialog='training'"/>
       <template v-if="dialog === 'settings'">
         <label>搜索方式
           <select id="engine" v-model="config.mode">

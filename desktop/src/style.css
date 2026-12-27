@@ -448,6 +448,14 @@ h3 svg.lucide {
   padding: 24px;
   box-shadow: 0 18px 58px #0d29252b;
 }
+.practice p { color:var(--green); margin:8px 0; }
+.practice .row { gap:4px; }
+.practice button { padding:6px 9px; font-size:13px; }
+@media(max-width:850px) {
+  .tools svg.lucide {display:none}
+  .brand {font-size:19px}
+  .tools button {padding:6px}
+}
 .modal.wide {
   width: min(720px, 96vw);
   max-height: 92vh;

@@ -1,5 +1,5 @@
 #pragma once
-#include "../inference/features.hpp"
+#include "notation.hpp"
 #include "../include/chessalpha.h"
 #include <nlohmann/json.hpp>
 #include <random>
@@ -114,6 +114,42 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
           game.at("reason")=="truncated" && steps.size()==meta.at("max_plies").get<size_t>()));
 }
 
+// Supervised game records have one observed action, never synthetic search
+// statistics. Unknown outcomes still provide valid imitation targets.
+template<class P>
+void supervised(const File& file,const Json& info,std::vector<Row>& rows) {
+    std::ifstream stream(file,std::ios::binary);
+    auto length=info.at("bytes").get<size_t>();
+    check(length>0 && length<1024*1024);
+    std::string raw(length,'\0');
+    check(bool(stream.seekg(info.at("offset").get<std::streamoff>()).read(raw.data(),length)));
+    check(checksum(raw)==info.at("crc").get<uint32_t>());
+    auto game=Json::parse(raw);
+    auto& moves=game.at("moves");
+    auto result=game.at("result").get<std::string>();
+    check(game.at("variant")==P::variant && game.at("rules")==P::rules &&
+          moves.is_array() && moves.size()==info.at("rows") && info.at("result")==result &&
+          (result=="*" || result=="1-0" || result=="0-1" || result=="1/2-1/2"));
+    P p(game.at("start").get<std::string>());
+    float score=result=="1-0"?1.f:result=="0-1"?-1.f:0.f;
+    for (auto& token:moves) {
+        auto legal=p.legal();
+        check(!p.adjudicate(legal).over());
+        auto move=notation::resolve(p,legal,token.get<std::string>(),false);
+        bool black=p.state().black;
+        Row row;
+        row.input=pv::planes(p);
+        for (Move m:legal) row.legal.push_back(pv::action<P>(m,black));
+        row.policy.emplace_back(pv::action<P>(move,black),1.f);
+        row.valid=result!="*";
+        row.value=black?-score:score;
+        rows.push_back(std::move(row));
+        p.make(move);
+    }
+    auto end=p.adjudicate(p.legal());
+    check(!end.over() || end.score==result);
+}
+
 class Reader {
     struct Item { File path; Json info; std::shared_ptr<const Json> meta; };
     std::vector<Item> items;
@@ -137,6 +173,11 @@ class Reader {
         offset=0;
         while (position<items.size() && cache.size()<512) {
             const auto& item=items[position++];
+            if (item.meta->value("source","")=="record-v1") {
+                if (xq) supervised<Xiangqi>(item.path,item.info,cache);
+                else supervised<Chess>(item.path,item.info,cache);
+                continue;
+            }
             auto data=bytes(item.path);
             auto game=unpack(data);
             check(entry(game,data)==item.info);
@@ -169,7 +210,8 @@ public:
                       ids.insert(info.at("id").get<std::string>()).second);
                 rows+=info.at("rows").get<size_t>();
                 truncated+=info.at("result")=="*";
-                items.push_back({shard(dir,info.at("index").get<int>()),info,meta});
+                auto file=meta->value("source","")=="record-v1"?dir/"games.jsonl":shard(dir,info.at("index").get<int>());
+                items.push_back({file,info,meta});
             }
             check(manifest.at("rows")==rows && manifest.at("truncated")==truncated);
         }

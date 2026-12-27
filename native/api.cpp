@@ -4,6 +4,7 @@
 #include "inference/batcher.hpp"
 #include "runtime/scheduler.hpp"
 #include "pipeline/dataset.hpp"
+#include "pipeline/notation.hpp"
 #include "pipeline/selfplay.hpp"
 #include <atomic>
 #include <cstdio>
@@ -160,6 +161,16 @@ int32_t CA_CALL ca_runtime_destroy(ca_runtime* r) {
         require(r,"null runtime");
         if (r->games || r->jobs || r->datasets) throw ApiError{CA_STATE,"close games, jobs and datasets before runtime"};
         delete r;
+    });
+}
+
+int32_t CA_CALL ca_record_parse(ca_runtime* r,const char* raw,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(r && needed && (dst || !size),"invalid record arguments");
+        auto j=parse(raw,{"variant","start","moves","result","pgn"});
+        require(j.at("variant")=="chess" || j.at("variant")=="xiangqi","invalid variant");
+        write_json(j.at("variant")=="chess"?ca::notation::parse<ca::Chess>(j):
+                   ca::notation::parse<ca::Xiangqi>(j),dst,size,needed);
     });
 }
 

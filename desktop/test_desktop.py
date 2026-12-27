@@ -168,6 +168,8 @@ def exercise(t):
         click("#train-resume")
         finished()
         click("#task-policy")
+        fill("#train-source", "replay", "change")
+        click("#advanced")
         fill("#eval-plies", "4")
         fill("#train-device", "cpu", "change")
         click("#train-start")
@@ -182,7 +184,37 @@ def exercise(t):
         wait("!!document.querySelector('.version span')")
         assert not state()["versions"]["chess"]["policy"]
         click("#task-nnue")
-        fill("#train-source", "false", "change")
+        # Send a real File through the webview's file input and the chunked IPC bridge.
+        pgn = '[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n'
+        archive = Path(__file__).resolve().parents[1] / "runs/real/lichess.pgn"
+        if archive.exists():
+            with archive.open(encoding="utf8") as f:
+                pgn = "[Event".join(f.read(500000).split("[Event")[:280])
+        t.js(
+            """(()=>{const d=new DataTransfer()
+            d.items.add(new File(["""
+            + json.dumps(pgn)
+            + """],"实战测试.pgn"))
+            const f=document.querySelector('#dataset-file')
+            f.files=d.files
+            f.dispatchEvent(new Event("change",{bubbles:true}))})()"""
+        )
+        t.wait(
+            lambda: t.js(
+                "document.querySelector('#train-job')?.textContent.includes('棋谱导入')||!!document.querySelector('.lab .error')"
+            ),
+            timeout=40,
+            description="import job",
+        )
+        if t.js("!!document.querySelector('.lab .error')"):
+            raise AssertionError(t.js("document.querySelector('.lab .error').innerText"))
+        finished()
+        wait(
+            "document.querySelector('#train-source').selectedOptions[0].textContent.includes('实战测试')"
+        )
+        assert t.js(
+            "document.querySelector('.lab').scrollWidth<=document.querySelector('.lab').clientWidth+2"
+        )
         click("#train-start")
         wait("!!document.querySelector('#train-stop')")
         finished()
@@ -227,6 +259,38 @@ def exercise(t):
     ready()
     if not os.getenv("CHESSALPHA_TEST_TRAINING"):
         wait("document.querySelectorAll('.branches button').length===2")
+    click("#endings")
+    if (Path(__file__).resolve().parents[1] / "runs/real/catalog/chess/datasets").exists():
+        click(".endgames .switch button:nth-child(2)")
+        wait("!!document.querySelector('.challenge') && !!document.querySelector('#start-ending')")
+        click("#start-ending")
+        wait("!!document.querySelector('#ending-hint')")
+        assert sum(c.isalpha() for c in state()["fen"].split()[0]) <= 10
+        click("#endings")
+    click("#start-ending")
+    wait("!!document.querySelector('#ending-hint')")
+    click("#ending-hint")
+    wait("document.querySelector('#ending-status').textContent.includes('g6')")
+    move("g6g7")
+    wait("document.querySelector('#ending-status').textContent.includes('挑战成功')")
+    click("#ending-retry")
+    wait("document.querySelector('main').dataset.result==='*'")
+    click("#endings")
+    fill(".endgames select", "xiangqi", "change")
+    click("#start-ending")
+    wait("document.querySelectorAll('[data-square]').length===90")
+    move("d7e7")
+    wait("document.querySelector('#ending-status').textContent.includes('挑战成功')")
+    click("#ending-next")
+    wait("document.querySelector('main').dataset.result==='*'")
+    click("#endings")
+    click(".endgames .switch button:nth-child(3)")
+    fill("#ending-fen", "4k4/9/3R5/9/9/9/9/9/9/5K3 w - - 0 1")
+    click("#ending-check")
+    click("#start-ending")
+    wait("!document.querySelector('.modal')")
+    assert state()["fen"].startswith("4k4/9/3R5/")
+    print("Both endgame sets, hints, success, retry, next and custom FEN OK", flush=True)
     result = t.invoke(
         "studio.action",
         {
@@ -248,7 +312,11 @@ if __name__ == "__main__":
         os.environ["CHESSALPHA_DATA"] = directory
         with desktop(Path(__file__).parent / "src-serpens") as test:
             studio = test.app.state["studio"]
-            exercise(test)
+            try:
+                exercise(test)
+            except BaseException:
+                studio.close()
+                raise
         assert studio.active is None, "window closed with active search"
         studio.close()
         assert not studio.watchers and not studio.trainer.running

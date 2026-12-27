@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import arena
+from . import arena, corpus
 from .data import atomic_output, prepare
 from .registry import (
     FILES,
@@ -36,10 +36,11 @@ LIMITS = {
     "pairs": (1, 1, 400),
     "eval_ms": (50, 10, 60000),
     "eval_plies": (160, 1, 2048),
-    "depth": (2, 1, 32),
+    "depth": (2, 0, 32),
+    "limit": (0, 0, 200000),
 }
 FLAGS = ("bootstrap", "follow_candidate", "amp")
-KINDS = ("generate", "policy", "rounds", "nnue")
+KINDS = ("generate", "policy", "rounds", "nnue", "import")
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -57,7 +58,7 @@ def replay_dir(home, key):
 
 def create(home, kind, *, source=None, **options):
     cfg = {k: v[0] for k, v in LIMITS.items()}
-    cfg.update({k: False for k in FLAGS}, device="auto", candidate=None, replay=None)
+    cfg.update({k: False for k in FLAGS}, device="auto", candidate=None, replay=None, dataset=None)
     if kind not in KINDS or options.keys() - cfg.keys():
         raise ValueError("训练参数无效")
     cfg.update(options)
@@ -75,7 +76,21 @@ def create(home, kind, *, source=None, **options):
         baseline["policy"] or cfg["candidate"] or cfg["bootstrap"]
     ):
         raise ValueError("请指定策略模型或启用无权重引导")
-    if kind == "policy":
+    if kind == "import":
+        if not source:
+            raise ValueError("请先选择棋谱文件")
+        cfg["source"] = str(Path(source).resolve())
+    if cfg["dataset"]:
+        if kind not in ("nnue", "policy") or source or cfg["replay"]:
+            raise ValueError("只能选择一种训练数据")
+        directory = corpus.locate(home, cfg["dataset"])
+        if read(directory / "summary.json").get("shard"):
+            if kind != "nnue":
+                raise ValueError("已标注的 NNUE 数据集只能用于 NNUE 训练")
+            source = directory / "samples.cashard"
+        else:
+            source = directory / "games.jsonl"
+    elif kind == "policy":
         cfg["replay"] = cfg["replay"] or read(home / "latest-replay.json")
         if not cfg["replay"]:
             raise ValueError("请先完成一轮自博弈")
@@ -182,7 +197,11 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
     if kind == "nnue":
         from . import nnue
 
-        shard = folder / "samples.bin"
+        shard = (
+            Path(cfg["source"])
+            if cfg["source"].lower().endswith(".cashard")
+            else folder / "samples.bin"
+        )
         if not shard.exists():
             progress(phase="annotate")
             prepare(
@@ -192,6 +211,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
                 depth=cfg["depth"],
                 threads=cfg["threads"],
                 stop=stop,
+                progress=progress,
             )
         progress(phase="train")
         net, metrics = nnue.train(
@@ -240,6 +260,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         "metrics": metrics,
         "created": time.time(),
         "parent": selection,
+        "dataset": cfg.get("dataset"),
         "sha256": {file: digest(out / file) for file in FILES[kind]},
     }
     write(out / "version.json", info)
@@ -265,6 +286,29 @@ def execute(home, uid):
         selection = {**baseline, "policy": cfg["candidate"] or baseline["policy"]}
         replays = []
         try:
+            if cfg["kind"] == "import":
+                info = corpus.ingest(
+                    home, cfg["source"], key=uid, limit=cfg["limit"], progress=progress, stop=stop
+                )
+                progress(
+                    state="done",
+                    phase="complete",
+                    dataset=uid,
+                    games=info["games"],
+                    rows=info["rows"],
+                )
+                return status
+            dataset = None
+            if cfg.get("dataset"):
+                dataset = corpus.locate(home, cfg["dataset"])
+                info = corpus.verify(dataset)
+                progress(
+                    dataset=cfg["dataset"],
+                    dataset_name=info["name"],
+                    games=info["games"],
+                    rows=info["rows"],
+                    valid_rate=info["known"] / info["rows"],
+                )
             for num in range(1, cfg["rounds"] + 1):
                 if stop():
                     raise InterruptedError
@@ -274,7 +318,7 @@ def execute(home, uid):
                 if kind in ("rounds", "generate"):
                     replays.append(folder / "replay")
                 elif kind == "policy":
-                    replays.append(replay_dir(home, cfg["replay"]))
+                    replays.append(dataset or replay_dir(home, cfg["replay"]))
                 result = read(folder / "result.json")
                 if result and result.get("candidate"):
                     verify(home, key, "nnue" if kind == "nnue" else "policy")
@@ -283,7 +327,7 @@ def execute(home, uid):
                         round=num,
                         arena=None,
                         loss=None,
-                        valid_rate=None,
+                        valid_rate=info["known"] / info["rows"] if dataset else None,
                         truncated_rate=None,
                         epoch=None,
                         device=None,
@@ -306,7 +350,7 @@ def execute(home, uid):
                         result.update(
                             generate(home, replays[-1], selection, key, cfg, progress, stop)
                         )
-                    if kind == "policy":
+                    if kind == "policy" and not dataset:
                         result.update(statistics(read(replays[0] / "manifest.json")))
                     progress(**result)
                     if stop():
@@ -366,7 +410,7 @@ def main():
         )
     for k in FLAGS:
         parser.add_argument("--" + k.replace("_", "-"), action="store_true")
-    for k in ("source", "candidate", "replay"):
+    for k in ("source", "candidate", "replay", "dataset"):
         parser.add_argument("--" + k)
     opts = vars(parser.parse_args())
     home = namespace(opts.pop("root"), opts.pop("variant"))

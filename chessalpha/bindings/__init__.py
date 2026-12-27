@@ -9,7 +9,7 @@ from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 BUFFER_SMALL = 1
 
 
@@ -70,6 +70,7 @@ def load_library(path=None, *, expected=ABI_VERSION):
     signatures = {
         "ca_runtime_create": [string, C.POINTER(handle)],
         "ca_runtime_destroy": [handle],
+        "ca_record_parse": [handle, string, *output],
         "ca_game_create": [handle, string, C.POINTER(handle)],
         "ca_game_destroy": [handle],
         "ca_game_play": [handle, string],
@@ -195,6 +196,19 @@ class Runtime(_Resource):
         _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
         self._destroy = dll.ca_runtime_destroy
         self._own(dll, handle, self._destroy)
+
+    def parse_record(self, variant, moves, *, start="startpos", result="*", pgn=False):
+        payload = json.dumps(
+            {
+                "schema": 1,
+                "variant": variant,
+                "moves": moves,
+                "start": start,
+                "result": result,
+                "pgn": pgn,
+            }
+        ).encode()
+        return self._read(self._dll.ca_record_parse, payload, capacity=24576)
 
     def game(self, variant="chess", *, start="startpos", moves=(), rules=None):
         config = {"schema": 1, "variant": variant, "start": start, "moves": list(moves)}

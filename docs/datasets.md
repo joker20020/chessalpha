@@ -1,0 +1,76 @@
+# 用自己的棋谱训练和练残局
+
+## 第一次训练
+
+1. 从顶部打开「训练」，在右侧选中国象棋或国际象棋。第一次用「局面评估」，训练 NNUE。
+2. 在数据下拉框里选「128 局入门」，或者点「添加数据集」选文件。也可以将文件拖入虚线框。大棋谱可先把导入范围改为「先试 128 局」。等待显示有效局数和样本数，展开「查看跳过原因」检查异常。
+3. 保留「自动选择」和 1 遍，点「开始训练」。可以关闭面板继续下棋，重新打开查看进度。退出应用会停止任务，中断后可恢复最近的任务。上传阶段请保持面板打开。
+4. 训练完成会自动导出和校验。点第 3 区对应模型的「选用」，再点「新开一局」。当前棋盘会被替换，重要对局请先保存。可通过「回滚」恢复上次选择。
+5. 想让 AI 学棋手如何落子，改选「策略与价值」并选同一数据集。训练出的策略模型与 NNUE 可以同时选用。搜索方式为「自动」时，加载策略后使用 B+D。
+
+| 目标 | 数据 | 模型如何学习 |
+|---|---|---|
+| 局面评估 | 已导入棋谱、应用内已保存对局或已标注分片 | 导入的有结果棋谱默认学习胜负。高级设置可加 1–2 层搜索标注。无结果时可用搜索标注 |
+| 策略与价值 | 实战棋谱或最近一批自博弈 | 实战棋谱用实际着法的独热标签，结果未知时屏蔽价值损失。自博弈按真实访问比例训练 |
+| 只生成棋谱 | 可无模型，首次需勾选允许从零启动 | AI 自己下棋，使用 B 融合搜索并记录访问数 |
+| 自博弈训练 | 可无外部棋谱 | [M5 闭环](m5-validation.md)自动生成、训练、导出、评测。小规模候选需要手动选用 |
+
+## 支持的文件
+
+- 国际象棋支持标准 PGN 的 SAN 主线，含易位、吃过路兵、升变和消歧。跳过评论、变化与 NAG。中国象棋支持 ICCS 坐标 PGN / PGNS，例如 `1. H2-E2 B9-C7`。支持 PGN 的 `.pgn.zst`、`.pgn.bz2`、`.pgn.gz` 压缩形式。请先将中文纵线记谱、XQF 等转换为 ICCS。
+- `.jsonl` 每行一局，`.json` 可为单局或数组。使用 `variant`、`moves`、可选的 `start` 和 `result`。着法用引擎坐标。带分支的应用棋谱沿保存的光标读取。结果可以是 `1-0`、`0-1`、`1/2-1/2` 或 `*`。
+- `.sqlite3`、`.db` 使用本项目棋谱表结构。导入外部副本前请先关闭写入该库的应用。当前应用自己的对局可直接选「本地已保存棋谱」。
+- `.cashard` 为已标注 NNUE 分片，导入时检查训练集与验证集，保留原切分，限 NNUE 使用。
+- 文件选择器单次接收一个不超过 1 GiB 的文件。导入按局核对走法、结果和重复记录。当前休闲规则在三次重复、无进展等情形可比比赛记录更早判终局，继续行棋的该局会被跳过。跳过不等于原始比赛存在违规。
+- 文件经分块传输到应用数据目录。导入的本地数据集放在 `training/<棋种>/datasets/<ID>/`。导入进程会保留上传副本以支持重试。使用下文命令生成的共享数据集在 `runs/real/catalog`。训练面板同时列出这两个位置的数据集。
+
+```json
+{"variant":"chess","moves":["f2f3","e7e5","g2g4","d8h4"],"result":"0-1"}
+```
+
+```json
+{"variant":"xiangqi","moves":["h2e2","b9c7","h0g2","h9g7"],"result":"*"}
+```
+
+## 残局
+
+「残局」有三个入口。内置题库两种棋各 4 题，按你的落子次数判断目标，允许不同的获胜着法。提示优先使用参考路线，偏离时可请求引擎分析。中国象棋将死或困毙均获胜，国际象棋困毙为和棋。
+
+「实战残局」从已导入的棋谱中提取国际象棋至多 10 子、中国象棋至多 12 子且未被将军的局面。每局最多提取一个，每个数据集最多展示 100 个。你执先行方，AI 陪练。实战局面不保证必胜。「自定义」可粘贴完整六字段 FEN，校验后预览。FEN 不包含更早的重复局面历史。此功能不依赖外部残局库，也不提供完备的理论胜和负裁定。
+
+## 数据来源与重现
+
+本地下载了 [Lichess 开放数据库](https://database.lichess.org/) 2013 年 1 月标准等级分对局（CC0）和 [CGLemon 整理的世界象棋联合会棋谱](https://github.com/CGLemon/chinese-chess-PGN)（[WXF 下载目录](https://drive.google.com/drive/folders/1NScafJyq3qVG7HO77U_4rVQJxbyRKe0O)）。后者未见明确的再分发许可。本次只在本机使用，第三方棋谱、模型及其衍生数据均未加入 Git。
+
+从新克隆的仓库开始时，先按照 [README](../README.md) 构建 ABI 6 和训练环境，将文件保存到 `runs/real` 下。以下命令可生成在训练和残局界面可选的数据集。这里使用 CUDA 组，CPU 环境换成 `train`。
+
+```powershell
+New-Item -ItemType Directory -Force runs/real
+Invoke-WebRequest 'https://database.lichess.org/standard/lichess_db_standard_rated_2013-01.pgn.zst' -OutFile runs/real/lichess.pgn.zst
+Invoke-WebRequest 'https://drive.usercontent.google.com/download?id=1XYJ2mdUj23ARZ7JJd3C0UyW4KZW5aoZP&export=download&confirm=t' -OutFile runs/real/WXF-41743games.pgns
+uv run --locked --group cuda python -m chessalpha.training.corpus chess runs/real/lichess.pgn.zst --limit 128 --name "Lichess · 128 局入门"
+uv run --locked --group cuda python -m chessalpha.training.corpus xiangqi runs/real/WXF-41743games.pgns --limit 128 --name "WXF · 128 局入门"
+```
+
+省略 `--limit` 导入全量。每次导入创建新 ID，同次导入内去重。CLI 可传 `--dataset` 复用返回的 ID。用 `--kind nnue --depth 0` 进行纯胜负训练，或 `--kind policy` 进行模仿训练。命令示例中的变量取导入结果的 `id`。
+
+```powershell
+uv run --locked --group cuda python -m chessalpha.training.league --variant chess --dataset $id --kind nnue --depth 0 --epochs 1 --batch 128 --device cpu
+uv run --locked --group cuda python -m chessalpha.training.league --variant chess --dataset $id --kind policy --epochs 1 --batch 128 --device cuda --amp --eval-plies 8 --eval-ms 25
+```
+
+## 本机实测
+
+| 数据源 | 原始局数 | 去重剔除 | 校验跳过 | 有效局数 | 逐步样本 |
+|---|---:|---:|---:|---:|---:|
+| Lichess | 121,332 | 611 | 1,916 | 118,805 | 7,941,667 |
+| WXF | 41,743 | 334 | 3,754 | 37,655 | 3,083,667 |
+
+两份完整数据集都通过文件摘要校验和 C++ 随机读取 256 行测试。分别取前 128 局有效棋谱、批大小 128、训练 1 遍。NNUE 使用 CPU、纯胜负、按整局划分训练和验证集。策略价值网络使用 RTX 4060 Laptop GPU 和混合精度，短评测仅验证对弈通路。
+
+| 棋种 | 实战着法 | NNUE 训练 / 验证损失 | 策略价值训练损失 | 两个模型同时加载后的残局 B+D 合法落子 |
+|---|---:|---:|---:|---|
+| 国际象棋 | 8,070 | 0.8718 / 0.8645 | 3.9721 | g5g6 |
+| 中国象棋 | 11,177 | 0.4125 / 0.7450 | 3.5992 | e3d5 |
+
+上述实验验证了数据和训练管线，未进行全量训练或正式棋力评估。WebView2 另通过文件输入控件分块导入真实 PGN 并训练，核对选用版本后的搜索模型 ID。双棋种残局已测试提示、过关、重试、换题、实战来源和自定义 FEN。

@@ -1,10 +1,12 @@
 """Serpens-side job control. Never import a training framework in the UI host."""
 
+import base64
 import os
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
-from ..training import league, registry
+from ..training import corpus, league, registry
 
 
 class Trainer:
@@ -13,6 +15,7 @@ class Trainer:
         self.root = self.db.parent / "training"
         self.process = None
         self.folder = None
+        self.upload = None
 
     @property
     def running(self):
@@ -57,15 +60,72 @@ class Trainer:
             )
         self.folder = folder
 
+    def discard_upload(self):
+        if self.upload:
+            _, file, _ = self.upload
+            file.unlink(missing_ok=True)
+            file.parent.rmdir()
+            self.upload = None
+
+    def transfer(self, home, action, p):
+        if self.running:
+            raise ValueError("请先等待当前任务结束")
+        if action == "begin":
+            name = p["name"]
+            size = p["size"]
+            if (
+                not isinstance(name, str)
+                or not name.lower().endswith(corpus.SUFFIXES)
+                or not 1 <= len(name) <= 160
+                or any(c in name for c in '/\\:*?"<>|\0')
+                or Path(name).is_reserved()
+                or type(size) is not int
+                or not 0 < size <= 1024**3
+            ):
+                raise ValueError("请选择支持的非空文件，单个文件上限 1 GiB")
+            self.discard_upload()
+            token = uuid4().hex
+            file = home / "uploads" / token / name
+            file.parent.mkdir(parents=True)
+            file.touch()
+            self.upload = (token, file, size)
+            return {"token": token}
+        if not self.upload or p["token"] != self.upload[0] or self.upload[1].parents[2] != home:
+            raise ValueError("导入会话已失效")
+        _, file, size = self.upload
+        if action == "chunk":
+            if len(p["data"]) > 360000 or file.stat().st_size != p["offset"]:
+                raise ValueError("文件块顺序错误")
+            chunk = base64.b64decode(p["data"], validate=True)
+            if not chunk or len(chunk) + p["offset"] > size:
+                raise ValueError("文件大小不符")
+            with file.open("ab") as f:
+                f.write(chunk)
+            return {"received": file.stat().st_size}
+        if file.stat().st_size != size:
+            raise ValueError("文件不完整")
+        uid = league.create(home, "import", source=file, limit=p.get("limit", 0))
+        self.upload = None
+        self.start(home, uid)
+        return {"uid": uid}
+
     def dispatch(self, action, params):
         home = registry.namespace(self.root, params["variant"])
+        if action in ("begin", "chunk", "finish"):
+            return self.transfer(home, action, params)
+        if action == "endings":
+            return registry.read(corpus.locate(home, params["dataset"]) / "endings.json", [])
         uid = registry.read(home / "desktop-job.json")
         if action in ("start", "resume"):
             if self.running:
                 raise ValueError("已有训练任务正在运行")
             if action == "start":
                 options = params.get("options", {})
-                if not isinstance(options, dict) or "source" in options:
+                if (
+                    params["kind"] == "import"
+                    or not isinstance(options, dict)
+                    or "source" in options
+                ):
                     raise ValueError("训练参数无效")
                 uid = league.create(
                     home,
@@ -102,6 +162,7 @@ class Trainer:
             )
         return {
             **registry.catalog(home),
+            "datasets": corpus.datasets(home),
             "job": status,
             "busy": busy,
             "active": self.folder.parents[1].name if busy else None,
@@ -110,6 +171,7 @@ class Trainer:
         }
 
     def close(self):
+        self.discard_upload()
         if self.running:
             (self.folder / "stop").touch()
             try:

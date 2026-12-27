@@ -257,6 +257,12 @@ class Studio:
                 raise RuntimeError("session closed")
             if action.startswith("training."):
                 return self.trainer.dispatch(action.removeprefix("training."), params)
+            if action == "endgame.check":
+                with self.runtime.game(params["variant"], start=params["start"]) as preview:
+                    snap = preview.snapshot()
+                    if snap["result"] != "*":
+                        raise ValueError("局面已终局")
+                    return snap
             if action == "snapshot":
                 return self._snapshot()
             if action == "list":

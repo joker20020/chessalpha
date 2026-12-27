@@ -95,6 +95,7 @@ def prepare(
     seed=42,
     teacher=None,
     stop=lambda: False,
+    progress=lambda **event: None,
 ):
     if (
         not 0 <= valid < 1
@@ -158,6 +159,8 @@ def prepare(
         digest = hashlib.sha256()
         with tempfile.TemporaryFile() as body:
             for i, gid in enumerate(order):
+                if i % 20 == 0 or i == len(order) - 1:
+                    progress(processed=i, target=len(order))
                 record = games[gid]
                 split = "train" if i < len(order) - nvalid else "valid"
                 with (

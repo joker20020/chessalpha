@@ -119,6 +119,7 @@ cuda = [
     { name = "onnxruntime", specifier = "==1.23.2" },
     { name = "torch", marker = "sys_platform != 'darwin'", specifier = "==2.8.0", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "chessalpha", group = "cuda" } },
     { name = "torch", marker = "sys_platform == 'darwin'", specifier = "==2.8.0" },
+    { name = "zstandard", specifier = ">=0.23,<1" },
 ]
 dev = [{ name = "nlohmann-json", specifier = ">=3.11,<4" }]
 policy = [
@@ -131,6 +132,7 @@ train = [
     { name = "onnxruntime", specifier = "==1.23.2" },
     { name = "torch", marker = "sys_platform != 'darwin'", specifier = "==2.8.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "chessalpha", group = "train" } },
     { name = "torch", marker = "sys_platform == 'darwin'", specifier = "==2.8.0" },
+    { name = "zstandard", specifier = ">=0.23,<1" },
 ]
 
 [[package]]

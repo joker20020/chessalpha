@@ -102,6 +102,10 @@ flowchart TB
 
 ## 4. 业务流程与并发
 
+### 棋谱数据集与残局
+
+[棋谱导入与训练](datasets.md)通过 Serpens 分块写入独立的上传目录。后端分配 ID，前端不提供本地路径。训练进程流式读取 PGN，调用 `ca_record_parse` 解析 SAN 和 ICCS 并逐步验证，原子发布带校验摘要的数据集。NNUE 复用标注器，策略网络使用原生 Dataset 从实战动作构造独热标签，MCTS 仍只使用真实访问比例。残局入口支持内置限步题、数据集提取和自定义 FEN。每次开始练习复用现有 Game 与搜索生命周期。
+
 ### Serpens + Vue 桌面端
 
 按 [Serpens Vue 模板](https://github.com/joker20020/serpens/blob/main/docs/development.md)规划。前端使用 npm 锁定依赖，Python 由 uv 管理。已将仓库根目录的 Python 核心打包为本地依赖，桌面宿主按模板在 `desktop/src-serpens/` 使用独立 uv 环境，训练依赖留在根项目。发布时将原生库及其依赖作为资源显式纳入安装包，验收时在无源码目录的环境验证 DLL 加载。
@@ -147,7 +151,7 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ## 5. 跨语言契约
 
-[M5 头文件](../native/include/chessalpha.h)定义 ABI 5 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
+[当前头文件](../native/include/chessalpha.h)定义 ABI 6 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
 
 | 资源 | 创建与所有权 | 生命周期 |
 |---|---|---|
