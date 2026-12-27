@@ -33,6 +33,23 @@ group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候�
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 
 group(
+    "策略网络结构",
+    POLICY,
+    ("fresh_policy", "不继承初始权重，从头训练新网络", False),
+    ("model_channels", "主干通道数", 64, 1, 256),
+    ("model_blocks", "残差块数", 6, 0, 32),
+    ("policy_channels", "策略头通道数", 8, 1, 32),
+    ("value_channels", "价值头通道数", 2, 1, 32),
+    ("value_hidden", "价值头隐藏层宽度", 128, 1, 1024),
+)
+MODEL_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "策略网络结构" and "min" in f)
+
+
+def architecture(config):
+    return {k: config.get(k, FIELDS[k]["default"]) for k in MODEL_KEYS}
+
+
+group(
     "更新与回放",
     POLICY,
     ("updates_per_round", "每轮更新次数 · 0 按遍", 0, 0, 10000000),

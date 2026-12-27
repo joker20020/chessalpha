@@ -105,7 +105,7 @@ class Trainer:
             size = p["size"]
             if (
                 not isinstance(name, str)
-                or not name.lower().endswith(corpus.SUFFIXES)
+                or not name.lower().endswith(corpus.SUFFIXES + tuple(registry.MODEL_TYPES))
                 or not 1 <= len(name) <= 160
                 or any(c in name for c in '/\\:*?"<>|\0')
                 or Path(name).is_reserved()
@@ -113,6 +113,8 @@ class Trainer:
                 or not 0 < size <= 1024**3
             ):
                 raise ValueError("请选择支持的非空文件，单个文件上限 1 GiB")
+            if Path(name).suffix.lower() in registry.MODEL_TYPES and size > 512 * 1024**2:
+                raise ValueError("模型文件不能超过 512 MiB")
             self.discard_upload()
             token = uuid4().hex
             file = home / "uploads" / token / name
@@ -134,6 +136,11 @@ class Trainer:
             return {"received": file.stat().st_size}
         if file.stat().st_size != size:
             raise ValueError("文件不完整")
+        if file.suffix.lower() in registry.MODEL_TYPES:
+            try:
+                return {"key": registry.import_model(home, file)}
+            finally:
+                self.discard_upload()
         uid = league.create(home, "import", source=file, limit=p.get("limit", 0))
         folder = league.job_dir(home, uid)
         # Keep incomplete uploads with the resumable job so they share its lifecycle.

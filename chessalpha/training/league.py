@@ -55,8 +55,28 @@ def create(home, kind, *, source=None, **options):
     baseline = current(home)["selected"]
     if kind == "nnue" and cfg["use_teacher"] and not baseline["nnue"]:
         raise ValueError("请先选用 NNUE 教师模型")
-    if cfg["candidate"]:
-        verify(home, cfg["candidate"], "policy")
+    initial = cfg["candidate"] or baseline["policy"]
+    if initial and kind in settings.TREE:
+        info = verify(home, initial, "policy")
+        if kind in settings.POLICY and not cfg["fresh_policy"]:
+            if info.get("imported"):
+                raise ValueError("外部 ONNX 只能推理，请勾选从头训练新网络或选择可续训的策略模型")
+            shape = settings.architecture(info.get("architecture", {}))
+            if any(k in options and options[k] != v for k, v in shape.items()):
+                raise ValueError("初始模型的网络结构不同，请沿用原结构或勾选从头训练新网络")
+            cfg.update(shape)
+            # Without candidate following, later rounds can switch back to the baseline.
+            if (
+                kind == "rounds"
+                and cfg["rounds"] > 1
+                and not cfg["follow_candidate"]
+                and baseline["policy"]
+                and baseline["policy"] != initial
+            ):
+                other = verify(home, baseline["policy"], "policy")
+                other_shape = settings.architecture(other.get("architecture", {}))
+                if other.get("imported") or other_shape != shape:
+                    raise ValueError("当前策略是外部 ONNX 或结构不同，请勾选下轮沿用实验候选")
     if kind in ("rounds", "generate") and not (
         baseline["policy"] or cfg["candidate"] or cfg["bootstrap"]
     ):
@@ -237,17 +257,21 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
     else:
         from . import fit_policy, policy
 
-        initial = (
-            version_dir(home, selection["policy"]) / "weights.pt" if selection["policy"] else None
-        )
-        if initial:
+        # A fresh network can learn from an external teacher. Later rounds still
+        # inherit candidates produced by this job, including after a resume.
+        if cfg["fresh_policy"] and not (selection["policy"] or "").startswith(cfg["uid"] + "-"):
+            selection = {**selection, "policy": None}
+        initial = None
+        if selection["policy"]:
             verify(home, selection["policy"], kind)
+            initial = version_dir(home, selection["policy"]) / "weights.pt"
         net, metrics = fit_policy.train(
             replays,
             home.name,
             checkpoint,
             **options,
             initial=initial,
+            architecture=settings.architecture(cfg),
             amp=cfg["amp"],
             updates_per_round=cfg["updates_per_round"],
             shuffle_rows=cfg["shuffle_rows"],
@@ -277,6 +301,8 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         "dataset": cfg.get("dataset"),
         "sha256": {file: digest(out / file) for file in FILES[kind]},
     }
+    if kind == "policy":
+        info["architecture"] = net.architecture
     write(out / "version.json", info)
     return info
 

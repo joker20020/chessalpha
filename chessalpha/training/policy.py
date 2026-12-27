@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from ..bindings import Runtime
+from . import settings
 from .data import atomic_output
 
 SHAPES = {"chess": (60, 8, 8, 4184), "xiangqi": (66, 10, 9, 8100)}
@@ -21,36 +22,67 @@ def conv(inputs, outputs, kernel):
 
 
 class Residual(nn.Module):
-    def __init__(self):
+    def __init__(self, width=64):
         super().__init__()
-        self.layers = nn.Sequential(conv(64, 64, 3), nn.ReLU(), conv(64, 64, 3))
+        self.layers = nn.Sequential(conv(width, width, 3), nn.ReLU(), conv(width, width, 3))
 
     def forward(self, x):
         return torch.relu(x + self.layers(x))
 
 
 class PolicyValue(nn.Module):
-    def __init__(self, variant):
+    def __init__(self, variant, **architecture):
         super().__init__()
         self.variant = variant
+        if architecture.keys() - set(settings.MODEL_KEYS):
+            raise ValueError("未知网络结构参数")
+        self.architecture = settings.architecture(settings.normalize("policy", architecture))
+        width = self.architecture["model_channels"]
+        blocks = self.architecture["model_blocks"]
+        pi = self.architecture["policy_channels"]
+        v = self.architecture["value_channels"]
+        hidden = self.architecture["value_hidden"]
         channels, h, w, actions = SHAPES[variant]
-        self.body = nn.Sequential(conv(channels, 64, 3), nn.ReLU(), *(Residual() for _ in range(6)))
+        self.body = nn.Sequential(
+            conv(channels, width, 3), nn.ReLU(), *(Residual(width) for _ in range(blocks))
+        )
         self.policy = nn.Sequential(
-            conv(64, 8, 1), nn.ReLU(), nn.Flatten(), nn.Linear(8 * h * w, actions)
+            conv(width, pi, 1), nn.ReLU(), nn.Flatten(), nn.Linear(pi * h * w, actions)
         )
         self.value = nn.Sequential(
-            conv(64, 2, 1),
+            conv(width, v, 1),
             nn.ReLU(),
             nn.Flatten(),
-            nn.Linear(2 * h * w, 128),
+            nn.Linear(v * h * w, hidden),
             nn.ReLU(),
-            nn.Linear(128, 1),
+            nn.Linear(hidden, 1),
             nn.Tanh(),
         )
 
     def forward(self, x):
         shared = self.body(x)
         return self.policy(shared), self.value(shared)
+
+
+def load_weights(variant, path):
+    """Recover the residual network from raw weights or a complete training checkpoint."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        weights = state.get("model", state)
+        net = PolicyValue(
+            variant,
+            model_channels=weights["body.0.0.weight"].size(0),
+            model_blocks=sum(
+                k.startswith("body.") and k.endswith(".layers.0.0.weight") for k in weights
+            ),
+            policy_channels=weights["policy.0.0.weight"].size(0),
+            value_channels=weights["value.0.0.weight"].size(0),
+            value_hidden=weights["value.3.weight"].size(0),
+        )
+        net.load_state_dict(weights)
+    except (KeyError, AttributeError, IndexError, RuntimeError) as exc:
+        raise ValueError("策略权重与棋种或网络结构不匹配") from exc
+    return net
 
 
 def loss(outputs, mask, policy, value, value_valid, *, policy_weight=1.0, value_weight=1.0):
@@ -122,15 +154,22 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--checkpoint", type=Path)
     group.add_argument("--init-seed", type=int, help="explicit random baseline for tests only")
+    for key in settings.MODEL_KEYS:
+        parser.add_argument(
+            "--" + key.replace("_", "-"), type=int, help=settings.FIELDS[key]["label"]
+        )
     args = parser.parse_args()
     torch.set_num_threads(2)
+    shape = {k: vars(args)[k] for k in settings.MODEL_KEYS if vars(args)[k] is not None}
     if args.init_seed is not None:
         torch.manual_seed(args.init_seed)
-    model = PolicyValue(args.variant)
-    if args.checkpoint:
+        model = PolicyValue(args.variant, **shape)
+    else:
+        if shape:
+            parser.error("checkpoint architecture is inferred from the weights")
         if args.checkpoint.resolve() == args.output.resolve():
             parser.error("output would overwrite checkpoint")
-        model.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True))
+        model = load_weights(args.variant, args.checkpoint)
     print(json.dumps(export(model, args.output)))
 
 

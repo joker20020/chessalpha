@@ -19,7 +19,9 @@ type Model = {
   key: string
   kind: "policy" | "nnue"
   id: string
-  validation: { max_error: number }
+  validation?: { max_error: number }
+  imported?: boolean
+  architecture?: Record<string, number>
   created: number
 }
 type Data = {
@@ -122,6 +124,7 @@ const device = ref("auto"),
 const source = ref(""),
   upload = ref<number | null>(null),
   file = ref<HTMLInputElement>()
+const modelFile = ref<HTMLInputElement>()
 const importLimit = ref(0)
 const generating = computed(() => ["generate", "rounds"].includes(kind.value))
 const evaluating = computed(() => ["rounds", "policy"].includes(kind.value))
@@ -148,9 +151,18 @@ const schema = ref<Schema>()
 const forms = ref<Record<string, Form>>({})
 const formKey = computed(() => variant.value + "/" + kind.value)
 const fields = computed(() => forms.value[formKey.value] ?? {})
+const initialPolicy = computed(() =>
+  info.value?.versions.find((m) => m.key === (candidate.value || info.value?.selected.policy)),
+)
+const inherit = computed(() => evaluating.value && !!initialPolicy.value && !fields.value.fresh_policy)
+const network = computed(() =>
+  inherit.value ? initialPolicy.value?.architecture ?? schema.value?.defaults.policy : fields.value,
+)
 const updates = computed(() => (evaluating.value ? Number(fields.value.updates_per_round) : 0))
 const starts = ref<Record<string, string>>({})
 const notes: Record<string, string> = {
+  策略网络结构:
+    "续训自动沿用原网络结构。勾选从头训练后可修改结构，初始模型仍可生成棋谱，后续轮次可继续使用新候选。",
   更新与回放:
     "每轮更新次数大于 0 时替代训练遍数，数据用完后重新打乱。自博弈先按轮数筛选，再保留最新局面。未达到回放预热数量时只生成数据。",
   优化器: "训练批大小按局面计。学习率从每轮第一次更新起线性升至目标值，预热设为 0 可直接使用目标值。",
@@ -191,6 +203,7 @@ const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
+      !(inherit.value && spec.group === "策略网络结构" && key !== "fresh_policy") &&
       !(
         kind.value === "nnue" &&
         selected.value?.shard &&
@@ -209,6 +222,8 @@ const groups = computed(() => {
 const problem = computed(() => {
   const f = fields.value
   if (!schema.value) return "正在加载参数…"
+  if (inherit.value && initialPolicy.value?.imported)
+    return "外部 ONNX 仅支持推理。请在「高级设置与预设 → 策略网络结构」勾选从头训练，或切换初始策略。"
   for (const [k, s] of applicable.value) {
     if (s.min == null) continue
     const n = f[k]
@@ -438,13 +453,16 @@ async function add(f?: File) {
       offset = reply.received
       upload.value = Math.round((100 * offset) / f.size)
     }
-    if (alive)
-      waiting = (await call<{ uid: string }>("finish", { token, limit: importLimit.value })).uid
+    if (alive) {
+      const result = await call<{ uid?: string }>("finish", { token, limit: importLimit.value })
+      waiting = result.uid ?? ""
+    }
   } catch (e) {
     error.value = String(e)
   } finally {
     upload.value = null
     if (file.value) file.value.value = ""
+    if (modelFile.value) modelFile.value.value = ""
     if (alive) request()
   }
 }
@@ -623,6 +641,11 @@ onUnmounted(() => {
       </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
+        <small v-if="evaluating && network && !(inherit && initialPolicy?.imported)" id="network-summary">
+          {{ inherit ? "沿用初始模型" : "新网络" }} · {{ network.model_channels }} 通道 ·
+          {{ network.model_blocks }} 块 · 策略头 {{ network.policy_channels }} 通道 ·
+          价值头 {{ network.value_channels }} 通道 / {{ network.value_hidden }} 隐藏单元
+        </small>
         <Presets
           v-if="schema"
           :key="formKey"
@@ -630,7 +653,11 @@ onUnmounted(() => {
           :variant="variant"
           :rpc="rpc"
           :invalid="!!problem"
-          :data="{ fields, device, starts: starts[formKey] }"
+          :data="{
+            fields: inherit ? { ...fields, ...initialPolicy?.architecture } : fields,
+            device,
+            starts: starts[formKey],
+          }"
           @apply="applyPreset"
           @reset="resetForm"
         />
@@ -687,7 +714,7 @@ onUnmounted(() => {
               :key="m.key"
               :value="m.key"
             >
-              {{ m.name || m.id }}
+              {{ m.name || m.id }}{{ m.imported ? "（仅推理）" : "" }}
             </option>
           </select></label
         >
@@ -814,18 +841,35 @@ onUnmounted(() => {
     <p class="error" v-if="error || job?.error">{{ explain(error || job?.error || "") }}</p>
     <div class="row">
       <h4><b>3</b>选用模型</h4>
+      <button id="add-model" :disabled="locked" @click="modelFile?.click()">
+        <Upload />导入模型
+      </button>
+      <input
+        ref="modelFile"
+        hidden
+        type="file"
+        id="model-file"
+        accept=".onnx,.nnue"
+        @change="add(modelFile?.files?.[0])"
+      />
       <button id="train-rollback" :disabled="!info?.previous || pending" @click="request('rollback')">
         <RotateCcw />回滚
       </button>
     </div>
-    <small v-if="!info?.versions.length"
-      >完成训练后，已通过校验的模型会列在这里。当前对局不受影响。</small
-    >
+    <small>
+      请导入可信的{{ names[variant] }} ONNX 策略模型或 CA-NNUE 模型（最大 512 MiB）。选用后新开一局生效。
+    </small>
     <div v-for="m in info?.versions" :key="m.key" class="row version">
       <div>
         <strong>{{ label(m) }}</strong
         >　{{ new Date(m.created * 1000).toLocaleString()
-        }}<small>{{ m.name || m.id }} · 误差 {{ m.validation.max_error.toExponential(2) }}</small>
+        }}<small>{{ m.name || m.id }}
+          <template v-if="m.imported"> · 外部模型 · 仅推理</template>
+          <template v-if="m.architecture">
+            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块
+          </template>
+          <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
+        </small>
       </div>
       <span v-if="info?.selected[m.kind] === m.key"
         ><Check />已选用 <button @click="emit('play', variant)">新开一局<ArrowRight /></button

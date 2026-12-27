@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from ..bindings import Runtime
-from . import optimizer
+from . import optimizer, settings
 from .policy import SHAPES, PolicyValue, loss
 from .registry import digest
 
@@ -31,6 +31,7 @@ def train(
     checkpoint,
     *,
     initial=None,
+    architecture=None,
     device="auto",
     epochs=1,
     batch=64,
@@ -75,6 +76,7 @@ def train(
     torch.set_num_threads(threads)
     torch.manual_seed(seed)
     mixed = amp and device == "cuda"
+    net = PolicyValue(variant, **(architecture or {}))
     config = {
         **optimizer.options(
             warmup_steps, weight_decay, grad_clip, adam_beta1, adam_beta2, adam_eps
@@ -86,6 +88,7 @@ def train(
         "value_weight": value_weight,
         "lr_decay": lr_decay,
         "variant": variant,
+        "architecture": net.architecture,
         "encoding": 1,
         "seed": seed,
         "batch": batch,
@@ -94,7 +97,6 @@ def train(
         "initial": digest(initial) if initial else None,
         "manifests": [digest(Path(d) / "manifest.json") for d in directories],
     }
-    net = PolicyValue(variant)
     if initial and not checkpoint.exists():
         net.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
     net.to(device)
@@ -112,6 +114,7 @@ def train(
             config,
             {
                 **optimizer.options(0, 0.01, 0.0, 0.9, 0.999, 1e-8),
+                "architecture": settings.architecture({}),
                 "updates_per_round": 0,
                 "replay_capacity": 0,
                 "shuffle_rows": 512,

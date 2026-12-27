@@ -118,7 +118,7 @@ def inventory(home, active):
         add(
             "model",
             key,
-            v["id"],
+            v.get("name") or v["id"],
             v["created"],
             kind=v["kind"],
             loss=v["metrics"].get("loss"),

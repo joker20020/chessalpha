@@ -10,7 +10,7 @@ dist/
 desktop/src-serpens/brownfield/
 desktop/src-serpens/isolation/
 desktop/src-serpens/sdk/
-desktop/src-serpens/.serpens/desktop/EBWebView/
+desktop/src-serpens/.serpens/
 *.sqlite3*
 *.tsbuildinfo
 *.pt

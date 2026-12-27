@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -182,6 +183,14 @@ def exercise(t):
         assert t.js("document.querySelector('#train-start').disabled")
     else:
         wait("!!document.querySelector('#train-start:not(:disabled)')")
+        assert t.js("!!document.querySelector('#model-file')")
+        click("#task-rounds")
+        click("#advanced")
+        fill("#param-model_channels", "16")
+        fill("#param-model_blocks", "2")
+        wait("document.querySelector('#network-summary')?.textContent.includes('16 通道 · 2 块')")
+        click("#advanced")
+        click("#task-nnue")
     if os.getenv("CHESSALPHA_TEST_TRAINING"):
 
         def finished():
@@ -422,7 +431,6 @@ if __name__ == "__main__":
     project = Path(__file__).parent / "src-serpens"
     if os.getenv("CHESSALPHA_TEST_DEVICE"):
         import shutil
-        import sys
         from importlib.util import find_spec
 
         root = Path(sys.executable).resolve().parents[1]
@@ -432,7 +440,8 @@ if __name__ == "__main__":
         assert not shutil.which("python") and not shutil.which("uv") and not find_spec("torch")
     with tempfile.TemporaryDirectory() as directory:
         os.environ["CHESSALPHA_DATA"] = directory
-        with desktop(project) as test:
+        # WebKitGTK only assigns viewport dimensions to a presented window.
+        with desktop(project, visible=sys.platform == "linux") as test:
             studio = test.app.state["studio"]
             try:
                 exercise(test)

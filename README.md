@@ -54,6 +54,26 @@ npm.cmd --prefix desktop run dev
 
 [运行命令、恢复方式和双棋种实测](docs/m5-validation.md)包含 CLI 参数、数据目录与晋级门槛。安装版训练组件与开发环境相互独立。
 
+### 导入和自定义模型
+
+在「训练」中选好棋种，点「选用模型 → 导入模型」。选择可信的单文件 `.onnx` 或 `.nnue`（最大 512 MiB）。引擎会检查棋种并在开局局面试运行，验证通过后保存独立副本。点「选用」并新开一局即可使用，点「回滚」可恢复上次选择。导入不会改动当前对局。
+
+- **外部策略模型**可使用任意内部网络结构，须符合 [v1 局面与动作编码](docs/m4-validation.md#网络与部署)。输入和输出均为动态批次的 float32 张量。输入名为 `planes`，输出为未做 softmax 的 `logits` 和范围为 [-1, 1] 的行棋方 `value`。ONNX 自定义元数据必须包含下表的 `chessalpha` 值。使用 PyTorch 时，可让模型设置 `variant` 属性并返回 `(logits, value)`，再调用 `chessalpha.training.policy.export(model, path)` 写入元数据并校验。
+- **外部 NNUE** 须使用项目的 CA-NNUE v1 格式，双视角各 256 维，合并后为 512 → 32 → 1。可用于对弈或教师标注。
+
+| 棋种 | planes | logits | value | chessalpha |
+|---|---|---|---|---|
+| 中国象棋 | N×66×10×9 | N×8100 | N×1 | ca-pv-v1-xiangqi |
+| 国际象棋 | N×60×8×8 | N×4184 | N×1 | ca-pv-v1-chess |
+
+在「策略与价值」或「自博弈训练 → 高级设置与预设 → 策略网络结构」中，可调整主干通道数、残差块数、两个输出头的通道数及价值头隐藏层宽度。默认依次为 64、6、8、2、128。续训会沿用初始权重的结构。想更换结构时勾选「不继承初始权重，从头训练新网络」。外部 ONNX 只有推理图，可以用它生成棋谱，再用此选项训练新网络。勾选「下轮使用上一轮实验模型」后，新网络的权重会继续传给下一轮。
+
+命令行小规模示例（需要下文的训练依赖和原生库）。导出已有的 `weights.pt` 或 `train.pt` 时使用 `python -m chessalpha.training.policy xiangqi output.onnx --checkpoint 文件路径`，网络尺寸自动识别。
+
+```bash
+uv run --locked --group cuda python -m chessalpha.training.league --variant xiangqi --kind rounds --root runs/custom --device cuda --amp --bootstrap --fresh-policy --model-channels 32 --model-blocks 3 --policy-channels 4 --value-channels 2 --value-hidden 64 --rounds 2 --games 4 --simulations 16
+```
+
 ### 训练和使用 NNUE
 
 根目录 `.venv` 用于编译、标注和训练，`desktop/src-serpens/.venv` 仅运行桌面端。两个环境都由 uv 管理。以下示例使用 CPU，若需 NVIDIA CUDA 12.6 版 PyTorch，将命令中的 `--group train` 统一替换为 `--group cuda`，设备选择 `--device cuda` 或 `auto`。两个组互斥。执行普通 `uv sync` 会移除未选中的训练依赖。
