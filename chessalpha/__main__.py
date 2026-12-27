@@ -17,13 +17,32 @@ def main():
     parser.add_argument("--undo", type=int, default=0, help="number of half-moves to take back")
     parser.add_argument("--perft", type=int, choices=range(7))
     parser.add_argument("--divide", action="store_true", help="report counts per root move")
-    parser.add_argument("--search", type=int, metavar="DEPTH", help="search with Alpha-Beta")
+    parser.add_argument("--search", type=int, metavar="DEPTH", help="AB or hybrid review depth")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--nnue", type=Path, help="CA-NNUE v1 deployment weights")
     parser.add_argument("--time-ms", type=int, default=0)
     parser.add_argument("--nodes", type=int, default=0)
     parser.add_argument("--no-lmr", action="store_true")
+    parser.add_argument("--policy", type=Path, help="CA-PV ONNX model")
+    parser.add_argument("--mode", choices=("ab", "puct", "hybrid"))
+    parser.add_argument("--profile", choices=("play", "eval", "selfplay"), default="play")
+    parser.add_argument("--simulations", type=int, default=256)
+    parser.add_argument("--virtual-loss", type=float, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--bootstrap", action="store_true", help="allow uniform priors with static value"
+    )
+    parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--batch-us", type=int, default=500)
+    parser.add_argument("--ab-nodes", type=int, default=100000)
     args = parser.parse_args()
+    mode = args.mode or (
+        "hybrid" if args.policy or args.bootstrap or args.profile == "selfplay" else "ab"
+    )
+    if mode == "ab" and (args.bootstrap or args.profile == "selfplay"):
+        parser.error("selfplay and bootstrap require tree search")
+    if mode != "ab" and args.nodes:
+        parser.error("use --ab-nodes for hybrid search")
     if args.divide and args.perft is None:
         parser.error("--divide requires --perft")
     if args.undo < 0:
@@ -32,7 +51,11 @@ def main():
         fen = args.fen_file.read_text(encoding="utf-8-sig").strip() if args.fen_file else args.fen
         with (
             Runtime(
-                threads=args.threads, models={args.variant: args.nnue} if args.nnue else {}
+                threads=args.threads,
+                policies={args.variant: args.policy} if args.policy else {},
+                batch_size=args.batch_size,
+                batch_us=args.batch_us,
+                models={args.variant: args.nnue} if args.nnue else {},
             ) as runtime,
             runtime.game(args.variant, start=fen, moves=args.moves) as game,
         ):
@@ -41,13 +64,31 @@ def main():
             result = game.snapshot()
             if args.perft is not None:
                 result["perft"] = game.perft(args.perft, divide=args.divide)
-            if args.search is not None:
+            if args.search is not None or args.mode or mode != "ab":
+                settings = (
+                    {"nodes": args.nodes}
+                    if mode == "ab"
+                    else {
+                        "profile": args.profile,
+                        "simulations": args.simulations,
+                        "virtual_loss": args.virtual_loss,
+                        "seed": args.seed,
+                        "bootstrap": args.bootstrap,
+                        "ab_nodes": args.ab_nodes,
+                    }
+                )
                 with game.search(
-                    depth=args.search, time_ms=args.time_ms, nodes=args.nodes, lmr=not args.no_lmr
+                    mode=mode,
+                    depth=args.search if args.search is not None else 4,
+                    time_ms=args.time_ms,
+                    lmr=not args.no_lmr,
+                    **settings,
                 ) as job:
                     while not job.wait(100):
                         pass
                     result["search"] = job.poll()
+                    if result["search"]["state"] == "failed":
+                        raise EngineError(result["search"]["stop_reason"])
             print(json.dumps(result, indent=2))
     except (OSError, EngineError, ValueError) as error:
         parser.error(str(error))

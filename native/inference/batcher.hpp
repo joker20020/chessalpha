@@ -1,0 +1,152 @@
+#pragma once
+#include "onnx.hpp"
+#include "../search/alpha_beta.hpp"
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#include <stop_token>
+#include <functional>
+
+namespace ca::pv {
+using Time=Clock::time_point;
+struct Delivery {
+    Prediction result;
+    int batch=0;
+    int64_t wait_us=0, inference_us=0;
+    bool cross_game=false;
+};
+inline void validate(const Prediction& p,int count) {
+    if (p.logits.size()!=size_t(count) || !std::isfinite(p.value) || std::abs(p.value)>1 ||
+        !std::all_of(p.logits.begin(),p.logits.end(),[](float x){return std::isfinite(x);}))
+        throw nnue::ModelError("invalid policy/value output");
+}
+
+// Each request owns all of its buffers. A device completion cannot address a
+// tree, even after a cancelled task or a runtime/model switch.
+class Batcher {
+    struct Request {
+        uint64_t generation,token;
+        Input input;
+        Time start,deadline;
+        std::stop_token stop;
+        bool play,done=false;
+        std::exception_ptr error;
+        Delivery delivery;
+        bool expired() const { return stop.stop_requested() || Clock::now()>=deadline; }
+    };
+    using Ptr=std::shared_ptr<Request>;
+    std::shared_ptr<Backend> model;
+    size_t limit,capacity;
+    std::chrono::microseconds delay;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::deque<Ptr> queue;
+    bool closing=false;
+#ifdef CA_MCTS_TEST
+    size_t waiting=0;
+#endif
+    std::thread worker;
+
+    void loop() {
+        std::unique_lock lock(mutex);
+        while (!closing) {
+            changed.wait(lock,[&]{return closing || !queue.empty();});
+            if (closing) break;
+            while (!closing) {
+                std::erase_if(queue,[](const Ptr& r){return r->expired();});
+                changed.notify_all();
+                if (queue.empty() || queue.size()>=limit) break;
+                auto due=queue.front()->start+delay;
+                for (const auto& r:queue) due=std::min(due,r->deadline-std::chrono::microseconds(100));
+                if (due<=Clock::now()) break;
+                changed.wait_until(lock,due);
+            }
+            if (queue.empty() || closing) continue;
+            std::vector<Ptr> selected;
+            Batch batch;
+            while (!queue.empty() && batch.size()<limit) {
+                auto it=queue.begin();
+                if (Clock::now()-(*it)->start<delay*2) {
+                    auto fast=std::find_if(it,queue.end(),[](auto& r){return r->play;});
+                    if (fast!=queue.end()) it=fast;
+                }
+                auto request=*it;
+                queue.erase(it);
+                if (request->expired()) continue;
+                selected.push_back(request);
+                batch.push_back(std::move(request->input));
+            }
+            changed.notify_all();
+            if (batch.empty()) continue;
+            lock.unlock();
+            auto start=Clock::now();
+            Predictions output;
+            std::exception_ptr error;
+            try {
+                output=model->run(batch);
+                if (output.size()!=batch.size()) throw nnue::ModelError("wrong batch size");
+                for (size_t i=0;i<batch.size();++i) validate(output[i],batch[i].size()==3840?4184:8100);
+            } catch (...) { error=std::current_exception(); }
+            auto end=Clock::now();
+            lock.lock();
+            bool cross=std::any_of(selected.begin(),selected.end(),[&](auto& r){
+                return r->generation!=selected.front()->generation;
+            });
+            for (size_t i=0;i<selected.size();++i) {
+                auto& r=*selected[i];
+                if (r.expired()) continue;
+                r.error=error;
+                if (!error) r.delivery={std::move(output[i]),int(batch.size()),
+                    std::chrono::duration_cast<std::chrono::microseconds>(start-r.start).count(),
+                    std::chrono::duration_cast<std::chrono::microseconds>(end-start).count(),cross};
+                r.done=true;
+            }
+            changed.notify_all();
+        }
+    }
+public:
+    Batcher(std::shared_ptr<Backend> m,int maximum,int slots,int us):
+        model(std::move(m)),limit(maximum),capacity(slots),delay(us),worker([this]{loop();}) {}
+    ~Batcher() {
+        { std::lock_guard lock(mutex); closing=true; }
+        changed.notify_all();
+        worker.join();
+    }
+    std::string id() const {return model->id();}
+#ifdef CA_MCTS_TEST
+    bool gate(size_t depth,size_t blocked) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock,std::chrono::seconds(10),[&]{
+            return queue.size()==depth && waiting==blocked;
+        });
+    }
+#endif
+    Delivery get(Input input,uint64_t generation,uint64_t token,Time deadline,
+                 std::stop_token stop,bool play) {
+        auto r=std::make_shared<Request>(Request{generation,token,std::move(input),Clock::now(),
+                                                deadline,stop,play,false,{},{}});
+        std::stop_callback wake(stop,[this]{changed.notify_all();});
+        std::unique_lock lock(mutex);
+        auto wait=[&](auto ready) {
+            if (deadline==Time::max()) changed.wait(lock,stop,ready);
+            else changed.wait_until(lock,stop,deadline,ready);
+            if (closing || r->expired()) throw Interrupted{};
+        };
+#ifdef CA_MCTS_TEST
+        ++waiting;
+        changed.notify_all();
+        try { wait([&]{return closing || queue.size()<capacity;}); }
+        catch (...) { --waiting; changed.notify_all(); throw; }
+        --waiting;
+#else
+        wait([&]{return closing || queue.size()<capacity;});
+#endif
+        queue.push_back(r);
+        changed.notify_all();
+        wait([&]{return closing || r->done;});
+        if (r->error) std::rethrow_exception(r->error);
+        return std::move(r->delivery);
+    }
+};
+using Service=std::shared_ptr<Batcher>;
+} // namespace ca::pv

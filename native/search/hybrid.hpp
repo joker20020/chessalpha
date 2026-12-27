@@ -1,0 +1,318 @@
+#pragma once
+#include "tree.hpp"
+
+namespace ca::mcts {
+using Dispatch=std::function<void(int,std::function<void(int)>)>;
+template<class P>
+double normalized(int cp) { return std::tanh(cp/(P::W==9?600.:400.)); }
+
+template<class P>
+struct LeafEvaluator {
+    Tree& tree;
+    Progress& progress;
+    const Config& cfg;
+    Budget probe;
+    std::unique_ptr<Searcher> engine;
+    LeafEvaluator(Tree& t,Budget& budget):tree(t),progress(t.progress),cfg(t.cfg) {
+        probe.parent=&budget;
+        probe.opt=budget.opt;
+        probe.opt.time_ms=0;
+        probe.opt.max_nodes=cfg.leaf_nodes;
+        probe.deadline=t.deadline;
+        probe.abort=&progress.aborted;
+        probe.phase_limit=cfg.verify?uint64_t(cfg.ab*(1-cfg.reserve)):cfg.ab;
+    }
+
+    int trigger(P& p,const Line& moves,double value) {
+        if (p.state().check) return 0;
+        if (!p.past().empty() && (p.past().back().captured || p.past().back().move.promotion)) return 1;
+        for (auto m:moves) {
+            p.make(m);
+            bool check=p.state().check;
+            p.unmake();
+            if (check) return 2;
+        }
+        return std::abs(value-normalized<P>(evaluate(p)))>=.35 ? 3 : -1;
+    }
+    double blend(P& p,const Line& moves,double value) {
+        ++progress.evaluated;
+        if (!cfg.tactical) return value;
+        int why=trigger(p,moves,value);
+        if (why<0) return value;
+        ++progress.causes[why];
+        ++progress.triggers;
+        if (probe.parent->nodes>=probe.phase_limit) { ++progress.skips; return value; }
+        progress.mark(Point::Tactical);
+        tree.check();
+        if (!engine) engine=std::make_unique<Searcher>(probe);
+        auto copy=p.fork();
+        Line pv;
+        int score=0,depth=0;
+        probe.nodes=0;
+        ++progress.probes;
+        try {
+            for (int i=1;i<=cfg.leaf_depth;++i) {
+                score=engine->negamax(copy,i,0,-INF,INF,pv);
+                depth=i;
+            }
+        } catch (Interrupted&) { /* discard incomplete depth and its board */ }
+        progress.b_nodes+=probe.nodes.load();
+        if (!depth) {++progress.skips; return value;}
+        ++progress.used;
+        int old=progress.max_depth;
+        while (old<depth && !progress.max_depth.compare_exchange_weak(old,depth)) {}
+        return (1-cfg.mix)*value+cfg.mix*normalized<P>(score);
+    }
+    double expand(P& p,const Line& moves,uint64_t token,std::vector<Edge>& edges,
+                  std::mt19937* root_rng=nullptr) {
+        tree.reserve_edges(moves.size());
+        std::vector<double> priors(moves.size(),1./moves.size());
+        double v;
+        if (progress.service) {
+            progress.mark(Point::Inference);
+            auto result=progress.service->get(pv::planes(p),progress.generation,token,tree.deadline,
+                                              progress.stop.get_token(),!cfg.self);
+            tree.check();
+            ++progress.requests;
+            progress.batch_sum+=result.batch;
+            progress.wait_us+=result.wait_us;
+            progress.infer_us+=result.inference_us;
+            if (result.cross_game) ++progress.cross;
+            std::vector<int> ids;
+            for (auto m:moves) ids.push_back(pv::action<P>(m,p.state().black));
+            priors=pv::softmax(result.result.logits,ids);
+            v=result.result.value;
+        } else v=normalized<P>(evaluate(p));
+        if (root_rng) RootPrior::apply(priors,cfg,*root_rng);
+        else v=blend(p,moves,v);
+        edges.reserve(moves.size());
+        for (size_t i=0;i<moves.size();++i) edges.emplace_back(moves[i],priors[i]);
+        return v;
+    }
+};
+
+inline bool valid_sample(const Json& report) {
+    if (report.at("phase")!="done" || report.at("profile")!="selfplay" ||
+        report.at("mode")!="hybrid" || report.at("stop_reason")=="cancelled" ||
+        report.at("simulations")<=0 ||
+        report.at("in_flight")!=0 || report.at("tokens")!=0 || report.at("committing")!=0 ||
+        report.at("d_nodes")!=0 || report.at("plan").at("fusion").at("final").at("strategy")!="visit_sample")
+        return false;
+    uint64_t count=0;
+    for (auto& e:report.at("visits")) {
+        if (e.at("i")!=0 || !e.at("n").is_number_integer() || e.at("n")<0) return false;
+        count+=e.at("n").get<uint64_t>();
+    }
+    return report.at("simulations")==count;
+}
+
+template<class P>
+class SearchCoordinator {
+    P& position;
+    Budget& budget;
+    Progress& state;
+    const Config& cfg;
+    const Dispatch& dispatch;
+    std::mt19937 rng;
+    pv::Time hard;
+    Tree tree;
+    Json output=Json::object();
+
+    void simulate(LeafEvaluator<P>& evaluator) {
+        Path path(tree);
+        auto p=position.fork();
+        Node* node=&tree.root;
+        while (true) {
+            tree.check();
+            std::unique_lock lock(node->mutex);
+            if (node->expanded) {
+                if (node->edges.empty()) {
+                    auto v=node->value;
+                    lock.unlock();
+                    path.commit(v);
+                    return;
+                }
+                auto& edge=path.reserve(*node);
+                lock.unlock();
+                state.mark(Point::Reserved);
+                p.make(edge.move);
+                node=edge.child;
+                continue;
+            }
+            if (node->token) {
+                auto occupied=node->token;
+                lock.unlock();
+                path.rollback();
+                ++state.collisions;
+                state.mark(Point::Collision);
+                lock.lock();
+                tree.wait(*node,lock,[&]{return node->token!=occupied;});
+                return;
+            }
+            auto token=path.claim(*node);
+            lock.unlock();
+            auto moves=p.legal();
+            auto outcome=p.adjudicate(moves);
+            std::vector<Edge> edges;
+            double v=outcome.over()?terminal_score(outcome,p.state().black,0)/double(MATE):
+                                    evaluator.expand(p,moves,token,edges);
+            path.publish(std::move(edges),v);
+            path.commit(v);
+            return;
+        }
+    }
+    void explore() {
+        LeafEvaluator<P> evaluator(tree,budget);
+        try {
+            while (tree.ticket()) simulate(evaluator);
+        } catch (Interrupted&) {
+            if (!tree.stopped()) throw;
+        } catch (...) {
+            state.cancel();
+            throw;
+        }
+    }
+    std::vector<std::string> line(const Edge& first) const {
+        std::vector<std::string> pv;
+        auto edge=&first;
+        while (edge && pv.size()<64) {
+            pv.push_back(P::text(edge->move));
+            if (!edge->child || edge->child->edges.empty()) break;
+            auto& edges=edge->child->edges;
+            edge=&*std::max_element(edges.begin(),edges.end(),[](auto& a,auto& b){return a.n<b.n;});
+            if (!edge->n) break;
+        }
+        return pv;
+    }
+    void review(const std::vector<size_t>& order) {
+        auto& edges=tree.root.edges;
+        size_t n=std::min(order.size(),size_t(cfg.top));
+        if (n<2) {output["d_reason"]="single_candidate";return;}
+        state.phase="verifying";
+        auto before=budget.nodes.load();
+        std::vector<Review> previous,latest;
+        for (int depth=1;depth<=cfg.depth;++depth) {
+            if (budget.nodes>=uint64_t(cfg.ab) || Clock::now()>=hard || state.aborted) break;
+            std::vector<Review> round(n);
+            std::atomic<size_t> next{0},finished{0};
+            dispatch(std::min(cfg.threads,int(n)),[&](int) {
+                Budget local;
+                local.parent=&budget;
+                local.opt=budget.opt;
+                local.opt.lmr=false;
+                local.opt.time_ms=0;
+                local.opt.max_nodes=0;
+                local.phase_limit=cfg.ab;
+                local.deadline=hard;
+                local.abort=&state.aborted;
+                auto engine=std::make_unique<Searcher>(local);
+                try {
+                    for (size_t k;(k=next++)<n;) {
+                        state.mark(Point::Review);
+                        auto p=position.fork();
+                        auto move=edges[order[k]].move;
+                        p.make(move);
+                        auto& candidate=round[k];
+                        candidate.cp=-engine->negamax(p,depth-1,1,-INF,INF,candidate.pv);
+                        candidate.value=normalized<P>(candidate.cp);
+                        candidate.pv.insert(candidate.pv.begin(),move);
+                        ++finished;
+                    }
+                } catch (Interrupted&) {}
+            });
+            state.d_nodes=budget.nodes-before;
+            if (finished!=n || state.aborted || Clock::now()>=hard) break;
+            previous=std::move(latest);
+            latest=std::move(round);
+            state.d_depth=depth;
+            Json scores=Json::object();
+            for (size_t i=0;i<n;++i) scores[P::text(edges[order[i]].move)]=latest[i].cp;
+            output["reviews"].push_back({{"depth",depth},{"scores",scores}});
+        }
+        auto winner=RootDecision::decide(previous,latest,cfg.margin);
+        output["d_reason"]=winner?"stable_lead":previous.empty()?"insufficient_depth":"keep_visits";
+        if (!latest.empty()) {
+            std::vector<std::string> pv;
+            for (Move m:latest[winner].pv) pv.push_back(P::text(m));
+            output["pv"]=pv;
+            output["bestmove"]=pv[0];
+            output["score"]=latest[winner].cp;
+            output["review_value"]=latest[winner].value;
+            auto& chosen=edges[order[winner]];
+            output["value"]=chosen.w/chosen.n;
+            output["depth"]=state.d_depth.load();
+        }
+    }
+    void decide() {
+        auto& edges=tree.root.edges;
+        std::vector<size_t> order;
+        Json visits=Json::array();
+        for (size_t i=0;i<edges.size();++i) {
+            auto& e=edges[i];
+            if (e.n) order.push_back(i);
+            visits.push_back({{"move",P::text(e.move)},{"action",pv::action<P>(e.move,position.state().black)},
+                {"n",e.n},{"w",e.w},{"i",e.i},{"prior",e.prior},{"pi",state.completed?double(e.n)/state.completed:0}});
+        }
+        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return edges[a].n>edges[b].n;});
+        output["visits"]=std::move(visits);
+        if (state.aborted || order.empty()) return;
+        auto choice=order.front();
+        output["champion"]=P::text(edges[choice].move);
+        if (cfg.self) choice=RootDecision::sample(edges,position.ply()<20?cfg.temperature:0.,rng,choice);
+        auto& edge=edges[choice];
+        double q=edge.w/edge.n;
+        output["bestmove"]=P::text(edge.move);
+        output["pv"]=line(edge);
+        output["value"]=q;
+        output["score"]=int(std::round((P::W==9?600:400)*std::atanh(std::clamp(q,-.999999,.999999))));
+        output["d_reason"]=cfg.self?"sampled":"disabled";
+        if (cfg.verify) review(order);
+    }
+public:
+    SearchCoordinator(P& root,Budget& b,Progress& progress,const Dispatch& pool):
+        position(root),budget(b),state(progress),cfg(state.config),dispatch(pool),rng(cfg.seed),
+        hard(cfg.ms?b.start+std::chrono::milliseconds(cfg.ms):pv::Time::max()),
+        tree(progress,cfg.ms && cfg.verify?b.start+std::chrono::microseconds(
+            int64_t(cfg.ms*1000.*(1-cfg.reserve))):hard) {}
+
+    Json run() {
+        state.phase="exploring";
+        output={{"plan",cfg.plan},{"reviews",Json::array()},{"visits",Json::array()},
+            {"champion",""},{"bestmove",""},{"pv",Json::array()},{"depth",0},{"score",0},
+            {"d_reason","not_run"},{"sample_valid",false}};
+        auto moves=position.legal();
+        auto end=position.adjudicate(moves);
+        if (end.over()) {
+            output["stop_reason"]=end.reason;
+            output["score"]=terminal_score(end,position.state().black,0);
+        } else {
+            try {
+                LeafEvaluator<P> eval(tree,budget);
+                auto& root=tree.root;
+                root.value=eval.expand(position,moves,++tree.serial,root.edges,&rng);
+                output["network_value"]=root.value;
+                root.expanded=true;
+                dispatch(cfg.threads,[&](int){ explore(); });
+            } catch (Interrupted&) {
+                if (!tree.stopped()) throw;
+            }
+            state.phase="draining";
+            tree.accepting=false;
+            if (!tree.clean()) throw std::logic_error("incomplete tree drain");
+            state.phase="frozen";
+            output["stop_reason"]=state.aborted?"cancelled":tree.full?"memory":
+                                state.completed>=cfg.simulations?"simulations":"time";
+            output["tree_bytes"]=tree.bytes;
+            decide();
+            if (!state.completed && !cfg.self && !state.aborted) {
+                output["bestmove"]=P::text(moves.front());
+                output["pv"]=Json::array({P::text(moves.front())});
+            }
+        }
+        state.phase="done";
+        output.update(state.snapshot());
+        output["sample_valid"]=cfg.self && !state.aborted && valid_sample(output);
+        return std::move(output);
+    }
+};
+} // namespace ca::mcts

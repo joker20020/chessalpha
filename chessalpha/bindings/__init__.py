@@ -9,7 +9,7 @@ from weakref import finalize
 
 from ..build import library_path
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 BUFFER_SMALL = 1
 
 
@@ -76,6 +76,7 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_game_undo": [handle],
         "ca_game_snapshot": [handle, *output],
         "ca_game_evaluate": [handle, *output],
+        "ca_game_policy": [handle, *output],
         "ca_dataset_open": [handle, string, C.POINTER(handle)],
         "ca_dataset_next": [handle, C.POINTER(Tensor), C.c_uint32, C.POINTER(C.c_uint32)],
         "ca_dataset_cursor": [handle, *output],
@@ -146,12 +147,51 @@ class _Resource:
         self.close()
 
 
+def ort_path():
+    override = os.getenv("CHESSALPHA_ORT")
+    if override:
+        return str(Path(override).resolve())
+    from importlib.util import find_spec
+
+    package = find_spec("onnxruntime")
+    if package and package.origin:
+        directory = Path(package.origin).parent / "capi"
+        for pattern in ("onnxruntime.dll", "libonnxruntime.so*", "libonnxruntime*.dylib"):
+            for file in directory.glob(pattern):
+                return str(file.resolve())
+    staged = library_path(debug=os.getenv("CHESSALPHA_DEBUG") == "1").parent
+    for pattern in ("onnxruntime.dll", "libonnxruntime.so*", "libonnxruntime*.dylib"):
+        for file in staged.glob(pattern):
+            return str(file.resolve())
+    raise ModelError("set CHESSALPHA_ORT to the ONNX Runtime shared library")
+
+
 class Runtime(_Resource):
-    def __init__(self, library=None, *, threads=1, models=None):
+    def __init__(
+        self,
+        library=None,
+        *,
+        threads=1,
+        models=None,
+        policies=None,
+        batch_size=None,
+        queue_size=64,
+        batch_us=500,
+    ):
         dll = load_library(library)
         handle = C.c_void_p()
         paths = {k: os.fspath(v) for k, v in (models or {}).items()}
-        config = json.dumps({"schema": 1, "threads": threads, "models": paths}).encode()
+        settings = {"schema": 1, "threads": threads, "models": paths}
+        if policies:
+            settings.update(
+                policies={k: os.fspath(v) for k, v in policies.items()},
+                ort=ort_path(),
+                batch_us=batch_us,
+                queue_size=queue_size,
+            )
+            if batch_size is not None:
+                settings["batch_size"] = batch_size
+        config = json.dumps(settings).encode()
         _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
         self._destroy = dll.ca_runtime_destroy
         self._own(dll, handle, self._destroy)
@@ -224,6 +264,9 @@ class Game(_Resource):
 
     def snapshot(self):
         return self._read(self._dll.ca_game_snapshot)
+
+    def policy(self):
+        return self._read(self._dll.ca_game_policy, capacity=512 * 1024)
 
     def evaluate(self):
         return self._read(self._dll.ca_game_evaluate)

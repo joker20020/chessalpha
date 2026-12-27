@@ -1,8 +1,8 @@
 # ChessAlpha 架构设计
 
-**版本 0.4 · M3 已完成 · Windows x64 优先**
+**版本 0.5 · M4 已完成 · Windows x64 优先**
 
-已实现[双棋种规则与绑定](m1-validation.md)、[传统搜索、任务调度与桌面端](m2-validation.md)以及 [NNUE 训练和部署](m3-validation.md)。融合 MCTS、策略价值网络与自博弈仍在规划中。参见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
+已实现[双棋种规则与绑定](m1-validation.md)、[传统搜索、任务调度与桌面端](m2-validation.md)、[NNUE 训练和部署](m3-validation.md)以及[并行融合 MCTS 与策略价值推理](m4-validation.md)。整局自博弈训练和发布闭环在 M5 实现。参见[搜索算法](search.md)、[模型与训练](training.md)和 [C ABI 草案](contracts/chessalpha.h)。
 
 ## 1. 主要决策
 
@@ -146,7 +146,7 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ## 5. 跨语言契约
 
-[M3 头文件](../native/include/chessalpha.h)定义 ABI 3 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
+[M4 头文件](../native/include/chessalpha.h)定义 ABI 4 与当前已导出的符号，含教师任务、模型诊断和 Dataset 接口。公共符号采用 C 链接、cdecl 和定宽整数。Python 启动时先比对 ABI 版本，为每个符号声明 `argtypes` 与 `restype`。禁止跨库传递 STL 对象、C++ 异常或让另一端释放内存。
 
 | 资源 | 创建与所有权 | 生命周期 |
 |---|---|---|
@@ -159,7 +159,7 @@ SQLite 由桌面应用管理，核心表为 `games`、`moves`、`analyses`、`ru
 
 ### 接口交互示例
 
-M3 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnue"}}`。教师请求使用 `{"schema":1,"kind":"annotate","depth":3,"moves":["e2e4"]}`，传入起始 Game。下文的融合和自博弈请求属于 M4、M5 设计。同一局面的历史由引擎重放，不接受由客户端直接传入的哈希或合法着法表。
+M4 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnue"}}`。教师请求使用 `{"schema":1,"kind":"annotate","depth":3,"moves":["e2e4"]}`，传入起始 Game。策略网络用 `policies` 对象按棋种加载，`ort` 指定 ONNX Runtime 动态库绝对路径。M4 支持 `kind=search` 下的单步自博弈。下文的整局 `kind=selfplay` 请求属于 M5 设计。同一局面的历史由引擎重放，不接受由客户端直接传入的哈希或合法着法表。
 
 传给 `ca_game_create` 的局面示例
 
@@ -203,7 +203,7 @@ M3 运行时可接受 `{"schema":1,"threads":4,"models":{"chess":"runs/chess.nnu
 }
 ```
 
-`ca_job_poll` 返回状态和单次一致的进度快照。搜索结果包含 `request_id`、`model_ids`、`bestmove`、`pv`、`elapsed_ms`、`ab_nodes`、`simulations`、`visits` 和 `stop_reason`，另记录生效策略、在途数、B 触发率、复核前首选、D 共同深度和改选原因。失败时携带结构化错误，取消时不得自动落子。自博弈只轮询汇总进度与分片清单路径。
+`ca_job_poll` 返回状态和单次一致的进度快照。M4 融合结果包含 `request_id`、`model_id`、`policy_id`、`bestmove`、`pv`、`elapsed_ms`、`nodes`、`simulations`、`visits` 和 `stop_reason`，另记录生效策略、在途数、B 触发率、复核前首选、D 共同深度和改选原因。失败时提供停止原因，取消时不得自动落子。M5 整局自博弈将轮询汇总进度与分片清单路径。
 
 ## 6. 实施顺序与验收
 

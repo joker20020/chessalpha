@@ -115,6 +115,7 @@ public:
             h=random_key(h ^ history[i].before.key);
         return h;
     }
+    const std::vector<Undo>& past() const { return history; }
     std::size_t ply() const { return history.size(); }
     std::string last_move() const { return history.empty() ? "" : text(history.back().move); }
     static std::string coord(int sq) { return {char('a'+sq%W), char(base+sq/W)}; }

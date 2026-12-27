@@ -1,6 +1,6 @@
 # ChessAlpha
 
-面向中国象棋和国际象棋的本地对弈、分析与训练软件。M3 支持从棋谱训练自有 NNUE，并在 C++ 多线程 Alpha-Beta 中使用。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。未指定模型时使用基础评估。融合 MCTS 和自博弈训练列入 M4–M5。
+面向中国象棋和国际象棋的本地对弈、分析与训练软件。M4 支持多线程 Alpha-Beta、可训练的自有 NNUE、并行 PUCT 和融合 MCTS。Serpens + Vue 3 桌面端通过 Python ctypes 调用引擎，SQLite 保存棋谱。加载策略价值模型后默认采用 B+D 对弈。未加载时默认采用 Alpha-Beta。M4 提供自博弈单步 B 搜索，整局生成和训练闭环列入 M5。
 
 ## 构建与运行
 
@@ -8,7 +8,7 @@
 
 ### 桌面端
 
-在 Windows x64 上另需 Node.js 24、npm 和 WebView2。首次从仓库根目录运行以下命令。M1 和 M2 用户需要重编原生库以升级到 ABI 3。
+在 Windows x64 上另需 Node.js 24、npm 和 WebView2。首次从仓库根目录运行以下命令。升级到 M4 需要重新编译原生库以使用 ABI 4。
 
 ```powershell
 uv sync --locked
@@ -50,6 +50,31 @@ $env:CHESSALPHA_XIANGQI_NNUE = (Resolve-Path runs/xiangqi.nnue).Path
 npm.cmd --prefix desktop run dev
 ```
 
+### 并行 MCTS 与策略价值模型
+
+首次体验可以不安装 PyTorch。明确传入 `--bootstrap` 后，引擎使用均匀先验和静态估值。以下两条命令分别演示对弈 B+D 和单步自博弈 B。
+
+```powershell
+uv run --locked python -m chessalpha chess --mode hybrid --bootstrap --threads 4 --simulations 256
+uv run --locked python -m chessalpha xiangqi --profile selfplay --bootstrap --threads 4 --simulations 256
+```
+
+使用 ONNX 模型时，先选好根环境的依赖组。下面的 `cuda` 可换成 `train`。仅部署已有模型时可选 `policy` 组编译，无需训练依赖。编译会将 ONNX Runtime 动态库放在引擎库旁，桌面 venv 不需要安装 PyTorch 或 ONNX Runtime 的 Python 包。
+
+```powershell
+uv sync --locked --group cuda
+uv run --locked --group cuda python -m chessalpha.build --test
+foreach ($v in "chess","xiangqi") {
+    uv run --locked --group cuda python -m chessalpha.training.policy $v "runs/$v.onnx" --init-seed 42
+    uv run --locked --group cuda python -m chessalpha $v --policy "runs/$v.onnx" --threads 4 --simulations 128 --search 3
+}
+$env:CHESSALPHA_CHESS_POLICY = (Resolve-Path runs/chess.onnx).Path
+$env:CHESSALPHA_XIANGQI_POLICY = (Resolve-Path runs/xiangqi.onnx).Path
+npm.cmd --prefix desktop run dev
+```
+
+`--init-seed` 生成随机模型，仅用于验证。导出训练过的 `PolicyValue.state_dict()` 可改用 `--checkpoint 文件路径`。策略模型与 NNUE 可同时启用，前者输出先验和价值，后者用于 B、D 及独立 Alpha-Beta。桌面搜索设置可选择自动、B+D、纯 PUCT 或独立 Alpha-Beta，也可显式启用无权重引导。详见 [M4 参数、边界与验收](docs/m4-validation.md)。
+
 ### 命令行与测试
 
 ```powershell
@@ -79,9 +104,9 @@ with Runtime(threads=4) as runtime, runtime.game("xiangqi") as game:
             print(job.poll())
 ```
 
-参阅 [M1 规则验收](docs/m1-validation.md)、[M2 搜索与桌面验收](docs/m2-validation.md)、[M3 训练与部署验收](docs/m3-validation.md)和[当前 C 头文件](native/include/chessalpha.h)。
+参阅 [M1 规则验收](docs/m1-validation.md)、[M2 搜索与桌面验收](docs/m2-validation.md)、[M3 训练与部署验收](docs/m3-validation.md)、[M4 融合搜索验收](docs/m4-validation.md)和[当前 C 头文件](native/include/chessalpha.h)。
 
-## 后续设计
+## 架构与后续设计
 
 **首版选型**　对弈使用 B+D（选择性战术叶搜索与根候选复核），自博弈使用 B。共享树通过虚损失协调并行搜索，跨局请求合并推理。其他融合方案保留扩展接口。
 

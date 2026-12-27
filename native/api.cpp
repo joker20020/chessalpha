@@ -1,6 +1,7 @@
 #define CA_BUILD_DLL
 #include "include/chessalpha.h"
 #include "core/position.hpp"
+#include "inference/batcher.hpp"
 #include "runtime/scheduler.hpp"
 #include "pipeline/dataset.hpp"
 #include <atomic>
@@ -20,6 +21,7 @@ static Board fork_board(const Board& b) {
 struct ca_runtime {
     std::atomic<unsigned> games{0}, jobs{0}, datasets{0};
     ca::nnue::Model chess,xiangqi;
+    ca::pv::Service policy[2];
     ca::Scheduler scheduler;
     explicit ca_runtime(int threads):scheduler(threads) {}
 };
@@ -121,7 +123,7 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
     return protect([&] {
         require(out,"null output");
         *out=nullptr;
-        auto j=parse(raw,{"threads","models"});
+        auto j=parse(raw,{"threads","models","policies","ort","batch_size","queue_size","batch_us"});
         auto r=std::make_unique<ca_runtime>(limit(j,"threads",1,1,32));
         if (j.contains("models")) {
             require(j.at("models").is_object(),"expected model paths");
@@ -129,6 +131,19 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
                 require(name=="chess" || name=="xiangqi","unknown model variant");
                 (name=="chess"?r->chess:r->xiangqi)=
                     std::make_shared<ca::nnue::Network>(path.get<std::string>(),name=="xiangqi");
+            }
+        }
+        if (j.contains("policies")) {
+            require(j.at("policies").is_object(),"expected policy paths");
+            int n=r->scheduler.capacity();
+            for (auto& [name,path]:j.at("policies").items()) {
+                require(name=="chess" || name=="xiangqi","unknown policy variant");
+                bool xq=name=="xiangqi";
+                auto model=std::make_shared<ca::pv::Onnx>(j.at("ort").get<std::string>(),
+                                                        path.get<std::string>(),xq);
+                r->policy[xq]=std::make_shared<ca::pv::Batcher>(model,
+                    limit(j,"batch_size",std::min(8,n),1,128),limit(j,"queue_size",64,1,4096),
+                    limit(j,"batch_us",500,0,100000));
             }
         }
         *out=r.release();
@@ -211,6 +226,43 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
     });
 }
 
+int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(g && needed && (dst || !size),"invalid policy argument");
+        auto board=fork_board(g->board);
+        std::visit([&](auto& p) {
+            using P=std::decay_t<decltype(p)>;
+            auto input=ca::pv::planes(p);
+            auto legal=p.legal();
+            if (p.adjudicate(legal).over()) legal.clear();
+            Json actions=Json::object();
+            std::vector<int> ids;
+            std::vector<int> mask(P::W==9?8100:4184);
+            for (auto m:legal) {
+                int id=ca::pv::action<P>(m,p.state().black);
+                require(!mask.at(id) && ca::pv::decode<P>(id,p.state().black,legal)==m,"action collision");
+                actions[P::text(m)]=id;
+                mask[id]=1;
+                ids.push_back(id);
+            }
+            Json data={{"planes",input},{"mask",mask},{"actions",actions}};
+            if (auto service=g->parent->policy[P::W==9]) {
+                auto d=service->get(std::move(input),0,0,ca::pv::Time::max(),{},true);
+                data["policy_id"]=service->id();
+                data["logits"]=d.result.logits;
+                data["value"]=d.result.value;
+                Json priors=Json::object();
+                if (!ids.empty()) {
+                    auto prob=ca::pv::softmax(d.result.logits,ids);
+                    for (size_t i=0;i<ids.size();++i) priors[P::text(legal[i])]=prob[i];
+                }
+                data["priors"]=priors;
+            }
+            write_json(data,dst,size,needed);
+        },board);
+    });
+}
+
 int32_t CA_CALL ca_dataset_open(ca_runtime* r,const char* raw,ca_dataset** out) {
     return protect([&] {
         require(out,"null dataset output");
@@ -253,11 +305,21 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         *out=nullptr;
         require(r && g && g->parent==r,"invalid game owner");
         auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
-                          "tt","ordering","pvs","lmr","quiescence","moves"});
+                          "tt","ordering","pvs","lmr","quiescence","moves","profile","bootstrap",
+                          "simulations","limits","ab_nodes","tree_mb","parallel","virtual_loss",
+                          "fusion","exploration","seed","cpuct","temperature","alpha","noise"});
         bool annotate=j.at("kind")=="annotate";
         require(annotate ? j.at("moves").is_array() && !j.contains("time_ms") && !j.contains("nodes")
                          : !j.contains("moves"),"invalid annotation options");
-        require((annotate || j.at("kind")=="search") && j.value("mode","ab")=="ab","expected AB search");
+        auto policy=r->policy[g->board.index()];
+        if (!j.contains("mode")) j["mode"]=!annotate && policy?"hybrid":"ab";
+        bool ab=j.at("mode")=="ab";
+        require((annotate && ab) || j.at("kind")=="search","invalid job kind");
+        if (ab) {
+            for (auto name:{"profile","bootstrap","simulations","limits","ab_nodes","tree_mb","parallel",
+                            "virtual_loss","fusion","exploration","seed","cpuct","temperature","alpha","noise"})
+                require(!j.contains(name),"unexpected MCTS option for AB");
+        } else require(!j.contains("nodes"),"use ab_nodes for hybrid");
         ca::Options opt;
         int max=r->scheduler.capacity();
         opt.threads=limit(j,"threads",max,1,max);
@@ -270,6 +332,11 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         opt.lmr=j.value("lmr",true);
         opt.quiescence=j.value("quiescence",true);
         auto task=std::make_shared<ca::Task>(fork_board(g->board),opt,j.value("request_id",""));
+        if (!ab) {
+            auto plan=ca::mcts::Config::parse(j,max,bool(policy));
+            task->budget.opt.threads=plan.threads;
+            task->progress=std::make_unique<ca::mcts::Progress>(plan,plan.bootstrap?nullptr:policy);
+        }
         task->annotate=annotate;
         if (annotate) task->moves=j.at("moves").get<std::vector<std::string>>();
         auto job=std::make_unique<ca_job>(r,task);
@@ -293,6 +360,16 @@ int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t s
                     {"nodes",b.nodes.load()},{"qnodes",b.quiet_nodes.load()},
                     {"tt_hits",b.hits.load()},{"reductions",b.reductions.load()},
                     {"threads",b.opt.threads},{"stop_reason",v.reason}};
+        if (t.progress) {
+            report.update(t.progress->snapshot());
+            report.update(t.detail);
+            if (t.state!=CA_DONE) {
+                report["bestmove"]="";
+                report["pv"]=Json::array();
+                report["sample_valid"]=false;
+                report["stop_reason"]=v.reason;
+            }
+        }
         if (t.annotate && t.state==CA_DONE) {
             report["scores"]=t.scores;
             report["inputs"]=t.inputs;

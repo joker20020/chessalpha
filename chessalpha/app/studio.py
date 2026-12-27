@@ -24,7 +24,12 @@ class Studio:
             for v in ("chess", "xiangqi")
             if (file := os.getenv(f"CHESSALPHA_{v.upper()}_NNUE"))
         }
-        self.runtime = Runtime(threads=8, models=models)
+        self.policies = {
+            v: file
+            for v in ("chess", "xiangqi")
+            if (file := os.getenv(f"CHESSALPHA_{v.upper()}_POLICY"))
+        }
+        self.runtime = Runtime(threads=8, models=models, policies=self.policies, batch_size=4)
         self.records = Records(db)
         self.emit = emit
         self.version = self.seq = 0
@@ -47,6 +52,8 @@ class Studio:
         if self.game:
             self.game.close()
         self.game = game
+        if self.config.get("mode") in (None, "auto"):
+            self.config.update(mode="auto", simulations=256, bootstrap=False)
         self.start = game.snapshot()["fen"]
         self.tree = [{"parent": None, "move": "", "analysis": None}]
         self.cursor = 0
@@ -143,6 +150,7 @@ class Studio:
         self.seq += 1
         return dict(
             **self.game.snapshot(),
+            policy_variants=list(self.policies),
             version=self.version,
             seq=self.seq,
             record_id=self.record_id,
@@ -159,7 +167,13 @@ class Studio:
     def _configure(self, config):
         if (
             not isinstance(config, dict)
-            or config.keys() != self.config.keys()
+            or not {"depth", "threads", "time_ms", "lmr"} <= config.keys()
+            or config.keys()
+            - {"depth", "threads", "time_ms", "lmr", "mode", "simulations", "bootstrap"}
+            or config.get("mode", "auto") not in ("auto", "ab", "hybrid", "puct")
+            or type(config.get("bootstrap", False)) is not bool
+            or type(config.get("simulations", 256)) is not int
+            or not 1 <= config.get("simulations", 256) <= 1000000
             or type(config["lmr"]) is not bool
         ):
             raise ValueError("搜索参数无效")
@@ -173,7 +187,17 @@ class Studio:
             raise ValueError("对局已结束")
         self._configure(config)
         self._invalidate()
-        job = self.game.search(request_id=uuid4().hex, **config)
+        options = dict(config)
+        variant = self.game.snapshot()["variant"]
+        if options.get("mode", "auto") == "auto":
+            options["bootstrap"] = False
+            options["mode"] = "hybrid" if variant in self.policies else "ab"
+        if options["mode"] == "ab":
+            options.pop("bootstrap", None)
+            options.pop("simulations", None)
+        elif not options.get("bootstrap") and variant not in self.policies:
+            raise ValueError("当前棋种没有策略模型，请加载模型或显式启用无权重引导")
+        job = self.game.search(request_id=uuid4().hex, **options)
         self.active = job
         self.progress = {**job.poll(), "config": self.config}
         worker = Thread(target=self._watch, args=(job, self.version, apply), daemon=True)

@@ -1,0 +1,137 @@
+#pragma once
+#include "features.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#if defined(__MINGW32__) && !defined(_stdcall)
+#define _stdcall __stdcall
+#endif
+#else
+#include <dlfcn.h>
+#endif
+#include "../third_party/onnxruntime/onnxruntime_c_api.h"
+
+namespace ca::pv {
+using Batch=std::vector<Input>;
+using Predictions=std::vector<Prediction>;
+struct Backend {
+    virtual ~Backend()=default;
+    virtual Predictions run(const Batch& batch)=0;
+    virtual std::string id() const=0;
+};
+
+// Resolve ORT lazily. No ONNX dependency for AB, NNUE or explicit bootstrap.
+// Keep the runtime module loaded through process teardown (ORT owns TLS).
+inline const OrtApi& ort_api(const std::string& path) {
+    static const OrtApi* api=[&]() {
+        auto file=nnue::utf8_path(path);
+        if (!file.is_absolute()) throw nnue::ModelError("expected absolute ONNX Runtime path");
+#ifdef _WIN32
+        auto module=LoadLibraryExW(file.c_str(),nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        auto symbol=module?GetProcAddress(module,"OrtGetApiBase"):nullptr;
+#else
+        auto module=dlopen(file.c_str(),RTLD_NOW|RTLD_LOCAL);
+        auto symbol=module?dlsym(module,"OrtGetApiBase"):nullptr;
+#endif
+        if (!symbol) throw nnue::ModelError("cannot load ONNX Runtime");
+        decltype(&OrtGetApiBase) get;
+        static_assert(sizeof(symbol)==sizeof(get));
+        std::memcpy(&get,&symbol,sizeof(get));
+        auto result=get()->GetApi(ORT_API_VERSION);
+        if (!result) throw nnue::ModelError("unsupported ONNX Runtime");
+        return result;
+    }();
+    return *api;
+}
+
+template<class T>
+struct Owned {
+    void (ORT_API_CALL *release)(T*);
+    T* ptr=nullptr;
+    ~Owned() { if (ptr) release(ptr); }
+    Owned(const Owned&)=delete;
+    explicit Owned(decltype(release) fn):release(fn){}
+};
+
+class Onnx final:public Backend {
+    const OrtApi& api;
+    Owned<OrtEnv> env{api.ReleaseEnv};
+    Owned<OrtSession> session{api.ReleaseSession};
+    Owned<OrtMemoryInfo> memory{api.ReleaseMemoryInfo};
+    int channels,height,width,actions;
+    std::string identity;
+
+    void check(OrtStatus* status) const {
+        if (!status) return;
+        std::string error=api.GetErrorMessage(status);
+        api.ReleaseStatus(status);
+        throw nnue::ModelError(error);
+    }
+public:
+    Onnx(const std::string& library,const std::string& file,bool xq):
+        api(ort_api(library)),channels(xq?66:60),height(xq?10:8),width(xq?9:8),
+        actions(xq?8100:4184) {
+        std::ifstream stream(nnue::utf8_path(file),std::ios::binary|std::ios::ate);
+        auto size=stream.tellg();
+        if (size<=0 || size>512*1024*1024) throw nnue::ModelError("invalid ONNX model size");
+        std::vector<char> data(static_cast<size_t>(size));
+        if (!stream.seekg(0).read(data.data(),size)) throw nnue::ModelError("cannot read ONNX model");
+        std::string format=std::string("ca-pv-v1-")+(xq?"xiangqi":"chess");
+        identity=format+"-"+std::to_string(nnue::crc32(data.data(),data.size()));
+        check(api.CreateEnv(ORT_LOGGING_LEVEL_ERROR,"ChessAlpha",&env.ptr));
+        Owned<OrtSessionOptions> opt(api.ReleaseSessionOptions);
+        check(api.CreateSessionOptions(&opt.ptr));
+        check(api.SetIntraOpNumThreads(opt.ptr,1));
+        check(api.SetInterOpNumThreads(opt.ptr,1));
+        check(api.CreateSessionFromArray(env.ptr,data.data(),data.size(),opt.ptr,&session.ptr));
+        check(api.CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory.ptr));
+        Owned<OrtModelMetadata> meta(api.ReleaseModelMetadata);
+        check(api.SessionGetModelMetadata(session.ptr,&meta.ptr));
+        OrtAllocator* alloc=nullptr;
+        check(api.GetAllocatorWithDefaultOptions(&alloc));
+        char* tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha",&tag));
+        bool valid=tag && format==tag;
+        if (tag) alloc->Free(alloc,tag);
+        if (!valid) throw nnue::ModelError("wrong policy variant or encoding");
+        auto probe=run(Batch(2,Input(channels*height*width)));
+        for (const auto& row:probe) {
+            if (!std::isfinite(row.value) || std::abs(row.value)>1 ||
+                !std::all_of(row.logits.begin(),row.logits.end(),[](float x){ return std::isfinite(x); }))
+                throw nnue::ModelError("invalid ONNX model output");
+        }
+    }
+    std::string id() const override { return identity; }
+    Predictions run(const Batch& batch) override {
+        int64_t n=batch.size();
+        std::vector<float> input,policy(n*actions),values(n);
+        input.reserve(n*channels*height*width);
+        for (const auto& row:batch) {
+            if (row.size()!=size_t(channels*height*width)) throw nnue::ModelError("bad input shape");
+            input.insert(input.end(),row.begin(),row.end());
+        }
+        Owned<OrtValue> x(api.ReleaseValue),pi(api.ReleaseValue),v(api.ReleaseValue);
+        auto bind=[&](auto& t,auto& floats,std::initializer_list<int64_t> shape){
+            check(api.CreateTensorWithDataAsOrtValue(memory.ptr,floats.data(),floats.size()*sizeof(float),
+                shape.begin(),shape.size(),ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&t.ptr));
+        };
+        bind(x,input,{n,channels,height,width});
+        bind(pi,policy,{n,actions});
+        bind(v,values,{n,1});
+        const char* in[]={"planes"};
+        const char* out[]={"logits","value"};
+        const OrtValue* inputs[]={x.ptr};
+        OrtValue* outputs[]={pi.ptr,v.ptr};
+        check(api.Run(session.ptr,nullptr,in,inputs,1,out,2,outputs));
+        Predictions result;
+        for (int i=0;i<n;++i) {
+            auto begin=policy.begin()+i*actions;
+            result.push_back({{begin,begin+actions},values[i]});
+        }
+        return result;
+    }
+};
+} // namespace ca::pv

@@ -1,6 +1,15 @@
 export type Variant = "chess" | "xiangqi"
-export type Config = { threads: number; depth: number; time_ms: number; lmr: boolean }
+export type Config = { mode?: "auto" | "ab" | "puct" | "hybrid"; bootstrap?: boolean; simulations?: number; threads: number; depth: number; time_ms: number; lmr: boolean }
 export type Report = {
+  mode?: string
+  simulations?: number
+  in_flight?: number
+  effective_batch?: number
+  b_rate?: number
+  d_reason?: string
+  d_depth?: number
+  champion?: string
+  policy_id?: string
   model_id?: string
   score: number
   depth: number
@@ -14,6 +23,7 @@ export type Report = {
   config: Config
 }
 export type Snapshot = {
+  policy_variants: Variant[]
   model_id: string
   seq: number
   version: number

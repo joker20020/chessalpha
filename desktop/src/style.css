@@ -292,6 +292,19 @@ h3 svg.lucide {
 .sub {
   margin: 6px 0 15px;
 }
+.tree-stats {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: space-between;
+  row-gap: 4px;
+  color: #466153;
+  font: 12px/1.5 "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  margin-top: 10px;
+}
+.tree-stats div {
+  grid-column: 1 / -1;
+}
 .metrics {
   display: flex;
   justify-content: space-between;

@@ -119,10 +119,27 @@ def exercise(t):
     click("#analyze")
     wait("/[a-h][1-8][a-h][1-8]/.test(document.querySelector('#pv').textContent)")
     wait("!!document.querySelector('#analyze')")
-    assert state()["analysis"]["depth"] > 0
+    if os.getenv("CHESSALPHA_CHESS_POLICY"):
+        report = state()["analysis"]
+        assert report["mode"] == "hybrid" and report["simulations"] > 0 and report["in_flight"] == 0
+        assert report["effective_batch"] > 0 and report["d_reason"]
+        wait("document.querySelector('#tree-stats')?.textContent.includes('模拟')")
+        print("Hybrid analysis", report["simulations"], report["d_reason"], flush=True)
+    else:
+        assert state()["analysis"]["depth"] > 0
     assert state()["analysis"]["model_id"] == state()["model_id"]
     if os.getenv("CHESSALPHA_CHESS_NNUE"):
         assert state()["model_id"].startswith("chess-v1-")
+    click("#settings")
+    fill("#engine", "puct", "change")
+    fill("#bootstrap", "true", "change")
+    fill("#simulations", "32")
+    click("#apply-settings")
+    wait("!document.querySelector('.modal')")
+    click("#analyze")
+    wait("document.querySelector('#tree-stats')?.textContent.includes('模拟 32')")
+    assert state()["analysis"]["mode"] == "puct"
+    assert state()["analysis"]["policy_id"] == "bootstrap"
     old_version = state()["version"]
     t.js("setTimeout(()=>location.reload(),50)")
     t.wait(lambda: t.app.state["studio"].version > old_version, description="reload disconnect")

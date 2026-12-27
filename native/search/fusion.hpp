@@ -1,0 +1,163 @@
+#pragma once
+#include "../inference/batcher.hpp"
+#include <nlohmann/json.hpp>
+#include <random>
+
+namespace ca::mcts {
+using Json=nlohmann::json;
+inline void require(bool ok,const std::string& field) {
+    if (!ok) throw std::invalid_argument("invalid or unsupported "+field);
+}
+inline void keys(const Json& j,std::string path,std::initializer_list<std::string_view> names) {
+    require(j.is_object(),path);
+    for (auto& [key,_]:j.items())
+        require(std::find(names.begin(),names.end(),key)!=names.end(),path+"."+key);
+}
+template<class T>
+T param(const Json& j,const char* key,T fallback,T low,T high) {
+    if (!j.contains(key)) return fallback;
+    auto& v=j.at(key);
+    require((std::is_integral_v<T>?v.is_number_integer():v.is_number()) && v>=low && v<=high,key);
+    return v.get<T>();
+}
+struct Config {
+    int threads=1,simulations=256,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
+        depth=4,top=3,seed=42,tree_mb=128;
+    double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
+    bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true;
+    Json plan;
+
+    static Config parse(const Json& j,int max,bool network) {
+        Config c;
+        auto limits=j.value("limits",Json::object()),parallel=j.value("parallel",Json::object()),
+             f=j.value("fusion",Json::object());
+        keys(limits,"limits",{"simulations","ab_nodes","time_ms","tree_mb"});
+        keys(parallel,"parallel",{"workers_per_tree","virtual_loss","virtual_visits"});
+        keys(f,"fusion",{"prior","tree","leaf","coordinator","final"});
+        auto profile=j.value("profile","play");
+        require(profile=="play" || profile=="selfplay" || profile=="eval","profile");
+        c.self=profile=="selfplay";
+        c.tactical=j.at("mode")=="hybrid";
+        require(c.tactical || (j.at("mode")=="puct" && !c.self),"mode");
+        require(j.value("exploration",c.self)==c.self,"exploration");
+        c.bootstrap=j.value("bootstrap",false);
+        require(c.bootstrap || network,"policy weights missing (enable bootstrap explicitly)");
+        for (auto field:{"time_ms","ab_nodes","simulations","tree_mb"}) if (j.contains(field)) {
+            require(!limits.contains(field),field);
+            limits[field]=j.at(field);
+        }
+        c.simulations=param(limits,"simulations",256,1,10000000);
+        c.ab=param(limits,"ab_nodes",100000,0,1000000000);
+        c.ms=param(limits,"time_ms",0,0,3600000);
+        c.tree_mb=param(limits,"tree_mb",128,1,4096);
+        c.threads=param(parallel,"workers_per_tree",param(j,"threads",max,1,max),1,max);
+        require(!j.contains("threads") || !parallel.contains("workers_per_tree"),"parallel.workers_per_tree");
+        c.loss=param(parallel,"virtual_loss",param(j,"virtual_loss",1.,0.,100.),0.,100.);
+        require(!j.contains("virtual_loss") || !parallel.contains("virtual_loss"),"parallel.virtual_loss");
+        c.virtual_visits=parallel.value("virtual_visits",true);
+        c.cpuct=param(j,"cpuct",1.5,0.,100.);
+        c.seed=param(j,"seed",42,0,2147483647);
+        c.temperature=param(j,"temperature",1.,0.,10.);
+        c.noise=param(j,"noise",.25,0.,1.);
+        c.alpha=param(j,"alpha",.3,.01,100.);
+        require(c.self || (!j.contains("temperature") && !j.contains("alpha") && !j.contains("noise")),"exploration");
+        // Registration points. Reserved IDs deliberately have no factory yet.
+        for (auto [slot,id,reserved]:std::initializer_list<std::array<const char*,3>>{
+            {"prior","network","root_prior"},{"tree","puct","implicit_minimax"},
+            {"coordinator","shared","parallel_root"},{"leaf",c.tactical?"tactical_leaf":"network","leaf_mix"}}) {
+            auto part=f.value(slot,Json::object());
+            if (std::string_view(slot)=="leaf" && c.tactical)
+                keys(part,"fusion.leaf",{"strategy","nodes","depth","mix"});
+            else keys(part,std::string("fusion.")+slot,{"strategy"});
+            auto name=part.value("strategy",id);
+            require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
+            f[slot]["strategy"]=name;
+        }
+        auto& leaf=f["leaf"];
+        c.leaf_nodes=param(leaf,"nodes",512,1,10000000);
+        c.leaf_depth=param(leaf,"depth",2,1,32);
+        c.mix=param(leaf,"mix",.35,0.,1.);
+        if (c.tactical) leaf.update({{"nodes",c.leaf_nodes},{"depth",c.leaf_depth},{"mix",c.mix}});
+        auto final=f.value("final",Json::object());
+        auto choice=final.value("strategy",c.self?"visit_sample":
+                                (profile=="play" && c.tactical?"root_verify":"visits"));
+        c.verify=choice=="root_verify";
+        require(c.self?choice=="visit_sample":choice=="visits" || (c.verify && c.tactical),"fusion.final.strategy");
+        if (c.verify) {
+            keys(final,"fusion.final",{"strategy","depth","reserve","margin","top_k"});
+            c.depth=param(final,"depth",param(j,"depth",4,1,32),1,32);
+            c.reserve=param(final,"reserve",.25,0.,.95);
+            c.margin=param(final,"margin",.25,0.,2.);
+            c.top=param(final,"top_k",3,2,32);
+            final.update({{"depth",c.depth},{"reserve",c.reserve},{"margin",c.margin},{"top_k",c.top}});
+        } else keys(final,"fusion.final",{"strategy"});
+        final["strategy"]=choice;
+        f["final"]=final;
+        c.plan={{"fusion",f},{"profile",profile},{"mode",j.at("mode")},{"bootstrap",c.bootstrap},
+            {"seed",c.seed},{"cpuct",c.cpuct},{"threads",c.threads},{"virtual_loss",c.loss},
+            {"virtual_visits",c.virtual_visits},{"simulations",c.simulations},{"ab_nodes",c.ab},
+            {"time_ms",c.ms},{"tree_mb",c.tree_mb},{"exploration",c.self}};
+        if (c.self) c.plan.update({{"temperature",c.temperature},{"noise",c.noise},{"alpha",c.alpha}});
+        return c;
+    }
+};
+
+struct RootPrior {
+    static void apply(std::vector<double>& ps,const Config& c,std::mt19937& rng) {
+        if (!c.self || !c.noise) return;
+        std::gamma_distribution<double> gamma(c.alpha,1);
+        std::vector<double> noise(ps.size());
+        double sum=0;
+        for (auto& v:noise) sum+=v=gamma(rng);
+        if (sum>0) for (size_t i=0;i<ps.size();++i) ps[i]=(1-c.noise)*ps[i]+c.noise*noise[i]/sum;
+    }
+};
+struct Stats {
+    int n=0,i=0;
+    double w=0;
+    void release() noexcept { --i; }
+    void commit(double value) noexcept { release(); ++n; w+=value; }
+};
+struct TreePolicy {
+    static double q(const Stats& s,double loss,int reserved) {
+        return s.n+reserved ? (s.w-loss*reserved)/(s.n+reserved):0.;
+    }
+    template<class Edges>
+    static auto& select(Edges& edges,const Config& c) {
+        int total=0;
+        for (const auto& e:edges) total+=e.n+(c.virtual_visits?e.i:0);
+        auto u=c.cpuct*std::sqrt(1.+total);
+        auto* best=&edges.front();
+        double high=-INFINITY;
+        for (auto& e:edges) {
+            int i=c.virtual_visits?e.i:0;
+            double score=q(e,c.loss,i)+u*e.prior/(1+e.n+i);
+            if (score>high) {high=score; best=&e;}
+        }
+        return *best;
+    }
+};
+struct Review {
+    int cp=0;
+    double value=0;
+    Line pv;
+};
+struct RootDecision {
+    // Candidates are already in stable order of descending visits.
+    static size_t decide(const std::vector<Review>& previous,const std::vector<Review>& latest,double margin) {
+        if (latest.size()<2 || previous.size()!=latest.size()) return 0;
+        size_t winner=0;
+        for (size_t i=1;i<latest.size();++i)
+            if (previous[i].value-previous[0].value>=margin &&
+                latest[i].value-latest[0].value>=margin && latest[i].value>latest[winner].value) winner=i;
+        return winner;
+    }
+    template<class Edges>
+    static size_t sample(const Edges& edges,double temp,std::mt19937& rng,size_t leader) {
+        if (temp==0) return leader;
+        std::vector<double> weights;
+        for (auto& e:edges) weights.push_back(std::pow(double(e.n)/edges[leader].n,1/temp));
+        return std::discrete_distribution<size_t>(weights.begin(),weights.end())(rng);
+    }
+};
+} // namespace ca::mcts

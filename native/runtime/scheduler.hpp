@@ -1,5 +1,5 @@
 #pragma once
-#include "../search/alpha_beta.hpp"
+#include "../search/hybrid.hpp"
 #include "../include/chessalpha.h"
 #include <condition_variable>
 #include <functional>
@@ -31,6 +31,8 @@ struct Task {
     std::condition_variable done;
     unsigned state=CA_QUEUED;
     Report report;
+    std::unique_ptr<mcts::Progress> progress;
+    mcts::Json detail=mcts::Json::object();
     Task(Board board,Options opt,std::string request):
         root(std::move(board)),budget{opt},id(std::move(request)),
         evaluator(std::visit([](const auto& p){return p.model_id();},root)) {}
@@ -39,6 +41,7 @@ struct Task {
         std::lock_guard lock(mutex);
         if (state>=CA_DONE) return;
         budget.cancelled=true;
+        if (progress) progress->cancel();
         if (state==CA_QUEUED) {
             state=CA_CANCELLED;
             report.reason="cancelled";
@@ -47,46 +50,45 @@ struct Task {
     }
 };
 
-// One coordinator owns the queue's current job. A generation barrier separates
-// iterations, so workers never wait on tasks submitted back to their own pool.
+// Coordinators reserve a complete per-tree quota before enqueueing work.
+// They never occupy a search slot while waiting for the end of a round.
 class Scheduler {
+    struct Round {
+        std::function<void(int)> work;
+        int pending;
+        std::exception_ptr error;
+    };
     std::mutex mutex;
-    std::condition_variable incoming, wake, finished;
+    std::condition_variable incoming,wake,finished;
     std::deque<std::shared_ptr<Task>> queue;
+    std::vector<std::pair<Round*,int>> ready;
     bool closing=false;
-    int pending=0;
-    unsigned long long generation=0;
-    std::function<void(int)> work;
-    std::exception_ptr error;
-    std::vector<std::thread> workers;
-    std::thread coordinator;
+    int available;
+    std::vector<std::thread> workers,coordinators;
 
-    void worker(int index) {
+    void worker() {
         std::unique_lock lock(mutex);
-        unsigned long long seen=0;
         for (;;) {
-            wake.wait(lock,[&]{return closing || generation!=seen;});
+            wake.wait(lock,[&]{return closing || !ready.empty();});
             if (closing) return;
-            seen=generation;
+            auto [round,index]=ready.back();
+            ready.pop_back();
             lock.unlock();
             std::exception_ptr failure;
-            try { work(index); } catch (...) { failure=std::current_exception(); }
+            try { round->work(index); } catch (...) { failure=std::current_exception(); }
             lock.lock();
-            if (failure) error=failure;
-            if (--pending==0) finished.notify_one();
+            if (failure) round->error=failure;
+            if (--round->pending==0) finished.notify_all();
         }
     }
 
-    void dispatch(std::function<void(int)> fn) {
+    void dispatch(int count,std::function<void(int)> fn) {
+        Round round{std::move(fn),count,{}};
         std::unique_lock lock(mutex);
-        work=std::move(fn);
-        error=nullptr;
-        pending=int(workers.size());
-        ++generation;
+        for (int i=0;i<count;++i) ready.emplace_back(&round,i);
         wake.notify_all();
-        finished.wait(lock,[&]{return !pending;});
-        work={};
-        if (error) std::rethrow_exception(error);
+        finished.wait(lock,[&]{return !round.pending;});
+        if (round.error) std::rethrow_exception(round.error);
     }
 
     template<class Pos>
@@ -114,7 +116,7 @@ class Scheduler {
         for (int d=1;d<=b.opt.depth;++d) {
             if (d>1 && b.opt.time_ms && b.elapsed()>=b.opt.time_ms*9/10) return "time";
             std::atomic<size_t> next{0};
-            dispatch([&](int index) {
+            dispatch(b.opt.threads,[&](int index) {
                 if (index>=b.opt.threads) return;
                 try {
                     while (!b.stopped && !b.cancelled) {
@@ -177,11 +179,22 @@ class Scheduler {
             std::shared_ptr<Task> task;
             {
                 std::unique_lock lock(mutex);
-                incoming.wait(lock,[&]{return closing || !queue.empty();});
+                incoming.wait(lock,[&]{return closing || (!queue.empty() && queue.front()->budget.opt.threads<=available);});
                 if (closing) return;
                 task=queue.front();
                 queue.pop_front();
+                available-=task->budget.opt.threads;
+                incoming.notify_all();
             }
+            struct Quota {
+                Scheduler& pool;
+                int count;
+                ~Quota() {
+                    std::lock_guard lock(pool.mutex);
+                    pool.available+=count;
+                    pool.incoming.notify_all();
+                }
+            } quota{*this,task->budget.opt.threads};
             auto& t=*task;
             {
                 std::lock_guard lock(t.mutex);
@@ -192,13 +205,23 @@ class Scheduler {
             }
             std::string reason;
             unsigned state=CA_DONE;
+            mcts::Json detail=mcts::Json::object();
             try {
-                reason=std::visit([&](auto& p){ return t.annotate ? annotate(t,p) : search(t,p); },t.root);
+                if (t.progress) {
+                    mcts::Dispatch pool=[this](int count,auto fn){dispatch(count,std::move(fn));};
+                    detail=std::visit([&](auto& p) {
+                        return mcts::SearchCoordinator(p,t.budget,*t.progress,pool).run();
+                    },t.root);
+                    reason=detail.at("stop_reason").get<std::string>();
+                } else reason=std::visit([&](auto& p){ return t.annotate ? annotate(t,p) : search(t,p); },t.root);
                 if (t.annotate && reason!="annotated") state=CA_FAILED;
             }
+            catch (const nnue::ModelError& e) { state=CA_FAILED; reason=e.what(); }
             catch (const std::invalid_argument&) { state=CA_FAILED; reason="invalid game record"; }
             catch (...) { state=CA_FAILED; reason="internal"; }
             std::lock_guard lock(t.mutex);
+            t.detail=std::move(detail);
+            if (t.progress) t.progress->phase="done";
             t.state=t.budget.cancelled ? unsigned(CA_CANCELLED) : state;
             t.report.reason=t.budget.cancelled ? "cancelled" : std::move(reason);
             if (t.state!=CA_DONE) t.report.pv.clear();
@@ -213,15 +236,17 @@ class Scheduler {
         }
         incoming.notify_all();
         wake.notify_all();
-        if (coordinator.joinable()) coordinator.join();
+        for (auto& t:coordinators) t.join();
         for (auto& t:workers) t.join();
     }
 public:
-    explicit Scheduler(int threads) {
+    explicit Scheduler(int threads):available(threads) {
         try {
             workers.reserve(threads);
-            for (int i=0;i<threads;++i) workers.emplace_back([this,i]{worker(i);});
-            coordinator=std::thread([this]{run();});
+            ready.reserve(threads);
+            coordinators.reserve(threads);
+            for (int i=0;i<threads;++i) workers.emplace_back([this]{worker();});
+            for (int i=0;i<threads;++i) coordinators.emplace_back([this]{run();});
         } catch (...) { shutdown(); throw; }
     }
     ~Scheduler() { shutdown(); }

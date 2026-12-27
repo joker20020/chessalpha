@@ -68,9 +68,23 @@ const outcome = computed(() => {
 })
 const ai = (black: boolean) => mode.value === "both" || mode.value === (black ? "black" : "white")
 const report = computed(() => game.value?.analysis)
+const hasPolicy = computed(() => game.value?.policy_variants.includes(game.value.variant))
+const engine = computed(() => {
+  const selected = config.value.mode
+  return !selected || selected === "auto" ? hasPolicy.value ? "hybrid" : "ab" : selected
+})
+const engines = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "PUCT" }
+const decisions: Record<string,string> = {
+  stable_lead: "连续两层领先，改选",
+  keep_visits: "保留访问冠军",
+  insufficient_depth: "共同深度不足",
+  single_candidate: "仅一名候选",
+  disabled: "未启用",
+  not_run: "未复核",
+}
 const evaluation = computed(() => {
   const r = report.value
-  if (!r?.depth) return "—"
+  if (!r?.depth && !r?.simulations) return "—"
   const sign = r.score > 0 ? "+" : r.score < 0 ? "−" : ""
   if (Math.abs(r.score) > 31744) return sign + "M" + Math.ceil((32000 - Math.abs(r.score)) / 2)
   return sign + (Math.abs(r.score) / 100).toFixed(2)
@@ -117,7 +131,7 @@ async function act(action: string, params: object = {}) {
   try {
     const g = await rpc<Snapshot>(action, params)
     accept(g)
-    if (["connect", "load", "new", "configure"].includes(action)) config.value = { ...g.config }
+    if (["connect", "load", "new", "configure"].includes(action)) config.value = { mode: "auto", simulations: 256, bootstrap: false, ...g.config }
     return true
   } catch (e) {
     notify(String(e))
@@ -201,7 +215,7 @@ async function importTree() {
   }
 }
 function closeDialog() {
-  if (dialog.value === "settings" && game.value) config.value = { ...game.value.config }
+  if (dialog.value === "settings" && game.value) config.value = { mode: "auto", simulations: 256, bootstrap: false, ...game.value.config }
   dialog.value = ""
 }
 async function load(id: number) {
@@ -363,7 +377,7 @@ onUnmounted(() => {
           </button>
         </div>
         <div class="sub" :title="game.model_id">
-          Alpha-Beta · {{ game.model_id === "classical-v1" ? "基础评估" : "NNUE" }} · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒
+          {{ engines[engine] }} · {{ game.model_id === "classical-v1" ? "基础评估" : "NNUE" }} · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒
         </div>
         <div v-if="report?.model_id && report.model_id !== game.model_id" class="sub">
           历史分析 · {{ report.model_id }}
@@ -383,6 +397,14 @@ onUnmounted(() => {
           </div>
           <div>
             <label>耗时</label><b>{{ report ? (report.elapsed_ms / 1000).toFixed(2) + "s" : "—" }}</b>
+          </div>
+        </div>
+        <div v-if="report?.mode" class="tree-stats" id="tree-stats" :title="report.policy_id">
+          <span>模拟 {{ report.simulations }} · 在途 {{ report.in_flight }}</span>
+          <span>批量 {{ report.effective_batch?.toFixed(1) }} · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</span>
+          <div v-if="report.mode === 'hybrid'">
+            D · {{ report.d_depth }} 层 · {{ decisions[report.d_reason ?? ''] ?? '搜索中' }}
+            <template v-if="report.d_reason === 'stable_lead'">{{ report.champion }} → {{ report.bestmove }}</template>
           </div>
         </div>
         <div class="pv" id="pv">
@@ -457,7 +479,26 @@ onUnmounted(() => {
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
       <template v-if="dialog === 'settings'">
-        <label
+        <label>搜索方式
+          <select id="engine" v-model="config.mode">
+            <option value="auto">自动 · {{ hasPolicy ? "MCTS B+D" : "Alpha-Beta" }}</option>
+            <option value="hybrid">MCTS · B 战术叶搜索 + D 根复核</option>
+            <option value="puct">纯 PUCT</option>
+            <option value="ab">Alpha-Beta</option>
+          </select>
+        </label>
+        <template v-if="engine !== 'ab'">
+          <label>模拟上限
+            <input id="simulations" type="number" min="1" max="1000000" v-model.number="config.simulations" />
+          </label>
+          <label v-if="config.mode !== 'auto'">叶评估
+            <select id="bootstrap" v-model="config.bootstrap">
+              <option :value="false">{{ hasPolicy ? "ONNX 策略价值网络" : "未加载策略模型" }}</option>
+              <option :value="true">无权重引导 · 均匀先验和静态估值</option>
+            </select>
+          </label>
+        </template>
+        <label v-if="engine === 'ab'"
           >引擎<select v-model="config.lmr">
             <option :value="true">Alpha-Beta · LMR 减深</option>
             <option :value="false">Alpha-Beta · 完整深度</option>
@@ -467,8 +508,8 @@ onUnmounted(() => {
           >搜索线程 · {{ config.threads
           }}<input type="range" min="1" max="8" v-model.number="config.threads"
         /></label>
-        <label
-          >最大深度 · {{ config.depth
+        <label v-if="engine !== 'puct'"
+          >{{ engine === "hybrid" ? "根复核深度" : "最大深度" }} · {{ config.depth
           }}<input type="range" min="1" max="16" v-model.number="config.depth"
         /></label>
         <label

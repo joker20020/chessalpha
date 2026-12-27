@@ -20,11 +20,26 @@ struct Budget {
     std::atomic<bool> cancelled{false}, stopped{false};
     std::atomic<uint64_t> nodes{0}, quiet_nodes{0}, hits{0}, reductions{0};
 
+    // Tactical probes have a per-call budget and share one hard phase cap.
+    Budget* parent=nullptr;
+    uint64_t phase_limit=0;
+    Clock::time_point deadline=Clock::time_point::max();
+    const std::atomic<bool>* abort=nullptr;
+
     int elapsed() const {
         return int(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
     }
     void visit(bool quiet) {
         if (cancelled || stopped || (opt.time_ms && elapsed()>=opt.time_ms)) throw Interrupted{};
+        if (parent) {
+            if (parent->cancelled || (abort && *abort) || Clock::now()>=deadline ||
+                (opt.max_nodes && nodes>=opt.max_nodes)) throw Interrupted{};
+            auto used=parent->nodes.load();
+            do {
+                if (used>=phase_limit) throw Interrupted{};
+            } while (!parent->nodes.compare_exchange_weak(used,used+1));
+            if (quiet) ++parent->quiet_nodes;
+        }
         if (opt.max_nodes) {
             auto n=nodes.load();
             do {
