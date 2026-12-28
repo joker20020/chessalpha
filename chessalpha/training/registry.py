@@ -103,6 +103,8 @@ def import_model(home, source):
         }
         if kind == "nnue":
             info["architecture"] = result["architecture"]
+        else:
+            info["outputs"] = [name for name in ("logits", "value", "draw", "moves_left") if name in result]
         write(Path(tmp) / "version.json", info)
         Path(tmp).rename(folder)
     return key
@@ -120,10 +122,14 @@ def export_model(home, key, directory):
     source = folder / FILES[kind][0]
     if not source.is_file() or source.is_symlink() or folder.is_symlink():
         raise ValueError("模型文件缺失或路径无效")
-    if not 0 < source.stat().st_size <= 512 * 1024**2:
-        raise ValueError("模型为空或超过桌面端 512 MiB 导入上限")
     expected = info["sha256"][source.name]
     output = directory / f"{home.name}-{kind}-{key}{source.suffix}"
+    return publish_export(source, output, expected)
+
+
+def publish_export(source, output, expected):
+    if not 0 < source.stat().st_size <= 512 * 1024**2:
+        raise ValueError("模型为空或超过桌面端 512 MiB 导入上限")
     if output.is_symlink() or (output.exists() and digest(output) != expected):
         raise ValueError("导出目录已有不同内容的同名文件，请先移走该文件")
     if output.exists():

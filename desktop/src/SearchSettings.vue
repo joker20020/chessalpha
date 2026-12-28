@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { Check, RotateCcw, SlidersHorizontal } from "lucide-vue-next"
-import type { Config, Snapshot } from "./model"
+import { nnueLabel, type NetworkShape, type Config, type Snapshot } from "./model"
 
 type Field = {
   modes: string[]
@@ -12,13 +12,13 @@ type Field = {
   max?: number
   integer?: boolean
 }
-type Model = { kind: string; key: string; name: string }
+type Model = { architecture?: NetworkShape; outputs?: string[]; kind: string; key: string; name: string }
 const props = defineProps<{
   game: Snapshot
   busy: boolean
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
-const emit = defineEmits<{ apply: [config: Config, nnue?: string] }>()
+const emit = defineEmits<{ apply: [config: Config, nnue?: string, policy?: string] }>()
 const fields = ref<Record<string, Field>>({})
 const models = ref<Model[]>([])
 const ready = ref(false)
@@ -26,13 +26,18 @@ const error = ref("")
 const expanded = ref(false)
 const config = ref<Config>({ mode: "auto", bootstrap: false, simulations: 256, ...props.game.config })
 const variant = props.game.variant
-const hasPolicy = props.game.policy_variants.includes(variant)
+const policies = ref<Model[]>([])
+const initialPolicy = props.game.versions[variant]?.policy ??
+  (props.game.policy_variants.includes(variant) ? "external" : "")
+const policy = ref(initialPolicy)
+const hasPolicy = computed(() => !!policy.value)
+const outputs = computed(() => policies.value.find(m => m.key === policy.value)?.outputs)
 const initialNNUE = props.game.versions[variant]?.nnue ??
   (props.game.model_id === "classical-v1" ? "classical" : "external")
 const nnue = ref(initialNNUE)
-const auto = hasPolicy ? "hybrid" : "ab"
-const engine = computed(() => config.value.mode === "auto" ? auto : config.value.mode!)
-const usesNNUE = computed(() => engine.value !== "puct" || config.value.bootstrap)
+const engine = computed(() => config.value.mode === "auto" ? (hasPolicy.value ? "hybrid" : "ab") : config.value.mode!)
+const bootstrap = computed(() => config.value.mode !== "auto" && config.value.bootstrap)
+const usesNNUE = computed(() => engine.value !== "puct" || bootstrap.value)
 const defaults = () => Object.fromEntries(Object.entries(fields.value).map(([k, f]) => [k, f.default]))
 function reset() {
   config.value = {
@@ -40,6 +45,7 @@ function reset() {
     lmr: true, bootstrap: false,
   }
   nnue.value = initialNNUE
+  policy.value = initialPolicy
 }
 onMounted(async () => {
   try {
@@ -49,6 +55,7 @@ onMounted(async () => {
     ])
     fields.value = schema
     models.value = catalog.filter(m => m.kind === "nnue")
+    policies.value = catalog.filter(m => m.kind === "policy")
     config.value = { ...defaults(), ...config.value }
     ready.value = true
   } catch (e) { error.value = String(e) }
@@ -62,6 +69,10 @@ const groups = computed(() => {
   const result: Record<string, Record<string, Field>> = {}
   for (const [k, f] of Object.entries(fields.value)) {
     if (k === "nnue_int8" && (!usesNNUE.value || nnue.value === "classical")) continue
+    if (k === "moves_left_bonus" || k === "draw_bias") {
+      if (!hasPolicy.value || bootstrap.value) continue
+      if (outputs.value && !outputs.value.includes(k === "draw_bias" ? "draw" : "moves_left")) continue
+    }
     if (!f.modes.includes(engine.value) || (requires[k] && !config.value[requires[k]])) continue
     if (engine.value === "hybrid" && !config.value.ab_nodes &&
         f.group !== "MCTS 搜索" && k !== "ab_nodes") continue
@@ -71,7 +82,7 @@ const groups = computed(() => {
 })
 const hints: Record<string, string> = {
   "Alpha-Beta 搜索": "默认启用全部搜索优化。置换表按线程分配，增大条目数会增加内存占用。",
-  "MCTS 搜索": "探索系数越大，越倾向尝试低访问着法。虚损失可减少并行线程重复探索同一路径。",
+  "MCTS 搜索": "步数偏好让优势方争取快赢、劣势方延长抵抗。和棋偏好为正时更愿意接受和棋，为负时更愿意争胜。仅在模型有对应输出时生效。",
   "B 战术融合": "出现勾选的战术条件时，用短程 Alpha-Beta 搜索补充网络估值。",
   "D 根节点复核": "在每步限时内预留一部分预算复核候选着法。关闭后按访问次数选招。",
 }
@@ -81,7 +92,7 @@ function outOfRange(value: unknown, f: Field) {
 }
 const invalid = computed(() => {
   const c = config.value
-  if (engine.value !== "ab" && !hasPolicy && !c.bootstrap) return "请选用策略模型或切换到无权重引导。"
+  if (engine.value !== "ab" && !hasPolicy.value && !c.bootstrap) return "请选用策略模型或切换到无权重引导。"
   if (!Number.isInteger(c.time_ms) || c.time_ms < 1 || c.time_ms > 60000) return "每步限时需为 1–60000 毫秒。"
   if (engine.value !== "ab" && (!Number.isInteger(c.simulations) || c.simulations! < 1 || c.simulations! > 1000000))
     return "模拟上限需为 1–1000000 的整数。"
@@ -101,7 +112,8 @@ function apply() {
   if (!Number.isInteger(next.simulations) || next.simulations! < 1 || next.simulations! > 1000000)
     next.simulations = props.game.config.simulations ?? 256
   if (next.mode === "auto") next.bootstrap = false
-  emit("apply", next, usesNNUE.value && nnue.value !== initialNNUE ? nnue.value : undefined)
+  emit("apply", next, usesNNUE.value && nnue.value !== initialNNUE ? nnue.value : undefined,
+    engine.value !== "ab" && !next.bootstrap && policy.value !== initialPolicy ? policy.value : undefined)
 }
 </script>
 
@@ -122,17 +134,28 @@ function apply() {
           <option :value="true">无权重引导 · 均匀先验</option>
         </select>
       </label>
+      <label v-if="config.mode !== 'ab' && !bootstrap">本局策略价值网络
+        <select id="search-policy" v-model="policy">
+          <option v-if="!initialPolicy" value="">未加载策略模型</option>
+          <option v-if="game.external_policy_variants.includes(variant)" value="external">外部 ONNX</option>
+          <option v-if="game.versions[variant]?.policy && !policies.some(m => m.key === initialPolicy)"
+            :value="initialPolicy">已加载的 ONNX</option>
+          <option v-for="m in policies" :key="m.key" :value="m.key">
+            {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}{{ m.outputs?.includes('draw') ? ' · WDL' : '' }}{{ m.outputs?.includes('moves_left') ? ' · 剩余步数' : '' }}
+          </option>
+        </select>
+      </label>
       <label v-if="usesNNUE">本局局面评估
         <select id="search-nnue" v-model="nnue">
           <option value="classical">基础评估</option>
           <option v-if="game.external_nnue_variants.includes(variant)" value="external">外部 NNUE</option>
           <option v-if="game.versions[variant]?.nnue && !models.some(m => m.key === initialNNUE)"
             :value="initialNNUE">已加载的 NNUE</option>
-          <option v-for="m in models" :key="m.key" :value="m.key">NNUE · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}</option>
+          <option v-for="m in models" :key="m.key" :value="m.key">{{ nnueLabel(m) }} · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}</option>
         </select>
       </label>
     </div>
-    <small v-if="usesNNUE">评估切换仅影响当前对局。新开局使用「训练与模型」中选用的版本。</small>
+    <small>切换模型仅影响当前对局。新开局使用「训练与模型」中选用的版本。</small>
     <div class="grid">
       <label>每步限时（毫秒）<input id="limit" type="number" min="1" max="60000" step="1" v-model.number="config.time_ms" /></label>
       <label v-if="engine !== 'ab'">每步模拟上限

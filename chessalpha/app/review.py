@@ -32,6 +32,7 @@ def grade_move(report, move, variant, black):
         "grade": grade,
         "best": report["bestmove"],
         "model_id": report.get("model_id"),
+        "nnue_backend": report.get("nnue_backend"),
         "depth": report["depth"],
         "loss": loss,
         "before": round(100 - before if black else before, 1),
@@ -39,9 +40,9 @@ def grade_move(report, move, variant, black):
     }
 
 
-def evaluate(game, depth=3, cancelled=None):
+def evaluate(game, depth=3, cancelled=None, nnue_int8=True):
     # A fixed node budget could silently turn a depth-6 review into depth 2.
-    with game.search(mode="ab", depth=depth, q_depth=8, root_scores=True) as job:
+    with game.search(mode="ab", depth=depth, q_depth=8, root_scores=True, nnue_int8=nnue_int8) as job:
         while not job.wait(50):
             if cancelled is not None and cancelled.is_set():
                 return None  # Job.close cancels and drains the native search.
@@ -102,18 +103,24 @@ class Review:
             depth, key = saved.get("depth", 3), saved.get("nnue", "classical")
             if type(depth) is not int or not 1 <= depth <= 32 or not isinstance(key, str):
                 raise ValueError
-            self.config = dict(depth=depth, nnue=key, name=self._model(key))
+            fast = saved.get("nnue_int8", True)
+            if type(fast) is not bool:
+                raise ValueError
+            self.config = dict(depth=depth, nnue=key, name=self._model(key), nnue_int8=fast)
         except (ValueError, AttributeError, OSError):
-            self.config = dict(depth=3, nnue="classical", name="基础评估",
+            self.config = dict(depth=3, nnue="classical", name="基础评估", nnue_int8=True,
                                warning="原复盘设置或模型不可用，已切回基础评估")
 
-    def configure(self, depth, key):
+    def configure(self, depth, key, nnue_int8=True):
         if type(depth) is not int or not 1 <= depth <= 32:
             raise ValueError("复盘深度需要 1–32 之间的整数")
         if not isinstance(key, str):
             raise ValueError("请选择复盘模型")
-        config = dict(depth=depth, nnue=key, name=self._model(key))
-        registry.write(self.home / "review.json", dict(depth=depth, nnue=key))
+        if type(nnue_int8) is not bool:
+            raise ValueError("请选择有效的复盘推理精度")
+        settings = dict(depth=depth, nnue=key, nnue_int8=nnue_int8)
+        config = dict(**settings, name=self._model(key))
+        registry.write(self.home / "review.json", settings)
         self._clear()
         self.config = config
 
@@ -155,7 +162,7 @@ class Review:
             for i, move in steps:
                 if cancelled.is_set():
                     return
-                report = evaluate(game, config["depth"], cancelled)
+                report = evaluate(game, config["depth"], cancelled, config["nnue_int8"])
                 with self.lock:
                     if cancelled.is_set():
                         return

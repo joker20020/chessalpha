@@ -234,6 +234,8 @@ class Parameters(unittest.TestCase):
             eval_verify=True,
             verify_top=4,
             virtual_loss=1.7,
+            moves_left_bonus=.04,
+            draw_bias=-.05,
             tt=False,
             lmr=False,
             q_depth=3,
@@ -260,5 +262,8 @@ class Parameters(unittest.TestCase):
         self.assertEqual(plan["plan"]["fusion"]["final"]["strategy"], "visit_sample")
         spec = registry.read(job / "3/arena.json")["spec"]
         self.assertEqual(spec["search"]["fusion"]["final"]["top_k"], 4)
+        for fusion in (plan["plan"]["fusion"], spec["search"]["fusion"]):
+            self.assertEqual(fusion["tree"]["moves_left_bonus"], .04)
+            self.assertEqual(fusion["tree"]["draw_bias"], -.05)
         self.assertEqual(len(list(job.rglob("train.pt*"))), 3)
         self.assertEqual(league.execute(self.home, uid)["candidate"], uid + "-3")

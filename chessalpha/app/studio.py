@@ -50,6 +50,7 @@ class Studio:
 
     def _invalidate(self):
         self.version += 1
+        self.nnue_details = None
         if self.active:
             self.active.cancel()
             self.active = None
@@ -74,22 +75,25 @@ class Studio:
         runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4, batch_us=0)
         return runtime, policies
 
-    def _switch_nnue(self, key):
+    def _switch_models(self, nnue, policy):
         snap = self.game.snapshot()
         variant = snap["variant"]
-        if not isinstance(key, str) or not key:
-            raise ValueError("请选择局面评估方式")
-        if key == "external" and variant not in self.default_models:
-            raise ValueError("没有配置外部 NNUE")
-        version = None if key in ("external", "classical") else key
-        if version and not any(
-            m["kind"] == "nnue" and m["key"] == version
-            for m in matches.catalog(registry.namespace(self.trainer.root, variant))
-        ):
-            raise ValueError("此 NNUE 不可用，请重新选择")
-        selection = {**self.versions.get(variant, registry.EMPTY), "nnue": version}
+        selection = self.versions.get(variant, registry.EMPTY).copy()
+        classical = self.classical_override
+        available = matches.catalog(registry.namespace(self.trainer.root, variant))
+        for kind, key in (("nnue", nnue), ("policy", policy)):
+            if key is None:
+                continue
+            defaults = self.default_models if kind == "nnue" else self.default_policies
+            if (key == "external" and variant in defaults) or (kind == "nnue" and key == "classical"):
+                selection[kind] = None
+            elif any(m["kind"] == kind and m["key"] == key for m in available):
+                selection[kind] = key
+            else:
+                raise ValueError("此模型不可用，请重新选择")
+            if kind == "nnue":
+                classical = variant if key == "classical" and variant in defaults else None
         versions = {**self.versions, variant: selection}
-        classical = variant if key == "classical" and variant in self.default_models else None
         runtime, policies = self._runtime_for(versions, classical)
         if runtime is self.runtime:
             return
@@ -102,6 +106,7 @@ class Studio:
         self.game.close()
         self.game, self.runtime, self.policies = game, runtime, policies
         self.versions, self.classical_override = versions, classical
+        self.tree[self.cursor]["analysis"] = None
 
     def _new(self, variant, start="startpos"):
         # A model for either game may have been removed since this runtime was built.
@@ -218,9 +223,18 @@ class Studio:
 
     def _snapshot(self):
         self.seq += 1
+        snapshot = self.game.snapshot()
+        if "-v3-" in snapshot["model_id"]:
+            # Reuse static evaluation while the search worker reports progress.
+            if self.nnue_details is None:
+                raw = self.game.evaluate()
+                self.nnue_details = {k: raw[k] for k in
+                    ("architecture", "breakdown", "score", "int8_score", "int8_backend") if k in raw}
+            snapshot["nnue"] = self.nnue_details
         return dict(
-            **self.game.snapshot(),
+            **snapshot,
             policy_variants=list(self.policies),
+            external_policy_variants=list(self.default_policies),
             external_nnue_variants=list(self.default_models),
             versions=self.versions,
             version=self.version,
@@ -238,10 +252,10 @@ class Studio:
             running=self.active is not None,
         )
 
-    def _configure(self, config, *, nnue=None):
+    def _configure(self, config, *, nnue=None, policy=None):
         search.validate(config)
-        if nnue is not None:
-            self._switch_nnue(nnue)
+        if nnue is not None or policy is not None:
+            self._switch_models(nnue, policy)
         self.config = dict(config)
 
     def _search(self, apply, config):
@@ -348,11 +362,11 @@ class Studio:
             elif action == "import":
                 self._import_tree(params["record"])
             elif action == "review.configure":
-                self.review.configure(params.get("depth"), params.get("nnue"))
+                self.review.configure(params.get("depth"), params.get("nnue"), params.get("nnue_int8", True))
             elif action == "configure":
                 if self.active:
                     raise ValueError("请先停止搜索")
-                self._configure(params["config"], nnue=params.get("nnue"))
+                self._configure(params["config"], nnue=params.get("nnue"), policy=params.get("policy"))
             elif action == "new":
                 self._new(params["variant"], params.get("start", "startpos"))
             elif action == "play":

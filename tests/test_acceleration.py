@@ -183,7 +183,7 @@ class Acceleration(unittest.TestCase):
         from chessalpha.training.policy import PolicyValue, export
 
         path = self.root / "policy.onnx"
-        export(PolicyValue(variant, model_channels=32, model_blocks=2), path)
+        export(PolicyValue(variant, model_channels=32, model_blocks=2, wdl=True, moves_left=True), path)
         home = registry.namespace(self.root, variant)
         key = registry.import_model(home, path)
         policies = {variant: path}
@@ -194,6 +194,9 @@ class Acceleration(unittest.TestCase):
             with cpu.game(variant, moves=[move]) as a, gpu.game(variant, moves=[move]) as b:
                 ref, got = a.policy(), b.policy()
                 self.assertAlmostEqual(ref["value"], got["value"], delta=1e-4)
+                self.assertAlmostEqual(ref["moves_left"], got["moves_left"], delta=.005)
+                for x, y in zip(ref["wdl"], got["wdl"], strict=True):
+                    self.assertAlmostEqual(x, y, delta=1e-4)
                 torch.testing.assert_close(
                     torch.tensor(ref["logits"]), torch.tensor(got["logits"]), atol=1e-4, rtol=0
                 )

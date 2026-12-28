@@ -13,6 +13,7 @@ from . import settings
 from .data import atomic_output
 
 SHAPES = {"chess": (60, 8, 8, 4184), "xiangqi": (66, 10, 9, 8100)}
+PLY_SCALE = 128.0
 
 
 def conv(inputs, outputs, kernel):
@@ -106,19 +107,24 @@ class PolicyValue(nn.Module):
 
 
 class Deployment(nn.Module):
-    """Keep legacy value = P(win) - P(loss), expose P(draw) for WDL search."""
+    """Keep the scalar value contract and expose optional draw and remaining plies."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, include_moves_left=True):
         super().__init__()
         self.model = model
         self.wdl = getattr(model, "wdl", False)
+        self.moves_left = include_moves_left and getattr(model, "remaining", None) is not None
 
     def forward(self, x):
-        logits, value = self.model(x)[:2]
+        outputs = self.model(x)
+        logits, value = outputs[:2]
+        result = (logits, value)
         if self.wdl:
             w, d, l = value.softmax(1).split(1, dim=1)
-            return logits, w - l, d
-        return logits, value
+            result = (logits, w - l, d)
+        if self.moves_left:
+            result += (outputs[2] * PLY_SCALE,)
+        return result
 
 
 def load_weights(variant, path):
@@ -191,17 +197,19 @@ def loss(
     total = -policy_weight * (policy * log_prob).sum(1).mean()
     total = total + value_weight * masked_mean(error, valid | has_q)
     if len(outputs) == 3 and moves_weight:
-        distance = nn.functional.smooth_l1_loss(outputs[2].flatten(), remaining / 128, reduction="none")
+        distance = nn.functional.smooth_l1_loss(outputs[2].flatten(), remaining / PLY_SCALE, reduction="none")
         total = total + moves_weight * masked_mean(distance, valid & (remaining > 0))
     return total
 
 
 @torch.no_grad()
-def export(model, path):
+def export(model, path, *, include_moves_left=True):
     variant = model.variant
     shape = SHAPES[variant][:3]
-    model = Deployment(model.cpu().eval()).eval()
+    model = Deployment(model.cpu().eval(), include_moves_left=include_moves_left).eval()
     names = ["logits", "value"] + (["draw"] if model.wdl else [])
+    if model.moves_left:
+        names.append("moves_left")
     with atomic_output(path) as tmp:
         torch.onnx.export(
             model,
@@ -217,6 +225,8 @@ def export(model, path):
         metadata = {"chessalpha": "ca-pv-v1-" + variant}
         if model.wdl:
             metadata["chessalpha.value"] = "wdl"
+        if model.moves_left:
+            metadata["chessalpha.moves_left"] = "plies"
         onnx.helper.set_model_props(graph, metadata)
         onnx.checker.check_model(graph)
         onnx.save(graph, str(tmp))
@@ -225,9 +235,12 @@ def export(model, path):
             for _ in range(6):
                 data = game.policy()
                 x = torch.tensor(data["planes"]).view(1, *shape)
-                logits, v, *draw = model(x)
-                if draw:
-                    error = max(error, abs(draw[0].item() - data["draw"]))
+                logits, v, *extra = model(x)
+                for name, pred in zip(names[2:], extra, strict=True):
+                    if name not in data or not torch.isfinite(pred).all():
+                        raise ValueError(f"missing or invalid {name} prediction, check the native library")
+                    scale = PLY_SCALE if name == "moves_left" else 1
+                    error = max(error, abs(pred.item() - data[name]) / scale)
                 if not torch.isfinite(logits).all() or not torch.isfinite(v).all():
                     raise ValueError("non-finite policy/value output")
                 prob = (
@@ -243,7 +256,7 @@ def export(model, path):
                 game.play(next(iter(data["actions"])))
         if error > 1e-4:
             raise ValueError(f"deployment error {error}")
-        return {"policy_id": data["policy_id"], "max_error": error}
+        return {"policy_id": data["policy_id"], "max_error": error, "outputs": names}
 
 
 def main():

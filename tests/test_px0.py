@@ -18,6 +18,61 @@ class Px0(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home = self.root / "xiangqi"
 
+    def test_optional_prediction_heads_survive_export_and_search(self):
+        import torch
+        from chessalpha.training import policy
+        from tests.test_mcts import run
+
+        for variant in ("chess", "xiangqi"):
+            for wdl, moves in ((False, False), (False, True), (True, False), (True, True)):
+                net = policy.PolicyValue(variant, **{**SHAPE, "wdl": wdl, "moves_left": moves})
+                file = self.root / "network.onnx"
+                names = ["logits", "value"] + (["draw"] if wdl else []) + (["moves_left"] if moves else [])
+                self.assertEqual(policy.export(net, file)["outputs"], names)
+                home = self.root / variant
+                key = registry.import_model(home, file)
+                self.assertEqual(registry.verify(home, key, "policy")["outputs"], names)
+                with Runtime(policies={variant: file}) as rt, rt.game(variant) as game:
+                    raw = game.policy()
+                    report = run(game, mode="puct", simulations=6, threads=1)
+                    for output in (raw, report):
+                        self.assertEqual("moves_left" in output, moves)
+                        self.assertEqual("wdl" in output, wdl)
+                        if wdl:
+                            win, draw, loss = output["wdl"]
+                            self.assertAlmostEqual(win - loss, raw["value"], places=5)
+                            self.assertAlmostEqual(draw, raw["draw"], places=5)
+                            self.assertAlmostEqual(win + draw + loss, 1., places=5)
+                        if moves:
+                            x = torch.tensor(raw["planes"]).reshape(1, *policy.SHAPES[variant][:3])
+                            self.assertAlmostEqual(output["moves_left"], 128 * net(x)[2].item(), delta=.001)
+
+    def test_onnx_optional_names_and_search_backups(self):
+        import onnx
+        from chessalpha.training import policy
+        from tests.test_mcts import run
+
+        file = self.root / "network.onnx"
+        policy.export(policy.PolicyValue("xiangqi", **SHAPE), file)
+        graph = onnx.load(file)
+        onnx.helper.set_model_props(graph, {"chessalpha": "ca-pv-v1-xiangqi"})
+        onnx.save(graph, file)
+        with Runtime(policies={"xiangqi": file}) as rt, rt.game("xiangqi") as game:
+            self.assertIn("wdl", game.policy())
+            for mode in ("puct", "hybrid"):
+                report = run(game, mode=mode, threads=1, simulations=1, ab_nodes=0,
+                             fusion={"tree": {"moves_left_bonus": .05, "draw_bias": .1},
+                                     "final": {"strategy": "visits"}})
+                game.play(report["bestmove"])
+                child = game.policy()
+                game.undo()
+                searched = report["searched"]
+                self.assertAlmostEqual(searched["moves_left"], child["moves_left"] + 1)
+                for actual, expected in zip(searched["wdl"], reversed(child["wdl"]), strict=True):
+                    self.assertAlmostEqual(actual, expected, places=6)
+                self.assertAlmostEqual(report["root_q"], -child["value"])
+                self.assertAlmostEqual(report["root_draw"], child["draw"])
+
     def test_eval_choice_is_frozen_and_local(self):
         from chessalpha.training import nnue
 
@@ -29,8 +84,10 @@ class Px0(unittest.TestCase):
         registry.select(self.home, keys[0])
         for choice, key in [("current", keys[0]), ("classical", None), (keys[1], keys[1])]:
             uid = league.create(self.home, "generate", selfplay_eval=choice, games=1,
-                                threads=1, bootstrap=True, plies=2, simulations=2)
+                                threads=1, bootstrap=True, plies=2, simulations=2, nnue_int8=bool(key))
             result = league.execute(self.home, uid)
+            manifest = registry.read(league.job_dir(self.home, uid) / "1/replay/manifest.json")
+            self.assertEqual(manifest["meta"]["plan"].get("nnue_int8", False), bool(key))
             self.assertEqual(result["selection"]["nnue"], key)
             self.assertEqual(result["model_id"], registry.verify(self.home, key, "nnue")["id"]
                              if key else "classical-v1")
@@ -64,6 +121,8 @@ class Px0(unittest.TestCase):
                 self.assertLessEqual(abs(s["q"]) + s["draw"], 1.00001)
                 self.assertGreater(s["draw"], 0)
             key = uid + "-2"
+            info = registry.verify(home, key, "policy")
+            self.assertEqual(info["validation"]["outputs"], ["logits", "value", "draw", "moves_left"])
             net = load_weights(variant, registry.version_dir(home, key) / "weights.pt")
             self.assertEqual(net.architecture, SHAPE)
             self.assertEqual(league.execute(home, uid)["candidate"], key)

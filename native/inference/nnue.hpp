@@ -250,7 +250,7 @@ public:
     // INT8 affects the hidden projections only. Both paths use identical
     // routing, clipped products, skip connection and final projection.
     template<bool Fast>
-    float evaluate(std::span<const float> acc,bool black) const {
+    float evaluate(std::span<const float> acc,bool black,std::array<float,3>* parts=nullptr) const {
         std::array<float,MaxWidth*2> input;
         unsigned half=inputs()/2;
         for (unsigned side=0;side<2;++side) {
@@ -294,9 +294,10 @@ public:
         const auto* last=modern || !second ? first : next;
         float result=matrix[outputs()];
         for (unsigned j=0;j<outputs();++j) result+=matrix[j]*last[j];
-        if (psqt) shortcut+=0.5f*(acc[black*view_size()+width+head]-
-                                  acc[(!black)*view_size()+width+head]);
-        return result+shortcut*scale;
+        float positional=psqt ? 0.5f*(acc[black*view_size()+width+head]-
+                                       acc[(!black)*view_size()+width+head]) : 0.f;
+        if (parts) *parts={result,shortcut*scale,positional*scale};
+        return result+(shortcut+positional)*scale;
     }
     float fast_score(std::span<const float> acc,bool black) const { return evaluate<true>(acc,black); }
     float score(std::span<const float> acc,bool black) const { return evaluate<false>(acc,black); }

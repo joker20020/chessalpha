@@ -4,11 +4,14 @@ import base64
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 
 from ..training import corpus, league, registry, settings
-from . import library, presets, storage
+from . import checkpoints, library, presets, storage
 
 
 class Trainer:
@@ -217,10 +220,24 @@ class Trainer:
             key = params.get("key")
             if not isinstance(key, str):
                 raise ValueError("请选择要导出的模型")
-            with registry.exclusive(home):
-                if library.labels(home).get("model." + key, {}).get("trash"):
-                    raise ValueError("请先恢复模型")
-                path = registry.export_model(home, key, directory)
+            with ExitStack() as stack:
+                with registry.exclusive(home):
+                    if library.labels(home).get("model." + key, {}).get("trash"):
+                        raise ValueError("请先恢复模型")
+                    if params.get("include_moves_left") is not True:
+                        return {"path": str(registry.export_model(home, key, directory))}
+                    info = registry.verify(home, key, "policy")
+                    if info.get("imported") or not info.get("architecture", {}).get("moves_left"):
+                        raise ValueError("需要带剩余步数预测头的本地训练权重")
+                    tmp = stack.enter_context(TemporaryDirectory(dir=home))
+                    weights = Path(tmp) / "weights.pt"
+                    checkpoints.freeze(registry.version_dir(home, key) / "weights.pt", weights, key)
+                # A training worker can promote or prune versions during conversion.
+                if registry.digest(weights) != info["sha256"]["weights.pt"]:
+                    raise ValueError("模型校验失败")
+                onnx = checkpoints.convert(self.interpreter(), home.name, weights, "policy", Event())
+                output = directory / f"{home.name}-policy-{key}-moves.onnx"
+                path = registry.publish_export(onnx, output, registry.digest(onnx))
             return {"path": str(path)}
         if action == "endings":
             return registry.read(corpus.locate(home, params["dataset"]) / "endings.json", [])

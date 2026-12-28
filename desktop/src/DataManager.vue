@@ -10,6 +10,7 @@ const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash
 type Category = keyof typeof tabs
 type Item = {
   category: Category
+  can_export_moves?: boolean
   key: string
   name: string
   note: string
@@ -472,7 +473,7 @@ onMounted(() => run(async () => {
         <button v-if="item.category === 'model'" id="manage-test-model" :disabled="busy"
           @click="emit('test', { variant, key: item.key })">对局测试</button>
         <ModelExport v-if="item.category === 'model'" :key="item.key"
-          :variant="variant" :model-key="item.key" :rpc="rpc" />
+          :variant="variant" :model-key="item.key" :rpc="rpc" :can-export-moves="!modelOnly && item.can_export_moves" />
       </div>
       <div class="line" v-if="item.category === 'dataset' && !item.trash">
         第<input class="index" type="number" v-model.number="index" min="1" :max="item.games" />局

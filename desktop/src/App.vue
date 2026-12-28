@@ -34,6 +34,8 @@ import Training from "./Training.vue"
 import ReviewSettings from "./ReviewSettings.vue"
 import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
+import NetworkPrediction from "./NetworkPrediction.vue"
+import NnueDetails from "./NnueDetails.vue"
 import WinCurve from "./WinCurve.vue"
 import type { Snapshot, Config, RecordItem, Variant, MoveReview, MatchTarget } from "./model"
 
@@ -376,11 +378,11 @@ function undo() {
     void navigate(g.line.at(-3)??0)
   }else void act("undo")
 }
-async function configure(next: Config, nnue?: string) {
-  if (await act("configure", { config: next, nnue })) dialog.value = ""
+async function configure(next: Config, nnue?: string, policy?: string) {
+  if (await act("configure", { config: next, nnue, policy })) dialog.value = ""
 }
-async function configureReview(depth: number, nnue: string) {
-  if (await act("review.configure", { depth, nnue })) dialog.value = ""
+async function configureReview(depth: number, nnue: string, nnue_int8: boolean) {
+  if (await act("review.configure", { depth, nnue, nnue_int8 })) dialog.value = ""
 }
 function openSave() {
   const g = game.value!
@@ -555,6 +557,9 @@ onUnmounted(() => {
             <label>耗时</label><b>{{ report ? (report.elapsed_ms / 1000).toFixed(2) + "s" : "—" }}</b>
           </div>
         </div>
+        <NetworkPrediction v-if="report" :prediction="report" label="行棋方网络预测" />
+        <NnueDetails v-if="game.nnue?.breakdown && (engine === 'ab' || config.bootstrap || (engine === 'hybrid' && config.ab_nodes !== 0))"
+          :data="game.nnue" :fast="config.nnue_int8 !== false" />
         <div v-if="report?.mode" class="tree-stats" id="tree-stats" :title="report.policy_id">
           <span>模拟 {{ report.simulations }} · 在途 {{ report.in_flight }}</span>
           <span>批量 {{ report.effective_batch?.toFixed(1) }} · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</span>

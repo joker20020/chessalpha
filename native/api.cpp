@@ -238,8 +238,9 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
         std::visit([&](const auto& p) {
             Json data={{"indices",ca::nnue::indices(p)},{"model_id",p.model_id()}};
             if (p.has_network()) {
-                data["score"]=p.neural_score();
-                data["int8_score"]=p.quantized_score();
+                std::array<float,3> fp32{},int8{};
+                data["score"]=p.template explain_score<false>(fp32);
+                data["int8_score"]=p.template explain_score<true>(int8);
                 data["int8_backend"]=ca::nnue::Dense8::name();
                 data["full"]=p.neural_score(true);
                 data["acc_error"]=p.acc_error();
@@ -257,6 +258,13 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
                         bit<<=1;
                     }
                     auto rows=ca::nnue::pika::encode(p,flags,heads);
+                    auto parts=[](const auto& s) {
+                        return Json{{"network",s[0]},{"skip",s[1]},{"psqt",s[2]}};
+                    };
+                    auto end=ca::nnue::pika::slots(flags)-1;
+                    auto relations=std::count_if(rows[0].begin()+32,rows[0].begin()+end,[](int id){return id>=0;});
+                    data["breakdown"]={{"fp32",parts(fp32)},{"int8",parts(int8)},
+                        {"head",rows[0][end]+1},{"relations",relations}};
                     for (int b=0;b<2;++b)
                         data["indices"][b]=std::span(rows[b]).first(ca::nnue::pika::slots(flags));
                 }
@@ -291,7 +299,11 @@ int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t
                 data["policy_id"]=service->id();
                 data["logits"]=d.result.logits;
                 data["value"]=d.result.value;
-                if (d.result.draw>=0) data["draw"]=d.result.draw;
+                if (d.result.draw>=0) {
+                    data["draw"]=d.result.draw;
+                    data["wdl"]=d.result.wdl();
+                }
+                if (d.result.moves_left>=0) data["moves_left"]=d.result.moves_left;
                 Json priors=Json::object();
                 if (!ids.empty()) {
                     auto prob=ca::pv::softmax(d.result.logits,ids);

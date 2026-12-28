@@ -126,6 +126,9 @@ def inventory(home, active):
             v.get("name") or v["id"],
             v["created"],
             kind=v["kind"],
+            architecture=v.get("architecture"),
+            can_export_moves=bool(v.get("architecture", {}).get("moves_left") and
+                                  "moves_left" not in v.get("validation", {}).get("outputs", [])),
             loss=v["metrics"].get("loss"),
             selected=key in catalog["selected"].values(),
         )

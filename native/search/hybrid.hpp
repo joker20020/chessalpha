@@ -64,7 +64,7 @@ struct LeafEvaluator {
         return (1-cfg.mix)*value+cfg.mix*normalized<P>(score);
     }
     double expand(P& p,const Line& moves,uint64_t token,std::vector<Edge>& edges,
-                  double& draw,std::mt19937* root_rng=nullptr) {
+                  double& draw,double& remaining,std::mt19937* root_rng=nullptr,Json* predictions=nullptr) {
         tree.reserve_edges(moves.size());
         std::vector<double> priors(moves.size(),1./moves.size());
         double v;
@@ -83,6 +83,11 @@ struct LeafEvaluator {
             priors=pv::softmax(result.result.logits,ids);
             v=result.result.value;
             draw=result.result.draw;
+            remaining=result.result.moves_left;
+            if (predictions) {
+                if (draw>=0) (*predictions)["wdl"]=result.result.wdl();
+                if (remaining>=0) (*predictions)["moves_left"]=remaining;
+            }
         } else v=normalized<P>(evaluate(p,probe.opt.nnue_int8));
         if (root_rng) RootPrior::apply(priors,cfg,*root_rng);
         else {
@@ -134,7 +139,7 @@ class SearchCoordinator {
                 if (node->edges.empty()) {
                     auto v=node->value;
                     lock.unlock();
-                    path.commit(v,node->draw);
+                    path.commit(v,node->draw,0);
                     return;
                 }
                 auto& edge=path.reserve(*node);
@@ -160,10 +165,11 @@ class SearchCoordinator {
             auto outcome=p.adjudicate(moves);
             std::vector<Edge> edges;
             double draw=outcome.over()?(outcome.score=="1/2-1/2"?1.:0.):-1.;
+            double remaining=outcome.over()?0.:-1.;
             double v=outcome.over()?terminal_score(outcome,p.state().black,0)/double(MATE):
-                                    evaluator.expand(p,moves,token,edges,draw);
-            path.publish(std::move(edges),v,draw);
-            path.commit(v,draw);
+                                    evaluator.expand(p,moves,token,edges,draw,remaining);
+            path.publish(std::move(edges),v,draw,remaining);
+            path.commit(v,draw,remaining);
             return;
         }
     }
@@ -263,13 +269,18 @@ class SearchCoordinator {
         output["visits"]=std::move(visits);
         if (state.aborted || order.empty()) return;
         // Root mean over real, committed visits, independent of temperature sampling.
-        double sum=0,draws=0;
+        double sum=0,draws=0,remaining=0;
         for (auto& e:edges) {
             sum+=e.w;
             if (draws>=0) draws=e.draw_sum<0?-1:draws+e.draw_sum;
+            if (remaining>=0) remaining=e.moves_sum<0?-1:remaining+e.moves_sum;
         }
         output["root_q"]=std::clamp(sum/state.completed.load(),-1.,1.);
         output["root_draw"]=draws<0?-1.:std::min(1.,draws/state.completed.load());
+        if (tree.root.draw>=0 && draws>=0)
+            output["searched"]["wdl"]=pv::Prediction::probabilities(sum/state.completed,draws/state.completed);
+        if (tree.root.moves_left>=0 && remaining>=0)
+            output["searched"]["moves_left"]=remaining/state.completed;
         auto choice=order.front();
         output["champion"]=P::text(edges[choice].move);
         if (cfg.self) choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
@@ -303,7 +314,7 @@ public:
             try {
                 LeafEvaluator<P> eval(tree,budget);
                 auto& root=tree.root;
-                root.value=eval.expand(position,moves,++tree.serial,root.edges,root.draw,&rng);
+                root.value=eval.expand(position,moves,++tree.serial,root.edges,root.draw,root.moves_left,&rng,&output);
                 output["network_value"]=root.value;
                 root.expanded=true;
                 dispatch(cfg.threads,[&](int){ explore(); });

@@ -55,7 +55,7 @@ python -m chessalpha.training train xiangqi runs/samples.cashard runs/pika.pt --
 python -m chessalpha.training export runs/pika.pt runs/pika.nnue
 ```
 
-使用 `--resume` 时保留原训练参数，网络结构可省略。新架构需新建训练任务，旧权重无法直接转换。对弈时在搜索设置中另行开启 INT8 加速。QAT 保留 FP32 主权重，不会缩小导出文件。模型导入、导出和推理均使用本项目的 CA-NNUE v3，不能直接读取官方 Pikafish 权重。
+使用 `--resume` 时保留原训练参数，网络结构可省略。新架构需新建训练任务，旧权重无法直接转换。对弈、AI 对局双方、复盘均可独立设置 INT8，默认开启。QAT 保留 FP32 主权重，不会缩小导出文件。模型导入、导出和推理均使用本项目的 CA-NNUE v3，不能直接读取官方 Pikafish 权重。
 
 ## NNUE 教师标注与全量入口
 
@@ -74,7 +74,7 @@ python -m chessalpha.training.league --variant xiangqi --kind label --dataset DA
 
 - 要给已有分片增加或更新评分，勾选「重新生成教师评分」。默认用基础评估做深度 4 的 Alpha-Beta 搜索，先标注 1,300 局。教师分占比 0.85 表示有两种标签的局面用 85% 的教师目标和 15% 的实战结果训练。这个比例只影响训练目标，对弈时只使用选定的评估器。
 - **全量标注**时选择原始分片，把「标注局数」设为 0。不要选择试标子集作为全量输入。训练集与验证集沿用原分片的整局划分，输出写入该任务的轮次目录，原分片不变。标注结束后任务会自动训练。
-- 在「高级设置与预设」调整线程数和 Alpha-Beta 选项。每局由一个线程搜索，多局并行。选择 NNUE 教师时会固定任务创建时选用的权重，默认使用 FP32。对弈的 INT8 开关不改变标注精度。
+- 在「高级设置与预设」调整线程数和 Alpha-Beta 选项。每局由一个线程搜索，多局并行。选择 NNUE 教师时会固定任务创建时选用的权重，默认使用 FP32。教师标注、NNUE 自博弈及使用 NNUE 的融合自博弈可在 Alpha-Beta 参数中勾选「NNUE 隐藏层 INT8 推理」（命令行 `--nnue-int8`），默认关闭。对弈的 INT8 开关不改变标注精度。
 - 进度栏按棋局显示标注进度。已完成的评分缓存在棋种目录的 `labels` 下。停止后可恢复任务，未完成的棋局会重新标注。同一数据集扩展至全量时可复用相同棋局、教师、深度及搜索参数的缓存。训练阶段按所有遍数的训练和验证局面数累计进度。
 
 以下示例单独生成新分片，适用于两种棋。全量时保留同一输入和缓存，将 `--label-games` 改为 0 并为输出另取文件名。导入新分片后直接训练即可。
@@ -103,8 +103,9 @@ python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.
 | 主干 | `--model-channels 128 --model-blocks 10 --se-ratio 8` | 每个残差块进行通道重标定，压缩比 0 关闭 |
 | 策略头 | `--compact-policy --policy-channels 32` | 按起点、终点特征的缩放点积打分，国际象棋另有 88 个升变输出 |
 | 价值头 | `--wdl --value-channels 8 --value-hidden 128 --q-ratio 0.25` | 胜和负三分类，混合终局与搜索监督 |
-| 剩余步数 | `--moves-left --moves-weight 0.1` | 辅助训练，截断局不计入 |
+| 剩余步数 | `--moves-left --moves-weight 0.1` | 辅助训练，截断局不计入。导出后可显示预计剩余步数 |
 | 权重与学习率 | `--ema-decay 0.99 --final-lr-ratio 0.1` | 每轮内做指数滑动平均，跨轮按余弦降低目标学习率。独立策略训练仅用 EMA |
+| 搜索偏好 | `--moves-left-bonus 0.03 --draw-bias 0` | 步数偏好范围 0–0.2，鼓励快赢、延缓失败。和棋偏好范围 −0.5–0.5，正值求和，负值避和。仅对应输出存在时生效 |
 | 搜索 | `--cpuct-factor 1.5 --cpuct-base 19652 --fpu-reduction 0.2` | 动态探索和首次访问估值。增量系数和折减设为 0 可分别关闭 |
 | 增强 | `--mirror` | 沿用棋种对应的镜像规则 |
 

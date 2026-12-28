@@ -108,11 +108,12 @@ class MoveReviewTests(unittest.TestCase):
         identity = nnue.export(nnue.NNUE("chess", nnue_width=12), file)["model_id"]
         key = registry.import_model(home, file)
         self.command("new", variant="chess")
-        state = self.command("review.configure", depth=2, nnue=key)
+        state = self.command("review.configure", depth=2, nnue=key, nnue_int8=False)
         self.assertEqual(state["model_id"], "classical-v1")
         self.assertIsNone(registry.current(home)["selected"]["nnue"])
         moved = self.command("play", move="e2e4")
         self.assertEqual(self.review(moved)[0]["model_id"], identity)
+        self.assertEqual(self.review(moved)[0]["nnue_backend"], "fp32")
         self.command("new", variant="xiangqi")
         with self.assertRaises(ValueError):
             self.command("review.configure", depth=2, nnue=key)
@@ -121,6 +122,7 @@ class MoveReviewTests(unittest.TestCase):
         state = reload.dispatch("new", {"version": reload.version, "variant": "chess"})
         self.assertEqual(state["review_config"]["nnue"], key)
         self.assertEqual(state["review_config"]["depth"], 2)
+        self.assertFalse(state["review_config"]["nnue_int8"])
         (registry.version_dir(home, key) / "model.nnue").rename(file.parent / "removed.nnue")
         fallback = self.command("new", variant="chess")["review_config"]
         self.assertEqual(fallback["nnue"], "classical")

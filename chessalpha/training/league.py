@@ -199,7 +199,9 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             net = policy.PolicyValue(home.name, **settings.architecture(cfg))
             with tempfile.TemporaryDirectory(dir=folder.parent.parent) as tmp:
                 path = Path(tmp) / "initial.onnx"
-                expected["policy"] = policy.export(net, path)["policy_id"]
+                # Trace the complete model but omit the untrained estimate as before.
+                # Removing the module itself changes the ONNX ID of partial replays.
+                expected["policy"] = policy.export(net, path, include_moves_left=False)["policy_id"]
                 initial = arena.engine(home, selection, cfg["threads"], cfg, initial=path)
             del net
     progress(
@@ -471,7 +473,7 @@ def execute(home, uid):
         )
         # Never enable destructive retention retroactively on existing job manifests.
         cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"],
-               "auto_prune_models": False, **legacy, **cfg}
+               "auto_prune_models": False, "moves_left_bonus": 0., **legacy, **cfg}
         history = retention.History(home, job, cfg)
         status = read(job / "status.json")
         stop = (job / "stop").exists

@@ -15,14 +15,15 @@ import DataManager from "./DataManager.vue"
 import TeacherSelect from "./TeacherSelect.vue"
 import ModelExport from "./ModelExport.vue"
 import Presets from "./Presets.vue"
-import type { MatchTarget, Variant } from "./model"
+import { nnueLabel, nnueFeatures, type MatchTarget, type Variant } from "./model"
 
 type Model = {
   name?: string
   key: string
   kind: "policy" | "nnue"
   id: string
-  validation?: { max_error: number }
+  validation?: { max_error: number; outputs?: string[]; int8_max_error?: number }
+  outputs?: string[]
   imported?: boolean
   architecture?: Form
   created: number
@@ -215,10 +216,18 @@ function px0Preset() {
   stages.value[formKey.value] = 0
   Object.assign(fields.value, schema.value!.px0)
 }
-function policyHeads(shape: Form) {
+function policyHeads(shape: Form, published = false, outputs?: string[]) {
   return [shape.compact_policy ? "着法注意力" : "全连接策略头",
-    shape.wdl ? "胜和负 WDL" : "标量价值", shape.moves_left ? "剩余步数" : ""].filter(Boolean).join(" · ")
+    shape.wdl ? "胜和负 WDL" : "标量价值",
+    shape.moves_left && (published && !outputs?.includes("moves_left") ? "剩余步数仅在训练权重中" : "剩余步数")
+  ].filter(Boolean).join(" · ")
 }
+const nnueInference = computed(() => {
+  if (kind.value === "nnue") return scoring.value && !!teacherKey.value
+  if (kind.value === "policy") return !fields.value.skip_eval && !!info.value?.selected.nnue
+  return !pure.value && evaluator.value !== "classical" &&
+    (evaluator.value !== "current" || !!info.value?.selected.nnue)
+})
 const scoring = computed(() => kind.value === "nnue" && !reuseShard.value && !!fields.value.depth)
 function labelDefaults() {
   if (kind.value !== "nnue" || !schema.value) return
@@ -329,7 +338,7 @@ const notes: Record<string, string> = {
   "NNUE 标注": "深度为 0 时只用胜负和。深度大于 0 时用 Alpha-Beta 标注，默认教师使用基础评估。多线程按棋局并行，恢复任务时复用已标注的棋局。",
   并行与批推理:
     "并发局数 × 每树线程不能超过搜索线程总数。推理 GPU 独立于训练设备，填 -1 使用 CPU，填 0 使用第一张可见显卡。需要 CUDA 版 ONNX Runtime。无权重时不做网络推理，评测组批上限受评测线程数限制。",
-  "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。",
+  "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。步数偏好鼓励快赢、延缓失败。和棋偏好为正时倾向求和，为负时倾向避和。缺少对应 ONNX 输出时自动忽略。",
   "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
   "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
   "D 根节点复核": "只在评测中对双方同时启用。自博弈始终按访问分布选招，不做根节点改判。",
@@ -398,6 +407,7 @@ const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
+      !(key === "nnue_int8" && !nnueInference.value) &&
       !(pure.value && ["B 战术融合", "Alpha-Beta 搜索", "D 根节点复核"].includes(spec.group)) &&
       !(key === "moves_weight" && !network.value?.moves_left) &&
       !(fields.value.skip_eval && ["评测与晋级", "D 根节点复核"].includes(spec.group)) &&
@@ -938,7 +948,7 @@ onUnmounted(() => {
             <option value="classical">基础评估 · 无需 NNUE</option>
             <option value="pure">纯 PUCT · 仅策略价值网络</option>
             <option v-for="m in nnues" :key="m.key" :value="m.key">
-              NNUE · {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}
+              {{ nnueLabel(m) }} · {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}
             </option>
           </select>
         </label>
@@ -1030,6 +1040,10 @@ onUnmounted(() => {
           <small v-else-if="!network.model_blocks">残差块数为 0。请在「高级设置与预设 → 策略网络结构」将块数设为正数。</small>
           <small v-else>{{ seEnabled ? "每个残差块使用 SE 通道注意力。" : "使用普通残差块。" }}
             {{ policyHeads(network) }}</small>
+          <small v-if="network.moves_left">
+            剩余步数由策略价值网络预测，双方各走一次计两步。
+            {{ fields.moves_weight ? "只用有终局结果的样本学习，预测可在引擎分析和 AI 对局中查看。" : "损失权重为 0，当前任务不会训练步数预测头。" }}
+          </small>
         </template>
         <small>应用 Px0 配置会从头训练 128 通道、10 块的 SE-ResNet，保留自博弈评估选择。</small>
       </div>
@@ -1288,11 +1302,18 @@ onUnmounted(() => {
           <template v-if="m.imported"> · 外部模型 · 仅推理</template>
           <template v-if="m.kind === 'nnue'">
             · {{ m.architecture ? nnueShape(m.architecture) : "512 → 32 → 1" }}
+            <template v-if="m.architecture?.nnue_pikafish && nnueFeatures(m.architecture)">
+              · {{ nnueFeatures(m.architecture) }}
+            </template>
           </template>
           <template v-else-if="m.architecture">
-            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块 · {{ !m.architecture.model_blocks ? "无残差块" : m.architecture.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ policyHeads(m.architecture) }}
+            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块 · {{ !m.architecture.model_blocks ? "无残差块" : m.architecture.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ policyHeads(m.architecture, true, m.validation?.outputs) }}
+          </template>
+          <template v-else-if="m.outputs">
+            · {{ m.outputs.includes("draw") ? "胜和负 WDL" : "标量价值" }}{{ m.outputs.includes("moves_left") ? " · 剩余步数" : "" }}
           </template>
           <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
+          <template v-if="m.validation?.int8_max_error != null"> · INT8 误差 {{ m.validation.int8_max_error.toExponential(2) }}</template>
         </small>
       </div>
       <span v-if="info?.selected[m.kind] === m.key">
@@ -1306,7 +1327,8 @@ onUnmounted(() => {
         选用
       </button>
       <button class="test-model" :disabled="pending" @click="emit('test', { variant, key: m.key })">对局测试</button>
-      <ModelExport :variant="variant" :model-key="m.key" :rpc="rpc" />
+      <ModelExport :variant="variant" :model-key="m.key" :rpc="rpc"
+        :can-export-moves="!modelOnly && !!m.architecture?.moves_left && !m.validation?.outputs?.includes('moves_left')" />
     </div>
   </div>
 </template>

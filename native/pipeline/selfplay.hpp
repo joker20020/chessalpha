@@ -58,7 +58,7 @@ struct Generation {
             "starts","rules","write_queue","parallel","mode","profile","bootstrap","limits","fusion","seed",
             "simulations","threads","ab_nodes","cpuct","temperature","alpha","noise","virtual_loss",
             "tree_mb","exploration","temperature_plies","tt","pvs","lmr","ordering","quiescence",
-            "tt_entries","q_depth","lmr_depth","lmr_after","lmr_reduction"});
+            "tt_entries","q_depth","lmr_depth","lmr_after","lmr_reduction","nnue_int8"});
         require(!dir.empty() && !j.at("request_id").get<std::string>().empty(),"request_id or output");
         xq=j.at("variant")=="xiangqi";
         require(xq || j.at("variant")=="chess","variant");

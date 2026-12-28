@@ -51,7 +51,7 @@ struct Node {
     std::vector<Edge> edges;
     uint64_t token=0;
     bool expanded=false;
-    double value=0,draw=-1;
+    double value=0,draw=-1,moves_left=-1;
 };
 
 // Stable nodes and no recursive destruction. The root mutex also guards
@@ -125,12 +125,13 @@ class Path {
     uint64_t token=0;
     bool active=true;
 
-    void settle(bool commit,double v,double draw=-1) noexcept {
+    void settle(bool commit,double v,double draw=-1,double remaining=-1) noexcept {
         for (auto it=steps.rbegin();it!=steps.rend();++it) {
             auto [node,e]=*it;
             std::lock_guard lock(node->mutex);
             v=-v;
-            if (commit) e->commit(v,draw);
+            if (remaining>=0) ++remaining;
+            if (commit) e->commit(v,draw,remaining);
             else e->release();
             if (node==&tree.root) finish(commit);
         }
@@ -159,7 +160,7 @@ public:
     }
     // All calls below that read or reserve an edge hold its parent's lock.
     Edge& reserve(Node& n) {
-        auto& e=TreePolicy::select(n.edges,tree.cfg,n.value);
+        auto& e=TreePolicy::select(n.edges,tree.cfg,n.value,n.moves_left,n.draw,steps.size());
         if (!e.child) e.child=tree.allocate();
         steps.emplace_back(&n,&e);
         ++e.i;
@@ -170,7 +171,7 @@ public:
         ++progress.tokens;
         return token=n.token=++tree.serial;
     }
-    void publish(std::vector<Edge> edges,double v,double draw=-1) {
+    void publish(std::vector<Edge> edges,double v,double draw=-1,double remaining=-1) {
         auto& n=*leaf;
         {
             std::lock_guard lock(n.mutex);
@@ -180,13 +181,14 @@ public:
             n.expanded=true;
             n.value=v;
             n.draw=draw;
+            n.moves_left=remaining;
             n.token=0;
             leaf=nullptr;
             --progress.tokens;
         }
         n.changed.notify_all();
     }
-    void commit(double value,double draw=-1) {
+    void commit(double value,double draw=-1,double remaining=-1) {
         progress.mark(Point::Admission);
         {
             std::lock_guard lock(tree.root.mutex);
@@ -196,9 +198,9 @@ public:
         // No cancellation point between admission and the final root update.
 #ifdef CA_MCTS_TEST
         try { progress.mark(Point::Admitted); }
-        catch (...) { settle(true,value,draw); throw; }
+        catch (...) { settle(true,value,draw,remaining); throw; }
 #endif
-        settle(true,value,draw);
+        settle(true,value,draw,remaining);
         progress.mark(Point::Committed);
     }
 };

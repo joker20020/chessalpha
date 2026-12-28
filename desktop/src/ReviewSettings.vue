@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { Check, RotateCcw } from "lucide-vue-next"
-import type { Snapshot } from "./model"
+import { nnueLabel, type NetworkShape, type Snapshot } from "./model"
 
-type Model = { kind: string; key: string; name: string }
+type Model = { architecture?: NetworkShape; kind: string; key: string; name: string }
 const props = defineProps<{
   game: Snapshot
   busy: boolean
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
-const emit = defineEmits<{ apply: [depth: number, nnue: string] }>()
+const emit = defineEmits<{ apply: [depth: number, nnue: string, fast: boolean] }>()
 const { variant, review_config } = props.game
 const depth = ref(review_config.depth)
 const nnue = ref(review_config.nnue)
+const fast = ref(review_config.nnue_int8 ?? true)
 const models = ref<Model[]>([])
 const ready = ref(false)
 const error = ref("")
@@ -32,6 +33,7 @@ onMounted(async () => {
 function reset() {
   depth.value = 3
   nnue.value = "classical"
+  fast.value = true
 }
 </script>
 
@@ -44,10 +46,11 @@ function reset() {
         <option v-if="game.external_nnue_variants.includes(variant)" value="external">外部 NNUE</option>
         <option v-if="missing" disabled :value="nnue">原模型不可用，请重新选择</option>
         <option v-for="m in models" :key="m.key" :value="m.key">
-          NNUE · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split("-")[1] }}
+          {{ nnueLabel(m) }} · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split("-")[1] }}
         </option>
       </select>
     </label>
+    <label v-if="nnue !== 'classical'"><input id="review-int8" type="checkbox" v-model="fast" /> 复盘使用 NNUE 隐藏层 INT8 推理</label>
     <p v-if="error" class="error">{{ error }}</p>
     <p v-else-if="ready && !models.length && !game.external_nnue_variants.includes(variant)">
       可在「训练与模型」导入或训练本棋种的 NNUE。
@@ -64,7 +67,7 @@ function reset() {
     <div class="row">
       <button id="review-reset" @click="reset"><RotateCcw />恢复默认</button>
       <button class="primary" id="apply-review" :disabled="busy || !valid || !ready || missing"
-        @click="emit('apply', depth, nnue)"><Check />{{ game.tree.length > 1 ? "应用并重新复盘" : "应用设置" }}</button>
+        @click="emit('apply', depth, nnue, fast)"><Check />{{ game.tree.length > 1 ? "应用并重新复盘" : "应用设置" }}</button>
     </div>
   </div>
 </template>

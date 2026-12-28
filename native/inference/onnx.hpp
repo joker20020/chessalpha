@@ -64,8 +64,8 @@ class Onnx final:public Backend {
     int channels,height,width,actions;
     size_t cuda_batch;
     // The session belongs to one batch worker. Reuse its host buffers.
-    std::vector<float> input,policy,values,draws;
-    bool wdl=false;
+    std::vector<float> input,policy,values,draws,remaining;
+    bool wdl=false,moves_left=false;
     std::string identity;
 
     void check(OrtStatus* status) const {
@@ -112,10 +112,25 @@ public:
         bool valid=tag && format==tag;
         if (tag) alloc->Free(alloc,tag);
         if (!valid) throw nnue::ModelError("wrong policy variant or encoding");
+        size_t count=0;
+        check(api.SessionGetOutputCount(session.ptr,&count));
+        for (size_t i=0;i<count;++i) {
+            char* name=nullptr;
+            check(api.SessionGetOutputName(session.ptr,i,alloc,&name));
+            wdl |= std::string_view(name)=="draw";
+            moves_left |= std::string_view(name)=="moves_left";
+            alloc->Free(alloc,name);
+        }
         tag=nullptr;
         check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.value",&tag));
-        wdl=tag && std::string_view(tag)=="wdl";
+        bool valid_value=!tag || (std::string_view(tag)=="wdl" ? wdl : !wdl);
         if (tag) alloc->Free(alloc,tag);
+        if (!valid_value) throw nnue::ModelError("inconsistent ONNX draw output");
+        tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.moves_left",&tag));
+        bool valid_moves=!tag || (moves_left && std::string_view(tag)=="plies");
+        if (tag) alloc->Free(alloc,tag);
+        if (!valid_moves) throw nnue::ModelError("expected moves_left in plies");
         auto probe=run(Batch(2,Input(channels*height*width)));
         for (const auto& row:probe) {
             if (!std::isfinite(row.value) || std::abs(row.value)>1 ||
@@ -146,21 +161,33 @@ public:
         bind(pi,policy,{n,actions});
         bind(v,values,{n,1});
         const char* in[]={"planes"};
+        Owned<OrtValue> ml(api.ReleaseValue);
+        const char* out[4]={"logits","value"};
+        OrtValue* outputs[4]={pi.ptr,v.ptr};
+        size_t count=2;
         if (wdl) {
             draws.resize(n);
             bind(d,draws,{n,1});
+            out[count]="draw";
+            outputs[count++]=d.ptr;
         }
-        const char* out[]={"logits","value","draw"};
+        if (moves_left) {
+            remaining.resize(n);
+            bind(ml,remaining,{n,1});
+            out[count]="moves_left";
+            outputs[count++]=ml.ptr;
+        }
         const OrtValue* inputs[]={x.ptr};
-        OrtValue* outputs[]={pi.ptr,v.ptr,d.ptr};
-        check(api.Run(session.ptr,nullptr,in,inputs,1,out,wdl?3:2,outputs));
+        check(api.Run(session.ptr,nullptr,in,inputs,1,out,count,outputs));
         Predictions result;
         result.reserve(batch.size());
         for (size_t i=0;i<batch.size();++i) {
             auto begin=policy.begin()+i*actions;
             if (wdl && !(draws[i]>=0 && draws[i]+std::abs(values[i])<=1.00001f))
                 throw nnue::ModelError("invalid WDL probabilities");
-            result.push_back({{begin,begin+actions},values[i],wdl?draws[i]:-1.f});
+            if (moves_left && (!std::isfinite(remaining[i]) || remaining[i]<0))
+                throw nnue::ModelError("invalid remaining ply prediction");
+            result.push_back({{begin,begin+actions},values[i],wdl?draws[i]:-1.f,moves_left?remaining[i]:-1.f});
         }
         return result;
     }

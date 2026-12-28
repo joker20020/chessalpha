@@ -10,7 +10,28 @@ export type Config = {
   time_ms: number
   lmr: boolean
 }
-export type Report = {
+export type NetworkShape = Record<string, number | string | boolean>
+export function nnueLabel(model: { architecture?: NetworkShape | null }) {
+  const shape = model.architecture
+  return shape?.nnue_pikafish ? `Pikafish 风格 · ${shape.nnue_heads} 头` : "NNUE"
+}
+export function nnueFeatures(shape: NetworkShape) {
+  return [
+    shape.nnue_material && "子力分桶", shape.nnue_threats && "攻防关系",
+    shape.nnue_pairwise && "成对相乘", shape.nnue_dual && "双激活",
+    shape.nnue_skip && "跳连", shape.nnue_psqt && "PSQT", shape.nnue_qat && "QAT",
+  ].filter(Boolean).join(" · ")
+}
+type PredictionValues = {
+  wdl?: [number, number, number] | null
+  moves_left?: number | null
+}
+export type Prediction = PredictionValues & {
+  nnue_backend?: string | null
+  searched?: PredictionValues | null
+}
+type ScoreParts = { network: number; skip: number; psqt: number }
+export type Report = Prediction & {
   mode?: string
   simulations?: number
   in_flight?: number
@@ -43,8 +64,16 @@ export type MoveReview = {
 }
 export type Snapshot = {
   review_id: number
-  review_config: { depth: number; nnue: string; name: string; warning?: string }
+  review_config: { depth: number; nnue: string; name: string; warning?: string; nnue_int8?: boolean }
+  nnue?: {
+    architecture: Record<string, number | boolean>
+    breakdown: { head: number; relations: number; fp32: ScoreParts; int8: ScoreParts }
+    int8_backend: string
+    score: number
+    int8_score: number
+  }
   policy_variants: Variant[]
+  external_policy_variants: Variant[]
   versions: Partial<Record<Variant, { nnue: string | null; policy: string | null }>>
   external_nnue_variants: Variant[]
   model_id: string

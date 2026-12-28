@@ -7,6 +7,12 @@ using Input=std::vector<float>;
 struct Prediction {
     std::vector<float> logits;
     float value=0,draw=-1; // Legacy scalar networks have no draw prediction.
+    float moves_left=-1; // In plies, from the input position.
+    static std::array<double,3> probabilities(double value,double draw) {
+        double d=std::clamp(draw,0.,1.),v=std::clamp(value,d-1,1-d);
+        return {(1-d+v)/2,d,(1-d-v)/2};
+    }
+    std::array<double,3> wdl() const { return probabilities(value,draw); }
 };
 
 template<class P>

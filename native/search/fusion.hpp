@@ -44,6 +44,7 @@ struct Config {
     int threads=1,simulations=256,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
         depth=4,top=3,seed=42,tree_mb=128;
     double cpuct_factor=0,cpuct_base=19652,fpu_reduction=0;
+    double moves_left_bonus=0,draw_bias=0;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
     bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true;
     Json plan;
@@ -93,10 +94,13 @@ struct Config {
             if (std::string_view(slot)=="leaf" && c.tactical)
                 keys(part,"fusion.leaf",{"strategy","nodes","depth","mix","disagreement","on_check","on_capture","on_threat","on_disagreement"});
             else if (std::string_view(slot)=="tree") {
-                keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction"});
+                keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction","moves_left_bonus","draw_bias"});
                 c.cpuct_factor=param(part,"cpuct_factor",0.,0.,100.);
                 c.cpuct_base=param(part,"cpuct_base",19652.,1.,1.e8);
                 c.fpu_reduction=param(part,"fpu_reduction",0.,0.,2.);
+                c.moves_left_bonus=param(part,"moves_left_bonus",profile=="play"?.03:0.,0.,.2);
+                c.draw_bias=param(part,"draw_bias",0.,-.5,.5);
+                if (profile=="play" && !c.bootstrap) f[slot]["moves_left_bonus"]=c.moves_left_bonus;
             } else keys(part,std::string("fusion.")+slot,{"strategy"});
             auto name=part.value("strategy",id);
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
@@ -151,19 +155,35 @@ struct RootPrior {
 };
 struct Stats {
     int n=0,i=0;
-    double w=0,draw_sum=0;
+    double w=0,draw_sum=0,moves_sum=0;
     void release() noexcept { --i; }
-    void commit(double value,double draw=-1) noexcept {
+    void commit(double value,double draw=-1,double moves=-1) noexcept {
         release(); ++n; w+=value;
         if (draw_sum>=0) draw_sum=draw<0?-1:draw_sum+draw;
+        if (moves_sum>=0) moves_sum=moves<0?-1:moves_sum+moves;
     }
 };
 struct TreePolicy {
     static double q(const Stats& s,double loss,int reserved) {
         return s.n+reserved ? (s.w-loss*reserved)/(s.n+reserved):0.;
     }
+    // Selection preferences never enter the value targets or virtual visits.
+    static double preference(const Stats& e,const Config& c,double remaining,double draw,size_t depth) {
+        if (!e.n) return 0;
+        double bonus=0;
+        if (c.draw_bias && draw>=0 && e.draw_sum>=0)
+            bonus=(depth%2?-1:1)*c.draw_bias*e.draw_sum/e.n;
+        if (c.moves_left_bonus && remaining>=0 && e.moves_sum>=0) {
+            double q=e.w/e.n;
+            double confidence=std::max(0.,(std::abs(q)-.2)/.8);
+            double shorter=std::clamp((remaining-e.moves_sum/e.n)/20.,-1.,1.);
+            bonus+=c.moves_left_bonus*std::copysign(confidence,q)*shorter;
+        }
+        return bonus;
+    }
     template<class Edges>
-    static auto& select(Edges& edges,const Config& c,double parent=0) {
+    static auto& select(Edges& edges,const Config& c,double parent=0,double remaining=-1,
+                        double draw=-1,size_t depth=0) {
         int total=0;
         double visited=0;
         for (const auto& e:edges) {
@@ -179,6 +199,8 @@ struct TreePolicy {
         for (auto& e:edges) {
             int i=c.virtual_visits?e.i:0;
             double score=(e.n+i?q(e,c.loss,i):fpu)+u*e.prior/(1+e.n+i);
+            if (e.n && (remaining>=0 || (draw>=0 && c.draw_bias)))
+                score+=preference(e,c,remaining,draw,depth)*e.n/(e.n+i);
             if (score>high) {high=score; best=&e;}
         }
         return *best;

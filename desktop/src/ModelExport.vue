@@ -6,12 +6,13 @@ import type { Variant } from "./model"
 const props = defineProps<{
   variant: Variant
   modelKey: string
+  canExportMoves?: boolean
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
 const path = ref("")
 const error = ref("")
 const busy = ref(false)
-async function run(open = false) {
+async function run(open = false, includeMoves = false) {
   if (busy.value) return
   busy.value = true
   error.value = ""
@@ -19,7 +20,7 @@ async function run(open = false) {
     if (open) await props.rpc("training.open_exports", { variant: props.variant })
     else {
       const result = await props.rpc<{ path: string }>("training.export", {
-        variant: props.variant, key: props.modelKey,
+        variant: props.variant, key: props.modelKey, include_moves_left: includeMoves,
       })
       path.value = result.path
     }
@@ -34,6 +35,10 @@ async function run(open = false) {
 <template>
   <button class="export-model" :disabled="busy" @click="run()">
     <Download />{{ busy ? "处理中…" : "导出模型" }}
+  </button>
+  <button v-if="canExportMoves" class="export-moves" :disabled="busy" @click="run(false, true)"
+    title="从训练权重重新导出，可将新文件导入模型管理使用，原版本保留">
+    <Download />导出含剩余步数的 ONNX
   </button>
   <div v-if="path" class="export-result" role="status">
     <div>已导出推理文件<div class="export-path">{{ path }}</div></div>

@@ -228,6 +228,11 @@ class TestNNUE(Files):
             with Runtime(models={variant: self.weights}) as rt, rt.game(variant) as game:
                 data = game.evaluate()
                 self.assertEqual(data["architecture"], net.architecture)
+                for backend, field in (("fp32", "score"), ("int8", "int8_score")):
+                    parts = data["breakdown"][backend]
+                    self.assertAlmostEqual(sum(parts.values()), data[field], delta=.001)
+                self.assertEqual(data["breakdown"]["head"], data["indices"][0][-1] + 1)
+                self.assertEqual(data["breakdown"]["relations"], sum(i >= 0 for i in data["indices"][0][32:-1]))
                 self.assertEqual(data["indices"][0][-1], 4)
                 self.assertGreaterEqual(data["indices"][0][32], 0)
                 self.assertLess(abs(data["score"] - data["int8_score"]), 8)

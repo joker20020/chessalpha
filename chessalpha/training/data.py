@@ -232,7 +232,8 @@ def prepare(
             "teacher": snap["model_id"] if depth else None,
             "depth": depth,
             "threads": threads,
-            "search": search_options or {},
+            "search": {k: v for k, v in (search_options or {}).items()
+                       if k != "nnue_int8" or (teacher and v)},
             "games": [],
             "rows": {"train": 0, "valid": 0},
         }

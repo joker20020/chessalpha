@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Thread
 
-from ..training import arena, registry
+from ..training import arena, registry, settings
 from . import checkpoints
 from .library import labels
 
@@ -19,7 +19,9 @@ def catalog(home):
         tag = tags.get("model." + key, {})
         if not tag.get("trash"):
             name = tag.get("name") or model.get("name") or model["id"]
-            options.append({"key": key, "kind": model["kind"], "name": name})
+            options.append({"key": key, "kind": model["kind"], "name": name,
+                            "architecture": model.get("architecture"),
+                            "outputs": model.get("outputs") or model.get("validation", {}).get("outputs")})
     return options
 
 
@@ -54,6 +56,17 @@ def player(data, available):
         selection[kind] = key
     if mode == "puct" and selection["policy"] and selection["nnue"]:
         raise ValueError("纯 PUCT 使用策略网络的价值输出，不使用 NNUE")
+    if selection["nnue"]:
+        options["nnue_int8"] = data.get("nnue_int8", True)
+        if type(options["nnue_int8"]) is not bool:
+            raise ValueError("请选择有效的 NNUE 推理精度")
+    if selection["policy"]:
+        for field in ("moves_left_bonus", "draw_bias"):
+            spec = settings.FIELDS[field]
+            value = data.get(field, spec["default"])
+            if type(value) not in (float, int) or not spec["min"] <= value <= spec["max"]:
+                raise ValueError(spec["label"] + " 超出范围")
+            options[field] = value
     return {**options, **selection, "names": names}
 
 
@@ -236,6 +249,8 @@ class Match:
             with self.condition:
                 self._ready()
                 self.data.update(game=index + 1, first=first, board=board)
+                for stats in self.data["stats"]:
+                    stats.update(wdl=None, moves_left=None, searched=None)
             for ply in range(1, self.config["plies"] + 1):
                 side = first ^ int(board["turn"] == "b")
                 report = self._choose(games[side], side)
@@ -252,6 +267,8 @@ class Match:
                     stats["moves"] += 1
                     stats["elapsed_ms"] += report["elapsed_ms"]
                     stats.update(model_id=report["model_id"], policy_id=report.get("policy_id"))
+                    for field in ("nnue_backend", "wdl", "moves_left", "searched"):
+                        stats[field] = report.get(field)
                     self.data["board"] = board
                     if board["result"] != "*" or ply == self.config["plies"]:
                         self._finish(first, board, moves)
@@ -259,9 +276,11 @@ class Match:
 
     def _choose(self, game, side):
         p = self.config["players"][side]
-        options = {k: p[k] for k in ("mode", "depth", "simulations") if k in p}
+        options = {k: p[k] for k in ("mode", "depth", "simulations", "nnue_int8") if k in p}
         if p["mode"] != "ab":
             options["bootstrap"] = p["policy"] is None
+            if p["policy"]:
+                options["fusion"] = {"tree": {k: p[k] for k in ("moves_left_bonus", "draw_bias")}}
         while True:
             with self.condition:
                 self._ready()

@@ -416,6 +416,9 @@ def exercise(t):
         click("#task-policy")
         fill("#train-source", "replay", "change")
         click("#advanced")
+        for parameter in ("wdl", "moves_left"):
+            if not t.js(f"document.querySelector('#param-{parameter}').checked"):
+                click("#param-" + parameter)
         fill("#eval-plies", "4")
         fill("#param-updates_per_round", "5")
         fill("#param-batch", "7")
@@ -482,6 +485,7 @@ def exercise(t):
         click("#match-start")
         t.wait(lambda: t.js("document.querySelector('#match-live')?.dataset.state==='done'"),
                timeout=45, description="checkpoint conversion and match")
+        wait("document.querySelector('#match-live .network-prediction')?.textContent.includes('预计剩余')")
         assert not state()["versions"]["chess"]["policy"]
         click(".modal .icon")
         click("#training")
@@ -603,6 +607,10 @@ def exercise(t):
         ids = {v["key"]: v["id"] for v in catalog["versions"]}
         click("#settings")
         fill("#engine", "auto", "change")
+        wait("document.querySelector('#search-policy')?.selectedOptions[0]?.textContent.includes('剩余步数')")
+        click("#search-advanced")
+        fill("#search-moves_left_bonus", "0.04")
+        fill("#search-draw_bias", "-0.1")
         click("#apply-settings")
         wait("!document.querySelector('.modal')")
         click("#analyze")
@@ -614,6 +622,15 @@ def exercise(t):
         )
         assert report["mode"] == "hybrid"
         assert report["nnue_backend"].startswith("int8-")
+        wait("document.querySelector('.analysis .network-prediction')?.textContent.includes('预计剩余')")
+        assert len(report["wdl"]) == 3 and report["moves_left"] > 0
+        assert report["plan"]["fusion"]["tree"]["draw_bias"] == -.1
+        assert report["plan"]["fusion"]["tree"]["moves_left_bonus"] == .04
+        click(".analysis .searched summary")
+        assert "预计剩余" in t.js("document.querySelector('.analysis .searched').innerText")
+        wait("document.querySelector('#nnue-details summary')?.textContent.includes('INT8')")
+        click("#nnue-details summary")
+        assert "PSQT" in t.js("document.querySelector('#nnue-details').innerText")
         click("#settings")
         fill("#engine", "ab", "change")
         wait("!!document.querySelector('#search-nnue')")
@@ -625,10 +642,12 @@ def exercise(t):
         click("#review-settings")
         wait("document.querySelector('#review-nnue').options.length>=2")
         fill("#review-nnue", selected["nnue"], "change")
+        click("#review-int8")
         fill("#review-depth", "1")
         click("#apply-review")
         wait("!document.querySelector('.modal')")
         assert state()["review_config"]["nnue"] == selected["nnue"]
+        assert not state()["review_config"]["nnue_int8"]
         assert state()["model_id"] == "classical-v1"
         click("#settings")
         wait("document.querySelector('#search-nnue').options.length>=2")
@@ -642,6 +661,7 @@ def exercise(t):
         wait("!!document.querySelector('#analyze') && !document.querySelector('#tree-stats')")
         assert state()["analysis"]["model_id"] == ids[selected["nnue"]]
         assert state()["analysis"]["nnue_backend"] == "fp32"
+        wait("document.querySelector('#nnue-details summary')?.textContent.includes('FP32')")
         click("#training")
         assert not t.js("!!document.querySelector('#train-rollback')")
         click(".version[data-kind='nnue'] .unselect-model")
@@ -697,6 +717,7 @@ def exercise(t):
         click("#data-play")
         wait("document.querySelector('#data-teacher').options.length===2")
         fill("#data-teacher", selected["nnue"], "change")
+        click("#data-int8")
         fill("#data-games", "4")
         fill("#data-plies", "6")
         fill("#data-depth", "1")
@@ -707,6 +728,7 @@ def exercise(t):
         play_job = t.app.state["studio"].trainer.folder
         play_status = json.loads((play_job / "status.json").read_text(encoding="utf8"))
         assert play_status["teacher"] == ids[selected["nnue"]]
+        assert json.loads((play_job / "config.json").read_text(encoding="utf8"))["nnue_int8"]
         click(".manager .entry")
         click("#detail-label")
         wait("document.querySelector('#label-source')?.value===" + json.dumps(play_status["uid"]))
@@ -724,6 +746,7 @@ def exercise(t):
         wait("document.querySelector('#train-source')?.value===" + json.dumps(labeled["uid"]))
         click("#relabel")
         fill("#train-teacher", selected["nnue"], "change")
+        wait("!!document.querySelector('#param-nnue_int8')")
         assert t.js("document.querySelector('#train-teacher').value") == selected["nnue"]
         click("#relabel")
         click("#nnue-play")
@@ -735,6 +758,7 @@ def exercise(t):
         click("#return-training")
         click("#task-generate")
         fill("#selfplay-eval", selected["nnue"], "change")
+        wait("!!document.querySelector('#param-nnue_int8')")
         assert t.js("document.querySelector('#selfplay-eval').value") == selected["nnue"]
         click("#task-nnue")
         print("NNUE self-play, custom teacher, separate labeling and training handoff OK", flush=True)

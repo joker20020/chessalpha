@@ -182,6 +182,8 @@ group(
     ("cpuct_factor", "动态探索增量系数 · 0 关闭", 0.0, 0.0, 100.0),
     ("cpuct_base", "动态探索基数", 19652, 1, 100000000),
     ("fpu_reduction", "首次访问估值折减 · 0 关闭", 0.0, 0.0, 2.0),
+    ("moves_left_bonus", "剩余步数偏好 · 0 关闭", 0.03, 0.0, 0.2),
+    ("draw_bias", "WDL 和棋偏好 · 0 中性", 0.0, -0.5, 0.5),
     ("cpuct", "PUCT 探索系数", 1.5, 0.0, 100.0),
     ("tree_mb", "单树内存上限 · MiB", 128, 1, 4096),
     ("virtual_visits", "计入虚访问", True),
@@ -222,6 +224,7 @@ group(
     ("lmr_depth", "LMR 最小深度", 3, 2, 64),
     ("lmr_after", "LMR 跳过前几着", 3, 1, 256),
     ("lmr_reduction", "LMR 额外减深", 1, 1, 32),
+    ("nnue_int8", "NNUE 隐藏层 INT8 推理", False),
 )
 group(
     "D 根节点复核",
@@ -379,6 +382,16 @@ def normalize(kind, options):
     return cfg
 
 
+def tree_options(cfg):
+    options = {}
+    if cfg.get("cpuct_factor") or cfg.get("fpu_reduction"):
+        options.update({k: cfg[k] for k in ("cpuct_factor", "cpuct_base", "fpu_reduction")})
+    for k in ("moves_left_bonus", "draw_bias"):
+        if cfg.get(k):
+            options[k] = cfg[k]
+    return options
+
+
 def search(cfg, *, evaluation=False):
     leaf = {
         k: cfg[k]
@@ -389,8 +402,8 @@ def search(cfg, *, evaluation=False):
     pure = cfg.get("selfplay_eval") == "pure"
     if pure:
         fusion = {}
-    if cfg["cpuct_factor"] or cfg["fpu_reduction"]:
-        fusion["tree"] = {k: cfg[k] for k in ("cpuct_factor", "cpuct_base", "fpu_reduction")}
+    if tree := tree_options(cfg):
+        fusion["tree"] = tree
     if evaluation and cfg["eval_verify"] and not pure:
         fusion["final"] = {
             "strategy": "root_verify",
@@ -400,7 +413,9 @@ def search(cfg, *, evaluation=False):
             "margin": cfg["verify_margin"],
         }
     return {
-        **{k: cfg[k] for k in AB_KEYS + ("cpuct", "ab_nodes", "tree_mb", "seed")},
+        # Keep legacy FP32 generation and arena manifests identical for resume.
+        **{k: cfg[k] for k in AB_KEYS + ("cpuct", "ab_nodes", "tree_mb", "seed")
+           if k != "nnue_int8" or (cfg.get(k) and not pure)},
         **({"ab_nodes": 0} if pure else {}),
         "fusion": fusion,
         "parallel": {"virtual_visits": cfg["virtual_visits"], "virtual_loss": cfg["virtual_loss"]},

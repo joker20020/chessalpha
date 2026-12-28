@@ -124,7 +124,8 @@ class Matches(unittest.TestCase):
             path = folder / "train.pt"
             files.append(path)
             if kind == "rounds":
-                net = PolicyValue("chess", model_channels=4, model_blocks=1, policy_channels=1)
+                net = PolicyValue("chess", model_channels=4, model_blocks=1, policy_channels=1,
+                                  wdl=True, moves_left=True)
                 torch.save(dict(model=net.state_dict()), path)
             else:
                 net = NNUE("chess")
@@ -132,11 +133,14 @@ class Matches(unittest.TestCase):
                                 config=dict(variant="chess", architecture=net.architecture)), path)
         keys = {m["kind"]: m["key"] for m in self.call("models", variant="chess", checkpoints=True)}
         self.start(players=[dict(mode="puct", simulations=8, policy=keys["policy"]),
-                            dict(mode="ab", depth=1, nnue=keys["nnue"])])
+                            dict(mode="ab", depth=1, nnue=keys["nnue"], nnue_int8=False)])
         for file in files:
             file.unlink()  # The trainer has rolled both files off disk.
         result = self.finish()
         self.assertNotEqual(result["stats"][0]["policy_id"], "bootstrap")
+        self.assertGreater(result["stats"][0]["moves_left"], 0)
+        self.assertAlmostEqual(sum(result["stats"][0]["wdl"]), 1.)
+        self.assertEqual(result["stats"][1]["nnue_backend"], "fp32")
         self.assertNotEqual(result["stats"][1]["model_id"], "classical-v1")
         self.assertFalse(registry.catalog(home)["versions"])
         self.assertEqual(registry.current(home)["selected"], registry.EMPTY)
@@ -192,12 +196,17 @@ class Matches(unittest.TestCase):
         torch.set_num_threads(2)
         for i in range(2):
             file = self.root / f"net{i}.onnx"
-            model = PolicyValue("chess", model_channels=4, model_blocks=1, policy_channels=1)
+            model = PolicyValue("chess", model_channels=4, model_blocks=1, policy_channels=1,
+                                wdl=True, moves_left=True)
             ids.append(export(model, file)["policy_id"])
             key = registry.import_model(home, file)
-            players.append(dict(mode="puct", policy=key, simulations=8))
+            players.append(dict(mode="puct", policy=key, simulations=8, draw_bias=.1*i, moves_left_bonus=.04*i))
         self.start(players=players)
         result = self.finish()
         self.assertEqual([s["policy_id"] for s in result["stats"]], ids)
+        self.assertEqual([p["draw_bias"] for p in result["config"]["players"]], [0, .1])
+        for stat in result["stats"]:
+            self.assertIn("moves_left", stat["searched"])
+            self.assertAlmostEqual(sum(stat["searched"]["wdl"]), 1.)
         self.assertNotEqual(*ids)
         self.assertEqual(registry.current(home)["selected"], registry.EMPTY)

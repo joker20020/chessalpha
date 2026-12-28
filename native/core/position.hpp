@@ -83,6 +83,10 @@ public:
     bool has_network() const { return bool(model); }
     const nnue::Network& network() const { return *model; }
     float quantized_score() const { return model->fast_score(current_accumulator(),st.black); }
+    template<bool Fast>
+    float explain_score(std::array<float,3>& parts) const {
+        return model->evaluate<Fast>(current_accumulator(),st.black,&parts);
+    }
     float neural_score(bool refresh=false) const {
         if (!model) throw std::logic_error("no NNUE for this variant");
         if (refresh) return model->score(model->full(*this),st.black);

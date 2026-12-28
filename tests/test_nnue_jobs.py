@@ -101,7 +101,7 @@ class DatasetJobs(unittest.TestCase):
     def test_explicit_nnue_used_for_scores_and_training(self):
         from chessalpha.training.nnue import NNUE, export
         file = self.root / "net.nnue"
-        export(NNUE("chess", nnue_width=8, nnue_hidden=4), file)
+        export(NNUE("chess", nnue_pikafish=True, nnue_width=8, nnue_hidden=4, nnue_qat=True), file)
         key = registry.import_model(self.home, file)
         uid = league.create(self.home, "nnue_play", games=3, depth=1, plies=4, teacher_key=key)
         self.assertTrue(library.job_dependency(self.home, "model", key))
@@ -115,6 +115,16 @@ class DatasetJobs(unittest.TestCase):
         self.assertEqual(next(data.shard_records(output, "chess", 0))["scores"][0], score)
         label = league.create(self.home, "label", dataset=uid, teacher_key=key, depth=2)
         self.assertEqual(data.shard_header(self.output(self.home, label))["teacher"], teacher)
+        for kind in ("nnue_play", "label"):
+            params = dict(games=1, plies=3) if kind == "nnue_play" else dict(dataset=uid)
+            fast = league.create(self.home, kind, teacher_key=key, depth=1, nnue_int8=True, **params)
+            shard = self.output(self.home, fast)
+            self.assertTrue(data.shard_header(shard)["search"]["nnue_int8"])
+            with Runtime(models={"chess": file}) as rt, rt.game("chess") as game:
+                with game.search(depth=1, nnue_int8=True) as job:
+                    job.wait()
+                    self.assertEqual(next(data.shard_records(shard, "chess", 0))["scores"][0],
+                                     job.poll()["score"])
         basic = league.create(self.home, "label", dataset=uid, depth=2)
         self.assertEqual(data.shard_header(self.output(self.home, basic))["teacher"], "classical-v1")
         self.assertEqual(registry.read(league.job_dir(self.home, basic) / "status.json")["cached"], 0)

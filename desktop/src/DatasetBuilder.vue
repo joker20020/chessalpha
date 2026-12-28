@@ -16,6 +16,7 @@ const input = ref(props.source || props.datasets[0]?.key || "")
 const dataset = computed(() => props.datasets.find(d => d.key === input.value))
 const current = props.models.find(m => m.kind === "nnue" && m.selected)?.key
 const teacher = ref(props.playing ? current ?? props.models.find(m => m.kind === "nnue")?.key ?? "" : "")
+const fast = ref(false)
 const depth = ref(props.playing ? 2 : 4)
 const threads = ref(8), seed = ref(42), valid = ref(10)
 const games = ref(32), plies = ref(256), limit = ref(1300)
@@ -27,6 +28,7 @@ function start() {
   const positions = starts.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   emit("start", props.playing ? "nnue_play" : "label", {
     teacher_key: teacher.value || null, depth: depth.value, threads: threads.value,
+    nnue_int8: !!teacher.value && fast.value,
     ...(preserve.value ? {} : { seed: seed.value, valid: valid.value / 100 }),
     ...(props.playing ? {
       games: games.value, plies: plies.value, opening_plies: opening.value,
@@ -51,6 +53,7 @@ function start() {
       <TeacherSelect id="data-teacher" :models="models" :selected="current" v-model="teacher">
         {{ playing ? '双方评估模型' : '教师模型' }}
       </TeacherSelect>
+      <label v-if="teacher" class="precision"><input id="data-int8" type="checkbox" v-model="fast" />NNUE 隐藏层 INT8 推理（关闭使用 FP32）</label>
       <small v-if="!models.some(m => m.kind === 'nnue')">当前棋种暂无 NNUE。可先用基础评估，或在「模型」页导入 NNUE。</small>
       <small>{{ playing ? '双方使用同一评估器进行 Alpha-Beta 搜索，保留每个局面的最佳分。没有 NNUE 时可从基础评估开始。'
         : '用所选模型重新搜索局面。模型仅用于本次评分，不改变对局设置。' }}</small>
@@ -94,6 +97,8 @@ form, fieldset, label { display: grid; min-width: 0; gap: 12px }
 fieldset { background: #f3f7f4; border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 0 }
 .params { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
 label { font-size: 13px; gap: 6px }
+.precision { display: flex; align-items: center }
+.precision input { width: auto }
 select, input, textarea { min-width: 0; background: white; width: 100% }
 details[open] > * + * { margin-top: 10px }
 summary { color: var(--green); cursor: pointer; font-size: 13px }

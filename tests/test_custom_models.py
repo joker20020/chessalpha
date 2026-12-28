@@ -139,6 +139,49 @@ class CustomModels(unittest.TestCase):
         self.assertEqual(self.studio.game.evaluate()["model_id"], expected)
 
     @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_upgrade_legacy_onnx_and_switch_locally(self):
+        import torch
+        from chessalpha.training import policy
+
+        key = "a" * 32 + "-1"
+        folder = registry.version_dir(self.home, key)
+        folder.mkdir(parents=True)
+        net = policy.PolicyValue("xiangqi", model_channels=8, model_blocks=1, wdl=True, moves_left=True)
+        torch.save(net.state_dict(), folder / "weights.pt")
+        old = policy.export(net, folder / "model.onnx", include_moves_left=False)
+        registry.write(folder / "version.json", dict(
+            key=key, variant="xiangqi", kind="policy", architecture=net.architecture,
+            created=1, metrics={}, id=old["policy_id"], validation={"max_error": 0},
+            sha256={name: registry.digest(folder / name) for name in registry.FILES["policy"]},
+        ))
+        original = Path(self.call("export", key=key)["path"])
+        upgraded = Path(self.call("export", key=key, include_moves_left=True)["path"])
+        self.assertNotEqual(original, upgraded)
+        self.assertEqual(registry.digest(original), registry.verify(self.home, key, "policy")["sha256"]["model.onnx"])
+        new = self.upload(upgraded.name, upgraded.read_bytes())
+        def act(action, **params):
+            return self.studio.dispatch(action, {"version": self.studio.version, **params})
+        before = act("play", move="h2e2")
+        config = dict(before["config"], mode="puct", simulations=12, threads=1,
+                      moves_left_bonus=0., draw_bias=-.1)
+        switched = act("configure", config=config, policy=new)
+        self.assertEqual(switched["fen"], before["fen"])
+        self.assertEqual(switched["versions"]["xiangqi"]["policy"], new)
+        act("search", config=config, apply=False)
+        for thread in list(self.studio.watchers):
+            thread.join(6)
+        report = act("snapshot")["analysis"]
+        self.assertIn("moves_left", report["searched"])
+        self.assertEqual(report["plan"]["fusion"]["tree"]["moves_left_bonus"], 0)
+        self.assertEqual(report["plan"]["fusion"]["tree"]["draw_bias"], -.1)
+        with self.assertRaises(ValueError):
+            act("configure", config=config, nnue="invalid", policy=key)
+        self.assertIn("moves_left", self.studio.game.policy())
+        self.assertIsNone(act("configure", config=config, policy=key)["analysis"])
+        self.assertNotIn("moves_left", self.studio.game.policy())
+        self.assertEqual(registry.current(self.home)["selected"], registry.EMPTY)
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
     def test_live_nnue_switch_preserves_history_and_uses_optimized_ab(self):
         from chessalpha.training import nnue
 

@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from "vue"
 import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
 import Board from "./Board.vue"
-import type { MatchTarget, Snapshot, Variant } from "./model"
+import NetworkPrediction from "./NetworkPrediction.vue"
+import { nnueLabel, type NetworkShape, type MatchTarget, type Prediction, type Snapshot, type Variant } from "./model"
 
 const props = defineProps<{
   game: Snapshot
@@ -21,11 +22,14 @@ const reasons: Record<string, string> = {
   checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
   perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
 }
-type Model = { key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
+type Model = { architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
 type Player = {
   mode: keyof typeof modes
   policy: string | null
   nnue: string | null
+  nnue_int8: boolean
+  moves_left_bonus: number
+  draw_bias: number
   depth: number
   simulations: number
   names?: { policy?: string; nnue?: string }
@@ -48,13 +52,14 @@ type Series = {
   wins: number[]
   draws: number
   truncated: number
-  stats: { moves: number; elapsed_ms: number }[]
+  stats: (Prediction & { moves: number; elapsed_ms: number })[]
   results: { first: number; winner: number | null; reason: string; plies: number }[]
 }
 const letter = (index: number) => index === 0 ? "A" : "B"
 const colour = (v: Variant) => v === "chess" ? "白" : "红"
 const defaults = (mode: Player["mode"]): Player => ({
-  mode, policy: null, nnue: null, depth: 5, simulations: 128,
+  mode, policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
+  moves_left_bonus: .03, draw_bias: 0,
 })
 const form = ref<Series["config"]>({
   variant: props.game.variant, start: "startpos", games: 2, plies: 512, threads: 2,
@@ -73,6 +78,10 @@ const active = computed(() => ["preparing", "running", "paused", "stopping"].inc
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
 const usesNNUE = (p: Player) => p.mode !== "puct" || !p.policy
+function supports(p: Player, output: string) {
+  const names = models.value.find(m => m.key === p.policy)?.outputs
+  return p.mode !== "ab" && !!p.policy && (!names || names.includes(output))
+}
 const versionName = (name: string, key: string) => key.startsWith("pt:") ? name :
   name + " · " + key.slice(0, 6) + "-" + key.split("-")[1]
 const selected = computed(() => form.value.players.flatMap(p =>
@@ -84,16 +93,20 @@ const target = ref(props.target)
 const identical = computed(() => {
   const compare = (p: Player) => [
     p.mode, usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
-    p.mode !== "puct" && p.depth,
+    p.mode !== "puct" && p.depth, usesNNUE(p) && !!p.nnue && p.nnue_int8,
+    supports(p, "moves_left") && p.moves_left_bonus, supports(p, "draw") && p.draw_bias,
   ]
   return JSON.stringify(compare(form.value.players[0])) === JSON.stringify(compare(form.value.players[1]))
 })
 function describe(p: Player) {
   return [
     usesNNUE(p) && (p.nnue ? versionName(p.names!.nnue!, p.nnue) : "基础评估"),
+    p.nnue && (p.nnue_int8 ? "INT8" : "FP32"),
     p.mode !== "ab" && (p.policy ? versionName(p.names!.policy!, p.policy) : "无权重引导"),
     p.mode !== "puct" && "深度 " + p.depth,
     p.mode !== "ab" && p.simulations + " 次模拟",
+    supports(p, "moves_left") && "步数偏好 " + p.moves_left_bonus,
+    supports(p, "draw") && "和棋偏好 " + p.draw_bias,
   ].filter(Boolean).join(" · ")
 }
 let timer: number
@@ -243,19 +256,32 @@ onUnmounted(() => {
           <select :id="'match-nnue-' + i" v-model="player.nnue">
             <option :value="null">基础评估</option>
             <option v-for="m in models.filter(m => m.kind === 'nnue')" :key="m.key" :value="m.key">
-              {{ versionName(m.name, m.key) }}
+              {{ m.job ? "" : nnueLabel(m) + " · " }}{{ versionName(m.name, m.key) }}
             </option>
           </select>
+        </label>
+        <label v-if="usesNNUE(player) && player.nnue" class="precision">
+          <input type="checkbox" :id="'match-int8-' + i" v-model="player.nnue_int8" />NNUE 隐藏层 INT8 推理
         </label>
         <label v-if="player.mode !== 'ab'">策略与价值
           <select :id="'match-policy-' + i" v-model="player.policy">
             <option :value="null">无权重引导</option>
             <option v-for="m in models.filter(m => m.kind === 'policy')" :key="m.key" :value="m.key">
-              {{ versionName(m.name, m.key) }}
+              {{ versionName(m.name, m.key) }}{{ m.outputs?.includes("draw") ? " · WDL" : "" }}{{ m.outputs?.includes("moves_left") ? " · 剩余步数" : "" }}
             </option>
           </select>
         </label>
         <small v-if="!usesNNUE(player)">纯 PUCT 直接使用策略网络的价值输出。</small>
+        <details v-if="supports(player, 'moves_left') || supports(player, 'draw')">
+          <summary>ONNX 搜索偏好</summary>
+          <label v-if="supports(player, 'moves_left')">剩余步数偏好 · 0 关闭
+            <input :id="'match-moves-' + i" type="number" v-model.number="player.moves_left_bonus" min="0" max="0.2" step="any" required />
+          </label>
+          <label v-if="supports(player, 'draw')">和棋偏好 · 正值求和，负值避和
+            <input :id="'match-draw-' + i" type="number" v-model.number="player.draw_bias" min="-0.5" max="0.5" step="any" required />
+          </label>
+          <small>只在模型有对应输出时生效。步数偏好越大，优势时越追求快赢，劣势时越倾向延长抵抗。</small>
+        </details>
         <div class="row">
           <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
             <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
@@ -324,6 +350,8 @@ onUnmounted(() => {
             {{ letter(i) }} 平均用时 {{ stat.moves ? Math.round(stat.elapsed_ms / stat.moves) + " ms" : "—" }}
           </span>
         </div>
+        <NetworkPrediction v-for="(stat, i) in series.stats" :key="i" :prediction="stat"
+          :label="'AI ' + letter(i) + ' 上次走前预测'" />
         <div class="buttons" v-if="active">
           <button v-if="series.state === 'paused'" id="match-resume" @click="action('resume')" :disabled="busy"><Play />继续</button>
           <button v-else id="match-pause" @click="action('pause')" :disabled="busy || series.state !== 'running'"><Pause />暂停</button>
@@ -368,6 +396,8 @@ onUnmounted(() => {
   min-width: 0;
   height: 37px;
 }
+.match-form .precision { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.match-form .precision input { height: auto; }
 .match-form p, .results p { line-height: 1.55; }
 .contestants, .live-grid {
   display: grid;

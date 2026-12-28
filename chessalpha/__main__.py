@@ -29,6 +29,8 @@ def main():
     parser.add_argument("--profile", choices=("play", "eval", "selfplay"), default="play")
     parser.add_argument("--simulations", type=int, default=256)
     parser.add_argument("--virtual-loss", type=float, default=1)
+    parser.add_argument("--moves-left-bonus", type=float, default=.03, help="prefer shorter wins and longer losses (0 to 0.2)")
+    parser.add_argument("--draw-bias", type=float, default=0., help="root draw preference (-0.5 to 0.5)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--bootstrap", action="store_true", help="allow uniform priors with static value"
@@ -75,6 +77,7 @@ def main():
                         "profile": args.profile,
                         "simulations": args.simulations,
                         "virtual_loss": args.virtual_loss,
+                        "fusion": {"tree": {"moves_left_bonus": args.moves_left_bonus, "draw_bias": args.draw_bias}},
                         "seed": args.seed,
                         "bootstrap": args.bootstrap,
                         "ab_nodes": args.ab_nodes,

@@ -53,6 +53,20 @@ void statistics() {
     other.release();
     CHECK(e.n==5 && !e.i && std::abs(e.w-2.8)<1e-9);
     CHECK(other.n==4 && !other.i && other.w==2.);
+    Config cfg;
+    cfg.moves_left_bonus=.03;
+    std::vector<Edge> choices{{Move{},.5},{Move{},.5}};
+    for (double value:{.8,-.8,0.}) {
+        for (int i=0;i<2;++i) {
+            auto& s=choices[i];
+            s.n=1; s.w=value; s.moves_sum=i?10:40; s.draw_sum=i?.2:0;
+        }
+        CHECK(&TreePolicy::select(choices,cfg,value,25,.1,0)==&choices[value>0]);
+    }
+    cfg.draw_bias=.1;
+    CHECK(&TreePolicy::select(choices,cfg,0,25,.1,0)==&choices[1]);
+    CHECK(&TreePolicy::select(choices,cfg,0,25,.1,1)==&choices[0]);
+    CHECK(&TreePolicy::select(choices,cfg,0,-1,-1,0)==&choices[0]);
     std::vector<Review> a(3),b(3);
     a[1].value=.3;
     b[1].value=.4;

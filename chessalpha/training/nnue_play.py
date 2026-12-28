@@ -36,7 +36,7 @@ def play(runtime, index, cfg, stop):
             if stop():
                 raise InterruptedError
             sample = len(moves) < min(cfg["opening_plies"], cfg["plies"])
-            with game.search(mode="ab", threads=1, depth=cfg["depth"], nnue_int8=False,
+            with game.search(mode="ab", threads=1, depth=cfg["depth"],
                              root_scores=sample, **opts) as job:
                 while not job.wait(100):
                     if stop():
