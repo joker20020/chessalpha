@@ -31,6 +31,7 @@ import { puzzles, type Ending } from "./endgames"
 import Library from "./Library.vue"
 import Matches from "./Matches.vue"
 import Training from "./Training.vue"
+import ReviewSettings from "./ReviewSettings.vue"
 import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
 import WinCurve from "./WinCurve.vue"
@@ -70,6 +71,7 @@ const titles: Record<string, string> = {
   history: "训练记录与数据管理",
   endings: "残局练习",
   settings: "搜索设置",
+  review: "复盘设置",
   library: "本地棋谱",
   new: "新对局",
   save: "保存棋谱",
@@ -130,12 +132,16 @@ const choices = computed(
 const timeline = ref<number[]>([])
 const reviews = ref<MoveReview[]>([])
 const reviewFailed = ref(false)
+const reviewLabel = computed(() => {
+  const cfg = game.value?.review_config
+  return cfg ? `复盘 · ${cfg.name} · 深度 ${cfg.depth}` : "复盘设置"
+})
 const grades = {best: "最佳", good: "好棋", normal: "一般", mistake: "失误", blunder: "臭棋"}
 const reviewed = computed(() => new Map(reviews.value.map((row, i) => [timeline.value[i], row])))
 function reviewTitle(id: number) {
   const row = reviewed.value.get(id)
   if (!row) return reviewFailed.value ? "暂时无法评估" : "正在评估"
-  return `${sides.value[0]}估算胜率 ${row.win.toFixed(1)}% · 深度 ${row.depth}\n` +
+  return `${reviewLabel.value}\n${sides.value[0]}估算胜率 ${row.win.toFixed(1)}%\n` +
     `推荐 ${row.best} · 行棋方比最佳着法少 ${row.loss.toFixed(1)} 个百分点`
 }
 function updateLine(g: Snapshot, reset: boolean) {
@@ -171,8 +177,11 @@ watch(timeline, (line, _, cleanup) => {
       reviews.value.push(...rows)
       if (reviews.value.length < line.length)
         timer = window.setTimeout(refresh, rows.length ? 120 : 60)
-    } catch {
-      if (!stale) reviewFailed.value = true
+    } catch (e) {
+      if (!stale) {
+        reviewFailed.value = true
+        notify("复盘失败，请检查复盘设置。" + String(e))
+      }
     }
   }
   void refresh()
@@ -187,7 +196,12 @@ function accept(g: Snapshot) {
   if (game.value && g.seq <= game.value.seq) return
   const reset = g.review_id !== game.value?.review_id
   const changed = reset || g.cursor !== game.value?.cursor
-  if (changed) updateLine(g, reset)
+  if (reset && game.value?.version === g.version) {
+    // Regrade the displayed variation, even when stepping back before a fork.
+    reviews.value = []
+    timeline.value = [...timeline.value]
+  } else if (changed) updateLine(g, reset)
+  if (reset && g.review_config.warning) notify(g.review_config.warning)
   game.value = g
   if (changed) hint.value=""
   if (changed)
@@ -359,6 +373,9 @@ function undo() {
 }
 async function configure(next: Config, nnue?: string) {
   if (await act("configure", { config: next, nnue })) dialog.value = ""
+}
+async function configureReview(depth: number, nnue: string) {
+  if (await act("review.configure", { depth, nnue })) dialog.value = ""
 }
 function openSave() {
   const g = game.value!
@@ -564,9 +581,13 @@ onUnmounted(() => {
           <h3>
             <History />着法记录 <small>{{ game.ply }} 手</small>
           </h3>
-          <button id="save" class="icon" @click="openSave"><Save />保存</button>
+          <div class="review-tools">
+            <button id="review-settings" class="icon" aria-label="复盘设置" :title="reviewLabel"
+              @click="dialog = 'review'"><Settings2 />复盘 {{ game.review_config.depth }} 层</button>
+            <button id="save" class="icon" @click="openSave"><Save />保存</button>
+          </div>
         </div>
-        <WinCurve v-if="timeline.length" :rows="reviews" :length="timeline.length"
+        <WinCurve v-if="timeline.length" :label="reviewLabel" :rows="reviews" :length="timeline.length"
           :side="sides[0]!" :cursor="game.line.length" :failed="reviewFailed"
           @jump="ply => navigate(ply ? timeline[ply - 1]! : 0)" />
         <div class="sheet">
@@ -625,6 +646,7 @@ onUnmounted(() => {
         :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview"
         @view="dialog=$event?'history':'training'"/>
       <Endgames v-if="dialog==='endings'" :game="game" :rpc="rpc" @open="beginEnding" @training="dialog='training'"/>
+      <ReviewSettings v-if="dialog === 'review'" :game="game" :rpc="rpc" :busy="busy" @apply="configureReview" />
       <SearchSettings v-if="dialog === 'settings'" :game="game" :rpc="rpc" :busy="busy" @apply="configure" />
       <template v-if="dialog === 'new' || dialog === 'fen'">
         <label

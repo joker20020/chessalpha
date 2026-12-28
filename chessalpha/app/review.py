@@ -1,9 +1,12 @@
-"""Lightweight move review independent of the live engine and its model."""
+"""Configurable move review independent of the live engine and its model."""
 
 from concurrent.futures import ThreadPoolExecutor
 from math import tanh
+from threading import Event
 
 from ..bindings import Runtime
+from ..training import registry
+from . import matches
 
 
 def grade_move(report, move, variant, black):
@@ -28,6 +31,7 @@ def grade_move(report, move, variant, black):
     return {
         "grade": grade,
         "best": report["bestmove"],
+        "model_id": report.get("model_id"),
         "depth": report["depth"],
         "loss": loss,
         "before": round(100 - before if black else before, 1),
@@ -35,70 +39,130 @@ def grade_move(report, move, variant, black):
     }
 
 
-def evaluate(game):
-    # Bound tactical extensions. Only compare a fully searched set of moves.
-    for quiescence in (True, False):
-        with game.search(
-            mode="ab", depth=3, nodes=40000, tt_entries=8192,
-            q_depth=4, quiescence=quiescence, root_scores=True,
-        ) as job:
-            job.wait()
-            report = job.poll()
-        if report["state"] == "done" and report.get("root_scores"):
-            return report
-    raise RuntimeError("无法完成着法评估")
+def evaluate(game, depth=3, cancelled=None):
+    # A fixed node budget could silently turn a depth-6 review into depth 2.
+    with game.search(mode="ab", depth=depth, q_depth=8, root_scores=True) as job:
+        while not job.wait(50):
+            if cancelled is not None and cancelled.is_set():
+                return None  # Job.close cancels and drains the native search.
+        report = job.poll()
+    if report["state"] != "done" or report["depth"] != depth or not report.get("root_scores"):
+        raise RuntimeError("未完成指定复盘深度，请调低深度后重试")
+    return report
 
 
 class Review:
-    """One background queue per session. The studio lock protects changes of line."""
+    """The studio lock protects the line and cache. Only the worker owns the runtime."""
 
-    def __init__(self, lock):
+    def __init__(self, lock, root, external):
         self.lock = lock
+        self.root = root
+        self.external = external
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review")
         self.id = 0
         self.future = None
+        self.runtime = None
+        self.cancelled = Event()
 
-    def reset(self):
-        self.id += 1
-        self.cache = {}
-        self.target = None
+    def cancel(self):
+        self.cancelled.set()
         if self.future:
             self.future.cancel()
+        self.future = None
+        self.target = None
+
+    def _release(self):
+        if self.runtime:
+            self.runtime.close()
+            self.runtime = None
+
+    def _clear(self):
+        self.id += 1
+        self.cache = {}
+        self.cancel()
+        if self.id > 1:
+            self.pool.submit(self._release)
+
+    def _model(self, key):
+        if key == "classical":
+            return "基础评估"
+        if key == "external" and self.home.name in self.external:
+            return "外部 NNUE"
+        for model in matches.catalog(self.home):
+            if model["kind"] == "nnue" and key == model["key"]:
+                if (registry.version_dir(self.home, key) / registry.FILES["nnue"][0]).is_file():
+                    return model["name"]
+        raise ValueError("复盘模型不可用，请重新选择")
+
+    def reset(self, variant):
+        self._clear()
+        self.home = registry.namespace(self.root, variant)
+        try:
+            saved = registry.read(self.home / "review.json", {})
+            depth, key = saved.get("depth", 3), saved.get("nnue", "classical")
+            if type(depth) is not int or not 1 <= depth <= 32 or not isinstance(key, str):
+                raise ValueError
+            self.config = dict(depth=depth, nnue=key, name=self._model(key))
+        except (ValueError, AttributeError, OSError):
+            self.config = dict(depth=3, nnue="classical", name="基础评估",
+                               warning="原复盘设置或模型不可用，已切回基础评估")
+
+    def configure(self, depth, key):
+        if type(depth) is not int or not 1 <= depth <= 32:
+            raise ValueError("复盘深度需要 1–32 之间的整数")
+        if not isinstance(key, str):
+            raise ValueError("请选择复盘模型")
+        config = dict(depth=depth, nnue=key, name=self._model(key))
+        registry.write(self.home / "review.json", dict(depth=depth, nnue=key))
+        self._clear()
+        self.config = config
 
     def request(self, leaf, line, game, start, tree, offset):
         if type(offset) is not int or not 0 <= offset <= len(line):
             raise ValueError("无效的复盘进度")
-        if leaf != self.target:
+        # When a move extends the same branch, finish the expensive prefix
+        # first. The next poll will schedule any newly appended moves.
+        extending = self.future and not self.future.done() and self.target in line
+        if leaf != self.target and not extending:
+            self.cancel()
             self.target = leaf
-            if self.future:
-                self.future.cancel()
-            self.future = None
-            # A cached node always has a fully reviewed prefix.
             if line and leaf not in self.cache:
                 first = next(k for k, i in enumerate(line) if i not in self.cache)
                 prefix = [tree[i]["move"] for i in line[:first]]
                 steps = [(i, tree[i]["move"]) for i in line[first:]]
-                snap = game.snapshot()
+                self.cancelled = Event()
                 self.future = self.pool.submit(
-                    self._run, self.id, leaf, prefix, steps, snap["variant"], start, snap["rules"]
+                    self._run, self.cancelled, self.home, self.config, prefix, steps,
+                    start, game.snapshot()["rules"],
                 )
         if self.future and self.future.done():
             self.future.result()
         return [self.cache[i] for i in line[offset:] if i in self.cache]
 
-    def _run(self, generation, leaf, prefix, steps, variant, start, rules):
-        with Runtime(threads=1) as runtime, runtime.game(
-            variant, start=start, rules=rules, moves=prefix
-        ) as game:
+    def _run(self, cancelled, home, config, prefix, steps, start, rules):
+        variant, key = home.name, config["nnue"]
+        if self.runtime is None:
+            models = {}
+            if key == "external":
+                models[variant] = self.external[variant]
+            elif key != "classical":
+                models[variant] = registry.models(home, {"nnue": key})["nnue"]
+            if cancelled.is_set():
+                return
+            self.runtime = Runtime(threads=1, models=models)
+        with self.runtime.game(variant, start=start, rules=rules, moves=prefix) as game:
             black = game.snapshot()["turn"] == "b"
             for i, move in steps:
-                row = grade_move(evaluate(game), move, variant, black)
+                if cancelled.is_set():
+                    return
+                report = evaluate(game, config["depth"], cancelled)
                 with self.lock:
-                    if generation != self.id or leaf != self.target:
+                    if cancelled.is_set():
                         return
-                    self.cache[i] = row
+                    self.cache[i] = grade_move(report, move, variant, black)
                 game.play(move)
                 black = not black
 
     def close(self):
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.pool.shutdown(wait=True)
+        self._release()

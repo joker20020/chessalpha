@@ -23,7 +23,6 @@ def path(tree, cursor):
 class Studio:
     def __init__(self, db, emit=lambda data: None, *, project_runs=False):
         self.lock = RLock()
-        self.review = Review(self.lock)
         self.trainer = Trainer(db, project_runs=project_runs)
         self.match = None
         self.default_models = {
@@ -31,6 +30,7 @@ class Studio:
             for v in ("chess", "xiangqi")
             if (file := os.getenv(f"CHESSALPHA_{v.upper()}_NNUE"))
         }
+        self.review = Review(self.lock, self.trainer.root, self.default_models)
         self.default_policies = {
             v: file
             for v in ("chess", "xiangqi")
@@ -123,7 +123,7 @@ class Studio:
             self.config.setdefault("simulations", 256)
         self.start = game.snapshot()["fen"]
         self.tree = [{"parent": None, "move": "", "analysis": None}]
-        self.review.reset()
+        self.review.reset(variant)
         self.cursor = 0
         self.record_id = None
         self.title = ""
@@ -151,7 +151,7 @@ class Studio:
         self._invalidate()
         self.game.close()
         if tree is not self.tree:
-            self.review.reset()
+            self.review.reset(data["variant"])
         self.game, self.cursor, self.tree = game, cursor, tree
         self.start, self.record_id, self.title = data["start"], data["id"], data["title"]
         self.config = data["config"]
@@ -226,6 +226,7 @@ class Studio:
             version=self.version,
             seq=self.seq,
             review_id=self.review.id,
+            review_config=self.review.config,
             record_id=self.record_id,
             title=self.title,
             cursor=self.cursor,
@@ -342,6 +343,8 @@ class Studio:
                         self.title = params["title"].strip()
             elif action == "import":
                 self._import_tree(params["record"])
+            elif action == "review.configure":
+                self.review.configure(params.get("depth"), params.get("nnue"))
             elif action == "configure":
                 if self.active:
                     raise ValueError("请先停止搜索")
@@ -382,7 +385,7 @@ class Studio:
             if self.closed:
                 return
             self.closed = True
-            self.review.reset()
+            self.review.cancel()
             self._invalidate()
             workers = list(self.watchers)
         self.review.close()

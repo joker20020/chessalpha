@@ -32,6 +32,7 @@ export type Report = {
   config: Config
 }
 export type MoveReview = {
+  model_id: string
   grade: "best" | "good" | "normal" | "mistake" | "blunder"
   best: string
   depth: number
@@ -41,6 +42,7 @@ export type MoveReview = {
 }
 export type Snapshot = {
   review_id: number
+  review_config: { depth: number; nnue: string; name: string; warning?: string }
   policy_variants: Variant[]
   versions: Partial<Record<Variant, { nnue: string | null; policy: string | null }>>
   external_nnue_variants: Variant[]

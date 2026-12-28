@@ -8,6 +8,7 @@ const props = defineProps<{
   length: number
   cursor: number
   side: string
+  label: string
   failed: boolean
 }>()
 const emit = defineEmits<{ jump: [ply: number] }>()
@@ -37,13 +38,13 @@ function jump(ply: number) {
 
 <template>
   <div class="win-curve">
-    <div class="caption" title="基础评估 Alpha-Beta 快速复盘，按局面分估算胜率，和棋计 50%。变化量单位为百分点。">
+    <div class="caption" :title="label + ' · Alpha-Beta 按局面分估算胜率，和棋计 50%。变化量单位为百分点。'">
       <ChartNoAxesCombined />{{ side }}估算胜率
       <strong>{{ value === undefined ? "—" : value.toFixed(1) + "%" }}</strong>
       <span v-if="delta !== undefined" class="delta" :class="{ down: delta < 0 }">{{
         delta ? (delta > 0 ? "+" : "") + delta.toFixed(1) + " 个百分点" : "持平"
       }}</span>
-      <span class="step">{{ failed ? "评估失败" : value === undefined ? "评估中…" : focus ? '第 ' + focus + ' 手' : '开局' }}</span>
+      <span class="step">{{ failed ? "评估失败" : value === undefined ? `复盘 ${rows.length}/${length}` : focus ? '第 ' + focus + ' 手' : '开局' }}</span>
     </div>
     <div class="plot" tabindex="0" role="slider" :aria-label="side + '估算胜率，左右键回看着法'"
       :aria-valuenow="cursor" :aria-valuemin="0" :aria-valuemax="length"

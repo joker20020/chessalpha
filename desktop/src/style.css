@@ -397,6 +397,10 @@ h3 svg.lucide {
   min-height: 165px;
   padding-bottom: 10px;
 }
+.review-tools { display: flex; gap: 4px; white-space: nowrap; }
+.review-tools button { padding-inline: 5px; gap: 4px; }
+#review-settings { color: var(--green); }
+.moves > .row { flex-wrap: wrap; gap: 4px; }
 .moves:has(.win-curve) { min-height: calc(220px + clamp(36px, 6.5vh, 80px)) }
 .moves:has(.branches) { min-height: calc(270px + clamp(36px, 6.5vh, 80px)) }
 .sheet {

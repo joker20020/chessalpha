@@ -32,6 +32,7 @@ def create_app():
             def disconnect():
                 with studio.lock:
                     if not studio.closed:
+                        studio.review.cancel()
                         studio._invalidate()
 
             window.on_close(disconnect)

@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import time
 import unittest
@@ -66,6 +67,84 @@ class MoveReviewTests(unittest.TestCase):
         self.studio = Studio(Path(directory) / "game.db")
         self.addCleanup(self.studio.close)
 
+    def test_review_depth_regrades_without_changing_play(self):
+        self.session()
+        fen = "1rbakab2/9/n1c1c1n2/p1p1p3p/6r2/P1P6/4P3P/NC2B1NC1/9/1RBAKA1R1 w - - 0 10"
+        self.command("new", variant="xiangqi", start=fen)
+        state = self.command("play", move="h2h4")
+        self.assertEqual(self.review(state)[0]["depth"], 3)
+        changed = self.command("review.configure", depth=4, nnue="classical")
+        for key in ("fen", "model_id", "version", "config", "tree", "analysis", "versions"):
+            self.assertEqual(changed[key], state[key])
+        self.assertNotEqual(changed["review_id"], state["review_id"])
+        with self.assertRaises(ValueError):
+            self.command("review", review_id=state["review_id"], leaf=1)
+        row = self.review(changed)[0]
+        self.assertEqual((row["depth"], row["grade"]), (4, "best"))
+        self.assertEqual(self.command("new", variant="chess")["review_config"]["depth"], 3)
+        self.assertEqual(self.command("new", variant="xiangqi")["review_config"]["depth"], 4)
+
+    def test_review_rejects_bad_settings_and_interrupts_deep_search(self):
+        self.session()
+        state = self.command("play", move="b2e2")
+        for depth, key in [(True, "classical"), (33, "classical"), (0, "classical"),
+                           (2, "../model"), (1, "external"), (1, None)]:
+            with self.assertRaises(ValueError):
+                self.command("review.configure", depth=depth, nnue=key)
+        self.assertEqual(self.command("snapshot")["review_id"], state["review_id"])
+        deep = self.command("review.configure", depth=32, nnue="classical")
+        self.command("review", review_id=deep["review_id"], leaf=1)
+        time.sleep(.06)
+        shallow = self.command("review.configure", depth=1, nnue="classical")
+        self.assertEqual(self.review(shallow)[0]["depth"], 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "training group required")
+    def test_review_uses_independent_registered_network_and_remembers_it(self):
+        from chessalpha.training import nnue, registry
+
+        self.session()
+        home = self.studio.trainer.root / "chess"
+        file = home.parent.parent / "review.nnue"
+        identity = nnue.export(nnue.NNUE("chess", nnue_width=12), file)["model_id"]
+        key = registry.import_model(home, file)
+        self.command("new", variant="chess")
+        state = self.command("review.configure", depth=2, nnue=key)
+        self.assertEqual(state["model_id"], "classical-v1")
+        self.assertIsNone(registry.current(home)["selected"]["nnue"])
+        moved = self.command("play", move="e2e4")
+        self.assertEqual(self.review(moved)[0]["model_id"], identity)
+        self.command("new", variant="xiangqi")
+        with self.assertRaises(ValueError):
+            self.command("review.configure", depth=2, nnue=key)
+        reload = Studio(self.studio.trainer.db)
+        self.addCleanup(reload.close)
+        state = reload.dispatch("new", {"version": reload.version, "variant": "chess"})
+        self.assertEqual(state["review_config"]["nnue"], key)
+        self.assertEqual(state["review_config"]["depth"], 2)
+        (registry.version_dir(home, key) / "model.nnue").rename(file.parent / "removed.nnue")
+        fallback = self.command("new", variant="chess")["review_config"]
+        self.assertEqual(fallback["nnue"], "classical")
+        self.assertIn("warning", fallback)
+
+    def test_appending_moves_keeps_in_progress_review(self):
+        self.session()
+        entered, release = Event(), Event()
+
+        def slow(game, *args):
+            entered.set()
+            release.wait(2)
+            return evaluate(game, *args)
+
+        with patch("chessalpha.app.review.evaluate", side_effect=slow) as mocked:
+            first = self.command("play", move="b2e2")
+            self.command("review", review_id=first["review_id"], leaf=1)
+            self.assertTrue(entered.wait(2))
+            second = self.command("play", move="b7e7")
+            self.command("review", review_id=second["review_id"], leaf=2)
+            release.set()
+            self.assertEqual(len(self.review(second)), 2)
+            self.assertEqual(mocked.call_count, 2)
+
     def test_blunder_mate_branches_and_reload(self):
         self.session()
         self.command("new", variant="chess")
@@ -103,10 +182,10 @@ class MoveReviewTests(unittest.TestCase):
         self.session()
         entered, release = Event(), Event()
 
-        def slow(game):
+        def slow(game, *args):
             entered.set()
             release.wait(3)
-            return evaluate(game)
+            return evaluate(game, *args)
 
         with patch("chessalpha.app.review.evaluate", side_effect=slow):
             state = self.command("play", move="b2e2")

@@ -127,6 +127,20 @@ def exercise(t):
     wait("document.querySelector('.move.current .notation')?.textContent==='b2e2'")
     wait("document.querySelectorAll('.move .grade').length===2")
     assert t.js("document.querySelector('.win-curve').innerText.includes('红方')")
+    before = state()
+    click("#review-settings")
+    fill("#review-depth", "0")
+    wait("document.querySelector('#apply-review').disabled")
+    fill("#review-depth", "2")
+    click("#apply-review")
+    wait("!document.querySelector('.modal')")
+    wait("document.querySelectorAll('.move .grade').length===2 && document.querySelector('.move').title.includes('深度 2')")
+    assert state()["config"] == before["config"] and state()["fen"] == before["fen"]
+    assert state()["review_id"] != before["review_id"]
+    click("#review-settings")
+    click("#review-reset")
+    click("#apply-review")
+    wait("!document.querySelector('.modal')")
     check_trace("b2e2")
     assert not t.js("!!document.querySelector('.arena .arrive')")
     click("#analyze")
@@ -539,6 +553,14 @@ def exercise(t):
         click("#apply-settings")
         wait("!document.querySelector('.modal')")
         assert state()["model_id"] == "classical-v1"
+        click("#review-settings")
+        wait("document.querySelector('#review-nnue').options.length>=2")
+        fill("#review-nnue", selected["nnue"], "change")
+        fill("#review-depth", "1")
+        click("#apply-review")
+        wait("!document.querySelector('.modal')")
+        assert state()["review_config"]["nnue"] == selected["nnue"]
+        assert state()["model_id"] == "classical-v1"
         click("#settings")
         wait("document.querySelector('#search-nnue').options.length>=2")
         fill("#search-nnue", selected["nnue"], "change")
@@ -710,6 +732,13 @@ def exercise(t):
     wait("!document.querySelector('.modal')")
     assert state()["fen"].startswith("4k4/9/3R5/")
     print("Both endgame sets, hints, success, retry, next and custom FEN OK", flush=True)
+    # Shut down with both a deep review and an independent live search in flight.
+    session = t.app.state["studio"]
+    session.dispatch("new", {"version": session.version, "variant": "xiangqi"})
+    session.dispatch("play", {"version": session.version, "move": "b2e2"})
+    review = session.dispatch("review.configure", {"version": session.version, "depth": 32, "nnue": "classical"})
+    session.dispatch("review", {"review_id": review["review_id"], "leaf": 1})
+    assert not session.review.cancelled.is_set()
     result = t.invoke(
         "studio.action",
         {
@@ -748,6 +777,7 @@ if __name__ == "__main__":
                 studio.close()
                 raise
         assert studio.active is None, "window closed with active search"
+        assert studio.review.cancelled.is_set(), "window closed with active review"
         studio.close()
         assert not studio.watchers and not studio.trainer.running
         print("WebView close and job cleanup OK")
