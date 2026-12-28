@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from threading import Event
 
+from chessalpha.app import search
 from chessalpha.app.studio import Studio
 
 
@@ -23,6 +24,40 @@ class SessionTests(unittest.TestCase):
 
     def command(self, action, **params):
         return self.session.dispatch(action, {"version": self.session.version, **params})
+
+    def test_play_settings_are_validated_and_filtered_by_engine(self):
+        schema = self.command("search.parameters")
+        config = self.session.config.copy()
+        for k in ("tt", "ordering", "pvs", "lmr", "quiescence"):
+            self.assertTrue(schema[k]["default"])
+        for bad in ({"cpuct": -1}, {"tt": 1}, {"leaf_depth": 33}, {"nodes": -1},
+                    {"verify_reserve": 1}, {"tt_entries": 1.5}, {"noise": .4}):
+            with self.assertRaises(ValueError):
+                self.command("configure", config={**config, **bad})
+        config.update(threads=1, depth=4, tt_entries=1024, nodes=80, lmr=False, bootstrap=True,
+                      cpuct=1.9, tree_mb=8, virtual_loss=2, virtual_visits=False, leaf_mix=.6,
+                      verify_top=4, root_verify=False, simulations=7)
+        for mode in ("ab", "hybrid", "puct"):
+            self.done.clear()
+            self.command("search", config={**config, "mode": mode}, apply=False)
+            self.assertTrue(self.done.wait(6))
+            report = self.command("snapshot")["analysis"]
+            self.assertEqual(report["state"], "done")
+            if mode == "ab":
+                self.assertLessEqual(report["nodes"], 80)
+            else:
+                self.assertEqual(report["simulations"], 7)
+            self.assertEqual(report["config"]["virtual_loss"], 2)
+        saved = self.command("save", title="参数")
+        self.assertEqual(self.command("load", id=saved["record_id"])["config"], saved["config"])
+
+    def test_auto_keeps_budget_and_disables_review_without_ab_nodes(self):
+        config = dict(self.session.config, simulations=321, ab_nodes=0, root_verify=True)
+        self.command("configure", config=config)
+        new = self.command("new", variant="chess")
+        self.assertEqual(new["config"]["simulations"], 321)
+        opts = search.options(new["config"], has_policy=True)
+        self.assertEqual(opts["fusion"]["final"], {"strategy": "visits"})
 
     def test_tree_and_analysis_roundtrip(self):
         self.command("new", variant="chess")

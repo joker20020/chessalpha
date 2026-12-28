@@ -25,13 +25,13 @@ import {
   History,
   Copy,
   ArrowRight,
-  Check,
 } from "lucide-vue-next"
 import Endgames from "./Endgames.vue"
 import { puzzles, type Ending } from "./endgames"
 import Library from "./Library.vue"
 import Matches from "./Matches.vue"
 import Training from "./Training.vue"
+import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
 import type { Snapshot, Config, RecordItem, Variant } from "./model"
 
@@ -100,6 +100,11 @@ const engine = computed(() => {
   return !selected || selected === "auto" ? hasPolicy.value ? "hybrid" : "ab" : selected
 })
 const engines = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "PUCT" }
+const engineLabel = computed(() => {
+  if (engine.value !== "hybrid") return engines[engine.value]
+  if (config.value.ab_nodes === 0) return "MCTS · 无 AB"
+  return config.value.root_verify === false ? "MCTS · B" : engines.hybrid
+})
 const decisions: Record<string,string> = {
   stable_lead: "连续两层领先，改选",
   keep_visits: "保留访问冠军",
@@ -286,7 +291,6 @@ async function importTree() {
   }
 }
 function closeDialog() {
-  if (dialog.value === "settings" && game.value) config.value = { mode: "auto", simulations: 256, bootstrap: false, ...game.value.config }
   dialog.value = ""
 }
 async function load(id: number) {
@@ -308,8 +312,8 @@ function undo() {
     void navigate(g.line.at(-3)??0)
   }else void act("undo")
 }
-async function configure() {
-  if (await act("configure", { config: config.value })) dialog.value = ""
+async function configure(next: Config, nnue?: string) {
+  if (await act("configure", { config: next, nnue })) dialog.value = ""
 }
 function openSave() {
   const g = game.value!
@@ -379,13 +383,13 @@ onUnmounted(() => {
     <div class="tools">
       <button id="matches" @click="dialog='matches'"><Swords/>AI 对局</button>
       <button id="endings" @click="dialog='endings'"><Puzzle/>残局</button>
-      <button id="training" @click="dialog = 'training'"><FlaskConical/>训练</button>
+      <button id="training" @click="dialog = 'training'"><FlaskConical/>训练与模型</button>
       <button id="training-history" @click="dialog = 'history'"><History/>训练记录</button>
       <button id="library" @click="library()"><BookOpen />棋谱库</button>
       <button
         v-if="game"
         id="new"
-        class="gold"
+        class="new-game"
         @click="openPosition('new')"
       >
         <Plus />新对局
@@ -393,31 +397,27 @@ onUnmounted(() => {
     </div>
   </header>
   <main v-if="game" :data-version="game.version" :data-running="game.running" :data-result="game.result">
-    <section class="arena">
-      <div class="player">
-        <span class="avatar" :class="{ dark: !flipped }"
-          ><Cpu v-if="ai(!flipped)" /><User v-else
-        /></span>
-        <strong>{{ ai(!flipped) ? "ChessAlpha" : "本地棋手" }}</strong
-        ><small>{{ sides[flipped ? 0 : 1] }}</small>
-        <button class="icon" title="翻转棋盘" id="flip" @click="flipped = !flipped">
-          <RefreshCw />翻转
-        </button>
-      </div>
-      <Board :game="game" :flipped="flipped" :locked="busy || game.running || expired" @play="playMove" />
-      <div class="player">
-        <span class="avatar" :class="{ dark: flipped }"><Cpu v-if="ai(flipped)" /><User v-else /></span>
-        <strong>{{ ai(flipped) ? "ChessAlpha" : "本地棋手" }}</strong
-        ><small>{{ sides[flipped ? 1 : 0] }}</small>
-        <button
-          id="undo"
-          class="icon"
-          :disabled="game.cursor === 0"
-          @click="undo"
-        >
-          <RotateCcw />悔棋
-        </button>
-      </div>
+    <section class="arena" :class="{ western: game.variant === 'chess' }">
+      <template v-for="(black, index) in [!flipped, flipped]" :key="index">
+        <div class="player" :class="{ active: game.result === '*' && black === (game.turn === 'b') }">
+          <span class="avatar" :class="{ dark: black }"><Cpu v-if="ai(black)" /><User v-else /></span>
+          <strong>{{ ai(black) ? "ChessAlpha" : "本地棋手" }}</strong>
+          <small>{{ sides[Number(black)] }}</small>
+          <span v-if="game.last_move && black !== (game.turn === 'b')" class="last-play"
+            :data-move="game.last_move" role="status">
+            <small>上一步</small>
+            {{ game.last_move.slice(0, 2) }} <ArrowRight /> {{ game.last_move.slice(2) }}
+          </span>
+          <button v-if="!index" class="icon" title="翻转棋盘" id="flip" @click="flipped = !flipped">
+            <RefreshCw />翻转
+          </button>
+          <button v-else id="undo" class="icon" :disabled="game.cursor === 0" @click="undo">
+            <RotateCcw />悔棋
+          </button>
+        </div>
+        <Board v-if="!index" :game="game" :flipped="flipped"
+          :locked="busy || game.running || expired" @play="playMove" />
+      </template>
     </section>
     <aside>
       <section v-if="practice" class="panel setup practice">
@@ -465,7 +465,8 @@ onUnmounted(() => {
           </button>
         </div>
         <div class="sub" :title="game.model_id">
-          {{ engines[engine] }} · {{ game.model_id === "classical-v1" ? "基础评估" : "NNUE" }} · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒
+          {{ engineLabel }}
+          · {{ engine === "puct" && !config.bootstrap ? "策略网络" : game.model_id === "classical-v1" ? "基础评估" : "NNUE" }} · {{ config.threads }} 线程 · {{ config.time_ms / 1000 }} 秒
         </div>
         <div v-if="report?.model_id && report.model_id !== game.model_id" class="sub">
           历史分析 · {{ report.model_id }}
@@ -561,7 +562,7 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal" :class="{duel:dialog==='matches',wide:dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
+    <section class="panel modal" :class="{duel:dialog==='matches',wide:dialog==='settings'||dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
       <div class="row">
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
@@ -571,57 +572,7 @@ onUnmounted(() => {
         :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview"
         @view="dialog=$event?'history':'training'"/>
       <Endgames v-if="dialog==='endings'" :game="game" :rpc="rpc" @open="beginEnding" @training="dialog='training'"/>
-      <template v-if="dialog === 'settings'">
-        <label>搜索方式
-          <select id="engine" v-model="config.mode">
-            <option value="auto">自动 · {{ hasPolicy ? "MCTS B+D" : "Alpha-Beta" }}</option>
-            <option value="hybrid">MCTS · B 战术叶搜索 + D 根复核</option>
-            <option value="puct">纯 PUCT</option>
-            <option value="ab">Alpha-Beta</option>
-          </select>
-        </label>
-        <template v-if="engine !== 'ab'">
-          <label>模拟上限
-            <input id="simulations" type="number" min="1" max="1000000" v-model.number="config.simulations" />
-          </label>
-          <label v-if="config.mode !== 'auto'">叶评估
-            <select id="bootstrap" v-model="config.bootstrap">
-              <option :value="false">{{ hasPolicy ? "ONNX 策略价值网络" : "未加载策略模型" }}</option>
-              <option :value="true">无权重引导 · 均匀先验和静态估值</option>
-            </select>
-          </label>
-        </template>
-        <label v-if="engine === 'ab'"
-          >引擎<select v-model="config.lmr">
-            <option :value="true">Alpha-Beta · LMR 减深</option>
-            <option :value="false">Alpha-Beta · 完整深度</option>
-          </select></label
-        >
-        <label
-          >搜索线程 · {{ config.threads
-          }}<input type="range" min="1" max="8" v-model.number="config.threads"
-        /></label>
-        <label v-if="engine !== 'puct'"
-          >{{ engine === "hybrid" ? "根复核深度" : "最大深度" }} · {{ config.depth
-          }}<input type="range" min="1" max="16" v-model.number="config.depth"
-        /></label>
-        <label
-          >每步限时 · {{ config.time_ms }} ms<input
-            id="limit"
-            type="range"
-            min="100"
-            max="10000"
-            step="100"
-            v-model.number="config.time_ms"
-        /></label>
-        <button
-          class="primary"
-          id="apply-settings"
-          @click="configure"
-        >
-          <Check />下次搜索生效
-        </button>
-      </template>
+      <SearchSettings v-if="dialog === 'settings'" :game="game" :rpc="rpc" :busy="busy" @apply="configure" />
       <template v-if="dialog === 'new' || dialog === 'fen'">
         <label
           >{{ variants[game.variant] }} ·

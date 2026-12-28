@@ -13,7 +13,7 @@ def create_app():
     app = App()
     folder = os.getenv("CHESSALPHA_DATA")
     directory = Path(folder) if folder else AppPaths("chessalpha").app_data_dir()
-    studio = Studio(directory / "games.sqlite3")
+    studio = Studio(directory / "games.sqlite3", project_runs=not folder)
     app.state["studio"] = studio
     atexit.register(studio.close)
     app.event("studio.progress", permission="studio:watch", scope="scope")

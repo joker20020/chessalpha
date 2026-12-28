@@ -3,6 +3,7 @@
 import base64
 import os
 import subprocess
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,9 +12,8 @@ from . import library, presets
 
 
 class Trainer:
-    def __init__(self, db):
+    def __init__(self, db, *, project_runs=False):
         self.db = Path(db).resolve()
-        self.root = self.db.parent / "training"
         self.process = None
         self.maintenance = None
         self.folder = None
@@ -21,6 +21,7 @@ class Trainer:
         self.installed = (league.ROOT / "manifest.json").is_file() and (
             league.ROOT / "runtime/python.exe"
         ).is_file()
+        self.root = league.default_root() if project_runs else self.db.parent / "training"
 
     @property
     def component(self):
@@ -100,6 +101,8 @@ class Trainer:
     def transfer(self, home, action, p):
         if self.running:
             raise ValueError("请先等待当前任务结束")
+        if self.installing:
+            raise ValueError("请先完成训练组件安装")
         if action == "begin":
             name = p["name"]
             size = p["size"]
@@ -113,8 +116,11 @@ class Trainer:
                 or not 0 < size <= 1024**3
             ):
                 raise ValueError("请选择支持的非空文件，单个文件上限 1 GiB")
-            if Path(name).suffix.lower() in registry.MODEL_TYPES and size > 512 * 1024**2:
-                raise ValueError("模型文件不能超过 512 MiB")
+            if Path(name).suffix.lower() in registry.MODEL_TYPES:
+                if size > 512 * 1024**2:
+                    raise ValueError("模型文件不能超过 512 MiB")
+            elif self.component == "missing":
+                raise ValueError("请先安装训练组件")
             self.discard_upload()
             token = uuid4().hex
             file = home / "uploads" / token / name
@@ -141,6 +147,9 @@ class Trainer:
                 return {"key": registry.import_model(home, file)}
             finally:
                 self.discard_upload()
+        if self.component == "missing":
+            self.discard_upload()
+            raise ValueError("请先安装训练组件")
         uid = league.create(home, "import", source=file, limit=p.get("limit", 0))
         folder = league.job_dir(home, uid)
         # Keep incomplete uploads with the resumable job so they share its lifecycle.
@@ -161,7 +170,7 @@ class Trainer:
                 [str(league.ROOT / "Maintenance.exe"), "--components"], cwd=league.ROOT
             )
             action = "status"
-        if action in ("start", "resume", "begin", "finish"):
+        if action in ("start", "resume"):
             if self.installing or self.component == "missing":
                 raise ValueError("请先安装训练组件")
             options = params.get("options")
@@ -181,6 +190,26 @@ class Trainer:
             }
         if action in ("begin", "chunk", "finish"):
             return self.transfer(home, action, params)
+        if action in ("export", "open_exports"):
+            directory = self.root.parent / "exports" / home.name
+            if directory.is_symlink() or directory.parent.is_symlink():
+                raise ValueError("导出目录不能是链接")
+            if action == "open_exports":
+                if not directory.is_dir():
+                    raise ValueError("请先导出模型")
+                if os.name == "nt":
+                    os.startfile(directory)
+                else:
+                    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(directory)])
+                return {}
+            key = params.get("key")
+            if not isinstance(key, str):
+                raise ValueError("请选择要导出的模型")
+            with registry.exclusive(home):
+                if library.labels(home).get("model." + key, {}).get("trash"):
+                    raise ValueError("请先恢复模型")
+                path = registry.export_model(home, key, directory)
+            return {"path": str(path)}
         if action == "endings":
             return registry.read(corpus.locate(home, params["dataset"]) / "endings.json", [])
         if action == "inventory":
@@ -253,8 +282,9 @@ class Trainer:
             if meta.get("model." + params["key"], {}).get("trash"):
                 raise ValueError("请先恢复模型")
             registry.select(home, params["key"])
-        elif action == "rollback":
-            registry.select(home)
+        elif action == "unselect":
+            with registry.exclusive(home):
+                registry.unselect_locked(home, params.get("key"))
         elif action != "status":
             raise ValueError("未知训练操作")
         folder = league.job_dir(home, uid) if uid else None

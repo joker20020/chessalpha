@@ -61,7 +61,9 @@ def namespace(root, variant):
 
 
 def current(home):
-    return read(home / "current.json", {"selected": EMPTY, "previous": None})
+    # Older manifests also stored a rollback slot. Only the explicit selection is active.
+    state = read(home / "current.json", {"selected": EMPTY.copy()})
+    return {"selected": state["selected"]}
 
 
 def version_dir(home, key):
@@ -105,6 +107,35 @@ def import_model(home, source):
     return key
 
 
+def export_model(home, key, directory):
+    """Publish only the portable inference file. The caller owns the catalog lock."""
+    folder = version_dir(home, key)
+    info = read(folder / "version.json")
+    if not info or info.get("kind") not in FILES:
+        raise ValueError("找不到模型版本")
+    kind = info["kind"]
+    if info.get("variant") != home.name or info.get("key") != key:
+        raise ValueError("模型版本不匹配")
+    source = folder / FILES[kind][0]
+    if not source.is_file() or source.is_symlink() or folder.is_symlink():
+        raise ValueError("模型文件缺失或路径无效")
+    if not 0 < source.stat().st_size <= 512 * 1024**2:
+        raise ValueError("模型为空或超过桌面端 512 MiB 导入上限")
+    expected = info["sha256"][source.name]
+    output = directory / f"{home.name}-{kind}-{key}{source.suffix}"
+    if output.is_symlink() or (output.exists() and digest(output) != expected):
+        raise ValueError("导出目录已有不同内容的同名文件，请先移走该文件")
+    if output.exists():
+        if digest(source) != expected:
+            raise ValueError("模型校验失败")
+        return output
+    with atomic_output(output) as tmp:
+        shutil.copyfile(source, tmp)
+        if digest(tmp) != expected:
+            raise ValueError("模型校验失败")
+    return output
+
+
 def verify(home, key, kind):
     folder = version_dir(home, key)
     info = read(folder / "version.json")
@@ -126,24 +157,29 @@ def models(home, selection):
     return paths
 
 
-def select(home, key=None, *, expected=None):
+def select(home, key, *, expected=None):
     with exclusive(home):
-        old = current(home)
-        if expected is not None and old["selected"] != expected:
+        selected = current(home)["selected"]
+        if expected is not None and selected != expected:
             return False
-        if key:
-            info = read(version_dir(home, key) / "version.json")
-            if not info or info["kind"] not in FILES:
-                raise ValueError("找不到版本")
-            new = {**old["selected"], info["kind"]: key}
-        else:
-            new = old["previous"]
-            if new is None:
-                raise ValueError("无可回滚的版本")
+        info = read(version_dir(home, key) / "version.json")
+        if not info or info["kind"] not in FILES:
+            raise ValueError("找不到版本")
+        new = {**selected, info["kind"]: key}
         models(home, new)
-        if new != old["selected"]:
-            write(home / "current.json", {"selected": new, "previous": old["selected"]})
+        if new != selected:
+            write(home / "current.json", {"selected": new})
         return True
+
+
+def unselect_locked(home, key):
+    """Caller holds exclusive(home). Never clear a replacement selected by another client."""
+    selected = current(home)["selected"]
+    if not key or key not in selected.values():
+        raise ValueError("此版本未被选用，请刷新模型列表")
+    write(home / "current.json", {
+        "selected": {kind: None if value == key else value for kind, value in selected.items()}
+    })
 
 
 def catalog(home):

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from "vue"
-import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight } from "lucide-vue-next"
+import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload } from "lucide-vue-next"
+import ModelExport from "./ModelExport.vue"
 import type { Variant } from "./model"
 
 const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站" }
@@ -15,7 +16,6 @@ type Item = {
   kind?: string
   state?: string
   selected?: boolean
-  previous?: boolean
   shared?: boolean
   shard?: boolean
   loss?: number
@@ -35,10 +35,12 @@ type Round = {
   steps?: number
   valid_loss?: number
   warming_up?: boolean
+  eval_skipped?: boolean
   arena?: { wins: number; draws: number; losses: number; truncated: number }
 }
 type Info = {
   bytes: number
+  blocked?: string
   data: {
     error?: string
     elapsed?: number
@@ -56,12 +58,16 @@ type Info = {
 const props = defineProps<{
   variant: Variant
   locked: boolean
+  modelBusy: boolean
+  upload: number | null
+  uploadError: string
   rpc: <T>(action: string, p: object) => Promise<T>
 }>()
 const emit = defineEmits<{
   variant: [Variant]
   back: []
   refresh: []
+  importModel: []
   preview: [object]
   resume: [string]
   use: [string, string]
@@ -71,6 +77,7 @@ const items = ref<Item[]>([]),
   tab = ref<Category>("job"),
   item = ref<Item>(),
   detail = ref<Info>()
+const itemLocked = computed(() => item.value?.category === "model" ? props.modelBusy : props.locked)
 const query = ref(""),
   filter = ref(""),
   note = ref(""),
@@ -101,7 +108,6 @@ function desc(i: Item) {
     i.state && states[i.state],
     i.shared && "共享",
     i.selected && "已选用",
-    i.previous && !i.selected && "可回滚",
     i.round && "第 " + i.round + " / " + i.rounds + " 轮",
     i.games && i.games + " 局",
     i.rows && i.rows.toLocaleString() + " 个样本",
@@ -149,7 +155,7 @@ async function refresh() {
   items.value = await props.rpc<Item[]>("training.inventory", { variant: props.variant })
   page.value = Math.max(0, Math.min(page.value, Math.ceil(rows.value.length / 12) - 1))
 }
-function open(i: Item) {
+function open(i: Item, deleting = false) {
   run(async () => {
     const result = await props.rpc<Info>("training.detail", {
       variant: props.variant,
@@ -158,6 +164,7 @@ function open(i: Item) {
     })
     item.value = i
     detail.value = result
+    confirm.value = deleting
     note.value = i.note
     name.value = i.name
     index.value = 1
@@ -171,6 +178,7 @@ function manage(op: string) {
       name: name.value,
       note: note.value,
       confirm: confirm.value,
+      release: op === "trash" && item.value?.selected === true,
     })
     emit("refresh")
     back()
@@ -195,7 +203,7 @@ onMounted(() => run(refresh))
       <select
         id="history-variant"
         :value="variant"
-        :disabled="busy"
+        :disabled="busy || upload != null"
         aria-label="记录棋种"
         @change="emit('variant', ($event.target as HTMLSelectElement).value as Variant)"
       >
@@ -226,31 +234,40 @@ onMounted(() => run(refresh))
           placeholder="搜索名称、备注、编号或任务类型"
           v-model="query"
         />
+        <button v-if="tab === 'model'" id="manage-import-model" :disabled="busy || modelBusy"
+          @click="emit('importModel')"><Upload />导入模型</button>
         <select v-if="tab === 'job'" v-model="filter" aria-label="任务状态">
           <option value="">全部状态</option>
           <option v-for="(text, k) in states" :key="k" :value="k">{{ text }}</option>
         </select>
       </div>
+      <small v-if="upload != null">正在导入模型 {{ upload }}%</small>
+      <small v-else-if="tab === 'model' && uploadError" class="error">{{ uploadError }}</small>
       <small v-if="tab === 'trash'">移入回收站的文件仍占磁盘空间。永久删除前请核对内容。</small>
       <small v-if="!rows.length">{{
         busy ? "正在加载…" : "当前棋种没有匹配记录，可切换棋种或清除筛选。"
       }}</small>
       <small v-else-if="tab === 'job'">点击记录查看每轮结果、复用参数、恢复任务或移入回收站。</small>
-      <button
-        class="entry"
+      <small v-else-if="tab === 'model'">删除的模型先移入回收站，可在回收站恢复或永久删除。</small>
+      <div
+        class="entry-row"
         v-for="i in rows.slice(page * 12, page * 12 + 12)"
         :key="i.category + i.key"
-        :disabled="busy"
-        @click="open(i)"
       >
-        <span
-          ><b>{{ i.name }}</b
-          ><small>{{ desc(i) }}</small
-          ><small v-if="i.note">{{ i.note }}</small></span
-        >
-        <small>{{ new Date(i.created * 1000).toLocaleString() }}</small
-        ><b class="manage-link">详情与管理</b><ChevronRight />
-      </button>
+        <button class="entry" :disabled="busy" @click="open(i)">
+          <span>
+            <b>{{ i.name }}</b>
+            <small>{{ desc(i) }}</small>
+            <small v-if="i.note">{{ i.note }}</small>
+          </span>
+          <small>{{ new Date(i.created * 1000).toLocaleString() }}</small>
+          <b class="manage-link">详情与管理</b><ChevronRight />
+        </button>
+        <button v-if="tab === 'model'" class="delete-model error" :disabled="busy"
+          :aria-label="'删除模型 ' + i.name" @click="open(i, true)">
+          <Trash2 />删除
+        </button>
+      </div>
       <div class="row" v-if="rows.length > 12">
         <button :disabled="!page" @click="page--">上一页</button>{{ page + 1 }} /
         {{ Math.ceil(rows.length / 12)
@@ -292,6 +309,20 @@ onMounted(() => run(refresh))
           </button>
         </div>
       </div>
+      <div v-else-if="confirm && !item.trash" class="info8" id="model-trash-confirm">
+        <strong>将「{{ item.name }}」移入回收站？</strong>
+        <small v-if="detail.blocked" class="error">{{ detail.blocked }}</small>
+        <small v-else-if="itemLocked">当前面板忙碌，请稍后再试。</small>
+        <template v-else>
+          <small v-if="item.selected">将同时取消选用此模型。当前对局不受影响，新开一局生效。</small>
+          <small>模型文件仍会保留。恢复后需要重新选用。</small>
+        </template>
+        <div class="line">
+          <button id="cancel-model-trash" :disabled="busy" @click="confirm = false">取消</button>
+          <button id="confirm-model-trash" class="error" :disabled="busy || itemLocked || !!detail.blocked"
+            @click="manage('trash')"><Trash2 />确认移入回收站</button>
+        </div>
+      </div>
       <div v-else-if="confirm" class="info8">
         <p class="error">永久删除「{{ item.name }}」及其文件？此操作无法撤销。</p>
         <small v-if="item.category === 'job'"
@@ -299,7 +330,7 @@ onMounted(() => run(refresh))
         >
         <div class="line">
           <button @click="confirm = false">取消</button
-          ><button class="error" :disabled="busy || locked" @click="manage('purge')">
+          ><button class="error" :disabled="busy || itemLocked" @click="manage('purge')">
             确认永久删除
           </button>
         </div>
@@ -308,17 +339,17 @@ onMounted(() => run(refresh))
         <button class="restore-item" @click="manage('restore')" :disabled="busy">
           <RotateCcw />恢复
         </button>
-        <button class="error" :disabled="busy || locked" @click="confirm = true">永久删除</button>
+        <button class="error" :disabled="busy || itemLocked" @click="confirm = true">永久删除</button>
       </div>
       <div v-else class="line">
         <button id="manage-edit" :disabled="busy" @click="editing = true"><Pencil />名称与备注</button>
         <button
-          v-if="!item.shared && !item.selected && !item.previous"
+          v-if="!item.shared"
           id="manage-trash-item"
-          :disabled="locked || busy"
-          @click="manage('trash')"
+          :disabled="busy || (locked && item.category !== 'model')"
+          @click="item.category === 'model' ? confirm = true : manage('trash')"
         >
-          <Trash2 />移入回收站
+          <Trash2 />{{ item.category === 'model' ? '删除模型' : '移入回收站' }}
         </button>
         <button
           class="on"
@@ -350,12 +381,14 @@ onMounted(() => run(refresh))
           训练策略
         </button>
         <button
-          v-if="item.category === 'model' && !item.selected"
-          :disabled="locked"
-          @click="emit('use', 'select', item.key)"
+          v-if="item.category === 'model'" id="manage-model-selection"
+          :disabled="modelBusy || busy"
+          @click="emit('use', item.selected ? 'unselect' : 'select', item.key)"
         >
-          选用模型
+          {{ item.selected ? '取消选用' : '选用模型' }}
         </button>
+        <ModelExport v-if="item.category === 'model'" :key="item.key"
+          :variant="variant" :model-key="item.key" :rpc="rpc" />
       </div>
       <div class="line" v-if="item.category === 'dataset' && !item.shard && !item.trash">
         第<input class="index" type="number" v-model.number="index" min="1" :max="item.games" />局
@@ -382,8 +415,11 @@ onMounted(() => run(refresh))
               <td>{{ r.warming_up ? "预热" : (r.steps ?? "—") }}</td>
               <td>{{ r.loss?.toFixed(4) ?? "—" }} / {{ r.valid_loss?.toFixed(4) ?? "—" }}</td>
               <td>
-                {{ r.arena ? [r.arena.wins, r.arena.draws, r.arena.losses].join("/") : "—"
-                }}<small v-if="r.arena?.truncated">截断 {{ r.arena.truncated }}</small>
+                <template v-if="r.arena">
+                  {{ [r.arena.wins, r.arena.draws, r.arena.losses].join("/") }}
+                  <small v-if="r.arena.truncated">截断 {{ r.arena.truncated }}</small>
+                </template>
+                <template v-else>{{ r.eval_skipped ? "跳过评测" : "—" }}</template>
               </td>
               <td>{{ r.checkpoints }}</td>
               <td>
@@ -416,6 +452,7 @@ onMounted(() => run(refresh))
 }
 .tools8,
 .line,
+.entry-row,
 .entry {
   display: flex;
   gap: 8px;
@@ -447,6 +484,9 @@ onMounted(() => run(refresh))
   color: white;
 }
 .manager .entry {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
   width: 100%;
   padding: 12px 14px;

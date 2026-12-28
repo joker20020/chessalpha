@@ -257,7 +257,7 @@ class Learning(unittest.TestCase):
             registry.select(home, first)
             self.assertFalse(registry.select(home, second, expected=registry.EMPTY))
             registry.select(home, second)
-            registry.select(home)
+            registry.select(home, first)
             self.assertEqual(registry.current(home)["selected"]["policy"], first)
             (registry.version_dir(home, second) / "model.onnx").write_bytes(b"broken")
             with self.assertRaises(ValueError):

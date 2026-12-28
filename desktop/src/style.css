@@ -7,7 +7,7 @@
     "Segoe UI",
     sans-serif;
   color: #213c36;
-  background: #f2f3ef;
+  background: #f0f5f4;
   --green: #166348;
   --muted: #687c75;
   --border: #dfe5df;
@@ -51,7 +51,7 @@ button:disabled {
 }
 button:focus-visible,
 select:focus-visible {
-  outline: 2px solid #d2994b;
+  outline: 2px solid #228878;
 }
 svg.lucide {
   width: 17px;
@@ -74,7 +74,7 @@ h3,
 }
 header {
   height: 70px;
-  color: #fcfcf4;
+  color: #f9fffe;
   background: #153c33;
   justify-content: space-between;
   padding: 0 4vw;
@@ -87,7 +87,7 @@ header {
 }
 .brand span {
   font: 34px "Segoe UI Symbol";
-  color: #edc481;
+  color: #a9e7d5;
   line-height: 1;
 }
 .tools {
@@ -102,14 +102,14 @@ header button {
 header button:hover:not(:disabled) {
   background: #ffffff19;
 }
-.gold,
-.gold:hover:not(:disabled) {
-  background: #efc886;
+.new-game,
+.new-game:hover:not(:disabled) {
+  background: #c0ecdf;
   color: #253c34;
   font-weight: 600;
 }
-.gold:hover:not(:disabled) {
-  background: #ffda9f;
+.new-game:hover:not(:disabled) {
+  background: #d8f6ed;
 }
 nav {
   flex-shrink: 0;
@@ -152,13 +152,13 @@ main {
 .board {
   position: relative;
   box-shadow:
-    0 9px 24px #48381b20,
-    0 3px 5px #4b331a2b;
+    0 9px 24px #103b3620,
+    0 3px 5px #11383329;
   border-radius: 14px;
   user-select: none;
 }
-.board.western {
-  width: min(100%, max(440px, calc(100dvh - 216px)));
+.arena.western {
+  --size: min(100%, max(440px, calc(100dvh - 216px)));
 }
 .board > svg {
   display: block;
@@ -167,20 +167,17 @@ main {
 .pick {
   cursor: pointer;
 }
-.pick:hover circle {
-  filter: brightness(1.045);
+.pick:hover > rect {
+  fill: #117d6114;
+  rx: 10px;
 }
 .stone,
 .river {
-  font:
-    bold 33px KaiTi,
-    STKaiti,
-    SimSun,
-    serif;
+  font: bold 35px KaiTi, STKaiti, "AR PL UKai CN", "Noto Serif CJK SC", serif;
 }
 .river {
-  font-weight: normal;
-  font-size: 34px;
+  font-size: 33px;
+  letter-spacing: 2px;
 }
 .player {
   gap: 10px;
@@ -201,15 +198,48 @@ main {
   height: 32px;
   display: grid;
   place-items: center;
-  background: #f7e4cd;
-  border: 1px solid #e7d2ba;
-  color: #9b4937;
+  background: #fcebec;
+  border: 1px solid #e7cfd1;
+  color: #a42c39;
   border-radius: 10px;
+}
+.western .avatar:not(.dark) {
+  background: white;
+  color: #1d4345;
+  border-color: #bdcecc;
+}
+.player.active .avatar {
+  box-shadow: 0 0 0 2px #f0f5f4, 0 0 0 4px #409d83;
+}
+.last-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 600 14px Consolas, monospace;
+  color: #155fae;
+  padding-left: 12px;
+  border-left: 1px solid #cbdad7;
+}
+.last-play small {
+  font: 12px "Microsoft YaHei UI", sans-serif;
+  color: #486364;
+  margin-right: 3px;
+}
+.last-play svg.lucide {
+  width: 15px;
+}
+@media (max-width: 875px) {
+  .last-play small {
+    display: none;
+  }
+  .player {
+    gap: 7px;
+  }
 }
 .avatar.dark {
   background: #254a40;
   border-color: #254a40;
-  color: #f5edcf;
+  color: #f3fbfa;
 }
 small,
 .sub,
@@ -435,7 +465,7 @@ h3 svg.lucide {
   z-index: 1;
 }
 .loading {
-  background: #f2f3ef;
+  background: #f0f5f4;
   top: 70px;
 }
 .modal {

@@ -23,6 +23,24 @@ class Management(unittest.TestCase):
             action, {"version": self.studio.version, "variant": "chess", **p}
         )
 
+    def test_source_desktop_shares_project_runs_with_cli(self):
+        project = self.root / "source"
+        with patch.object(league, "ROOT", project):
+            studio = Studio(self.root / "default.sqlite3", project_runs=True)
+            self.addCleanup(studio.close)
+            for variant in ("chess", "xiangqi"):
+                params = {"variant": variant, "kind": "rounds"}
+                studio.dispatch("training.presets", {
+                    **params, "op": "add", "name": "local", "data": {"fields": {}}
+                })
+                home = project / "runs/league" / variant
+                self.assertEqual(registry.read(home / "presets/rounds.json")["items"][0]["name"], "local")
+                uid = league.create(home, "generate", bootstrap=True)
+                jobs = studio.dispatch("training.inventory", params)
+                self.assertIn(uid, [item["key"] for item in jobs])
+            self.assertTrue((self.root / "default.sqlite3").is_file())
+            self.assertEqual(self.studio.trainer.root, self.root / "training")
+
     def test_installed_training_component(self):
         with patch.object(league, "ROOT", self.root), patch(
             "chessalpha.app.training.subprocess.Popen"
@@ -30,7 +48,11 @@ class Management(unittest.TestCase):
             (self.root / "manifest.json").write_text("{}")
             (self.root / "runtime").mkdir()
             (self.root / "runtime/python.exe").touch()
-            trainer = Trainer(self.path)
+            db = self.root / "AppData/chessalpha/games.sqlite3"
+            trainer = Trainer(db, project_runs=True)
+            runs = self.root / "runs/league"
+            self.assertEqual(trainer.root, runs)
+            self.assertEqual(Trainer(db).root, db.parent / "training")
             params = {"variant": "chess"}
             self.assertEqual(trainer.component, "missing")
             with self.assertRaisesRegex(ValueError, "安装训练组件"):
@@ -53,7 +75,14 @@ class Management(unittest.TestCase):
                 trainer.dispatch("start", {**params, "kind": "nnue", "options": {"device": "cuda"}})
             (folder / "flavor.txt").write_text("cuda")
             self.assertEqual(trainer.component, "cuda")
-            self.assertFalse((self.home / "jobs").exists() and list((self.home / "jobs").iterdir()))
+            self.assertFalse((runs / "chess/jobs").exists())
+            uid = league.create(runs / "chess", "generate", bootstrap=True)
+            trainer.dispatch("resume", {**params, "uid": uid})
+            command = launch.call_args.args[0]
+            self.assertEqual(command[0], str(folder / "python.exe"))
+            self.assertEqual(command[command.index("--root") + 1], str(runs))
+            self.assertEqual(trainer.folder, runs / "chess/jobs" / uid)
+            self.assertFalse((db.parent / "training").exists())
 
     def test_recycle_saved_game_excludes_training(self):
         self.call("new")
@@ -154,23 +183,64 @@ class Management(unittest.TestCase):
         league.create(self.home, "policy", replay=replay)
         with self.assertRaises(ValueError):
             self.call("training.manage", category="job", key=uid, op="trash")
-        for i, name in enumerate(("selected", "previous")):
-            key = "a" * 32 + "-" + str(i + 1)
-            registry.write(
-                registry.version_dir(self.home, key) / "version.json",
-                {"key": key, "id": key, "created": 1, "kind": "nnue", "metrics": {}},
-            )
-            current = registry.current(self.home)
-            current[name] = {"policy": None, "nnue": key}
-            registry.write(self.home / "current.json", current)
-            with self.assertRaises(ValueError):
-                self.call("training.manage", category="model", key=key, op="trash")
         self.assertTrue(any(t["key"] == uid for t in self.call("training.inventory")))
         for category in ("dataset", "job", "model"):
             with self.assertRaises(ValueError):
                 self.call(
                     "training.manage", category=category, op="purge", key="../../", confirm=True
                 )
+
+    def test_unselect_is_version_specific_and_ignores_legacy_rollback(self):
+        nnue, policy, old = (letter * 32 + "-1" for letter in "abc")
+        selected = {"policy": policy, "nnue": nnue}
+        registry.write(self.home / "current.json", {
+            "selected": selected, "previous": {"policy": None, "nnue": old},
+        })
+        folder = registry.version_dir(self.home, old)
+        registry.write(folder / "version.json", {
+            "key": old, "id": old, "created": 1, "kind": "nnue", "metrics": {},
+        })
+        with self.assertRaises(ValueError):
+            self.call("training.unselect", key=old)
+        self.assertEqual(registry.current(self.home)["selected"], selected)
+        self.call("training.manage", category="model", key=old, op="trash")
+        status = self.call("training.unselect", key=nnue)
+        self.assertEqual(status["selected"], {"policy": policy, "nnue": None})
+        self.assertNotIn("previous", status)
+        self.assertEqual(registry.read(self.home / "current.json"), {"selected": status["selected"]})
+        self.assertEqual(self.call("training.unselect", key=policy)["selected"], registry.EMPTY)
+        self.assertEqual(registry.EMPTY, {"policy": None, "nnue": None})
+
+    def test_model_trash_releases_only_confirmed_references(self):
+        key, policy = "a" * 32 + "-1", "b" * 32 + "-1"
+        folder = registry.version_dir(self.home, key)
+        registry.write(folder / "version.json", {
+            "key": key, "id": key, "created": 1, "kind": "nnue", "metrics": {},
+        })
+        selected = {"policy": policy, "nnue": key}
+        current = {"selected": selected}
+        registry.write(self.home / "current.json", current)
+        params = dict(category="model", key=key, op="trash", confirm=True)
+        for release in (None, False):
+            with self.assertRaises(ValueError):
+                self.call("training.manage", **params, release=release)
+        self.assertEqual(registry.current(self.home), current)
+        uid = league.create(self.home, "nnue")
+        params["release"] = True
+        detail = self.call("training.detail", category="model", key=key)
+        self.assertIn(uid[:8], detail["blocked"])
+        with self.assertRaisesRegex(ValueError, uid[:8]):
+            self.call("training.manage", **params)
+        self.assertEqual(registry.current(self.home), current)
+        registry.write(league.job_dir(self.home, uid) / "status.json", {"state": "done", "kind": "nnue"})
+        self.call("training.manage", **params)
+        self.assertEqual(registry.current(self.home), {
+            "selected": {"policy": policy, "nnue": None},
+        })
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(next(i for i in self.call("training.inventory") if i["key"] == key)["trash"])
+        self.call("training.manage", category="model", key=key, op="restore")
+        self.assertIsNone(registry.current(self.home)["selected"]["nnue"])
 
     def test_defaults(self):
         for kind in settings.ALL:

@@ -19,6 +19,7 @@ def exercise(t):
         t.js(f"{node}.dispatchEvent(new MouseEvent('click',{{bubbles:true}}))")
 
     def fill(selector, text, event="input"):
+        wait(f"!!document.querySelector({json.dumps(selector)})")
         t.js(f"""(() => {{
           const e = document.querySelector({json.dumps(selector)})
           e.value={json.dumps(text)}
@@ -34,6 +35,12 @@ def exercise(t):
         click('[data-square="' + m[:2] + '"]')
         click('[data-square="' + m[2:] + '"]')
 
+    def check_trace(m):
+        for role, square in (("from", m[:2]), ("to", m[2:4])):
+            wait(f"document.querySelector('.arena [data-last={role}]')?.dataset.square==='{square}'")
+        assert t.js("document.querySelector('.arena .last-play').dataset.move") == m
+        assert t.js("document.querySelectorAll('.arena .move-path').length") == 1
+
     def ready():
         try:
             wait("!!document.querySelector('main')")
@@ -48,6 +55,7 @@ def exercise(t):
     except InvokeError as err:
         assert "PERMISSION_DENIED" in str(err)
     assert t.js("document.querySelectorAll('[data-square]').length") == 90
+    assert not t.js("!!document.querySelector('.arena [data-last], .last-play')")
     if os.getenv("CHESSALPHA_XIANGQI_NNUE"):
         assert state()["model_id"].startswith("xiangqi-v1-")
         wait("document.querySelector('.analysis').textContent.includes('NNUE')")
@@ -79,17 +87,45 @@ def exercise(t):
     click("#flip")
     click("#flip")
     click("#settings")
+    fill("#engine", "ab", "change")
+    click("#search-advanced")
+    wait("!!document.querySelector('#search-tt_entries')")
+    assert not t.js("!!document.querySelector('#search-cpuct')")
+    click("#search-tt")
+    wait("!document.querySelector('#search-tt_entries')")
+    click("#search-reset")
+    fill("#engine", "hybrid", "change")
+    wait("!!document.querySelector('#search-verify_top')")
+    click("#search-root_verify")
+    wait("!document.querySelector('#search-verify_top')")
+    fill("#engine", "ab", "change")
+    assert t.js("document.querySelector('#search-lmr').checked")
+    fill("#search-nodes", "5000000")
+    fill("#engine", "auto", "change")
     fill("#limit", "900")
     click("#apply-settings")
     wait("!document.querySelector('.modal')")
     assert state()["config"]["time_ms"] == 900
+    if not os.getenv("CHESSALPHA_XIANGQI_POLICY"):
+        assert state()["config"]["nodes"] == 5000000
     move("b2e2")
     wait(
         "document.querySelectorAll('.move').length===2 && document.querySelector('main').dataset.running==='false'"
     )
     assert state()["turn"] == "w"
+    reply = state()["last_move"]
+    check_trace(reply)
+    assert t.js("!!document.querySelector('.arena .player:first-child .last-play')")
+    origin = t.js("document.querySelector('[data-last=from]').getAttribute('transform')")
+    click("#flip")
+    check_trace(reply)
+    wait("!!document.querySelector('.arena .player:last-child .last-play')")
+    assert t.js("document.querySelector('[data-last=from]').getAttribute('transform')") != origin
+    click("#flip")
     click("#undo")
     wait("document.querySelector('.move.current')?.textContent==='b2e2'")
+    check_trace("b2e2")
+    assert not t.js("!!document.querySelector('.arena .arrive')")
     click("#analyze")
     wait("!!document.querySelector('#stop')")
     click("#stop")
@@ -113,15 +149,18 @@ def exercise(t):
                 wait(f"document.querySelectorAll('.move').length==={i}")
             wait("document.querySelector('main').dataset.result==='0-1'")
         final = state()
+        check_trace(final["last_move"])
         click("#save")
         fill("#title", variant)
         click("#confirm-save")
         wait("!document.querySelector('.modal')")
         click("#first")
         wait("document.querySelector('#first').disabled")
+        assert not t.js("!!document.querySelector('.arena [data-last], .last-play')")
         click("#last")
         wait("document.querySelector('#last').disabled")
         assert state()["fen"] == final["fen"]
+        check_trace(final["last_move"])
         click("#library")
         if variant == "chess":
             wait("!!document.querySelector('#record-query')")
@@ -176,6 +215,9 @@ def exercise(t):
         assert state()["model_id"].startswith("chess-v1-")
     click("#settings")
     fill("#engine", "puct", "change")
+    click("#search-advanced")
+    wait("!!document.querySelector('#search-virtual_loss') && !document.querySelector('#search-tt')")
+    fill("#search-virtual_loss", "1.75")
     fill("#bootstrap", "true", "change")
     fill("#simulations", "32")
     click("#apply-settings")
@@ -184,6 +226,7 @@ def exercise(t):
     wait("document.querySelector('#tree-stats')?.textContent.includes('模拟 32')")
     assert state()["analysis"]["mode"] == "puct"
     assert state()["analysis"]["policy_id"] == "bootstrap"
+    assert state()["analysis"]["config"]["virtual_loss"] == 1.75
     assert t.js(
         "document.querySelector('nav').getBoundingClientRect().right<=document.querySelector('header .tools').getBoundingClientRect().left"
     )
@@ -202,17 +245,35 @@ def exercise(t):
     device = os.getenv("CHESSALPHA_TEST_DEVICE")
     if device == "missing":
         wait("!!document.querySelector('#train-install:not(:disabled)')")
-        assert t.js("document.querySelector('#train-start').disabled")
+        assert not t.js("!!document.querySelector('#train-start')")
+        wait("!!document.querySelector('#add-model:not(:disabled)')")
     else:
         wait("!!document.querySelector('#train-start:not(:disabled)')")
         assert t.js("!!document.querySelector('#model-file')")
+        source = t.js("document.querySelector('#train-source').value")
+        assert not t.js("!!document.querySelector('#dataset-drop')")
+        click("#add-dataset")
+        wait("!!document.querySelector('#dataset-drop') && !document.querySelector('#train-source')")
+        assert t.js("document.querySelector('#train-start').disabled")
+        fill("#import-limit", "128", "change")
+        click("#cancel-import")
+        wait("document.querySelector('#train-source')?.value===" + json.dumps(source))
+        click("#add-dataset")
         click("#task-rounds")
+        assert not t.js("!!document.querySelector('#dataset-drop')")
         click("#advanced")
+        wait("!!document.querySelector('#param-mirror')")
+        click("#train-skip-eval")
+        wait("!document.querySelector('#param-pairs') && !document.querySelector('#param-eval_verify')")
+        assert t.js("!!document.querySelector('#param-inference_gpu')")
+        click("#train-skip-eval")
+        wait("!!document.querySelector('#param-pairs')")
         fill("#param-model_channels", "16")
         fill("#param-model_blocks", "2")
         wait("document.querySelector('#network-summary')?.textContent.includes('16 通道 · 2 块')")
         click("#advanced")
         click("#task-nnue")
+        wait("!!document.querySelector('#train-source') && !document.querySelector('#dataset-drop')")
     if os.getenv("CHESSALPHA_TEST_TRAINING"):
 
         def finished():
@@ -305,6 +366,8 @@ def exercise(t):
         wait("document.querySelector('.manager .entry')?.textContent.includes('策略实验')")
         click("#manage-model")
         click(".manager .entry")
+        click(".export-model")
+        wait("document.querySelector('.export-path')?.textContent.includes('.onnx')")
         click("#manage-back")
         click("#return-training")
         click(".use-model")
@@ -312,6 +375,8 @@ def exercise(t):
         assert not state()["versions"]["chess"]["policy"]
         click("#task-nnue")
         # Send a real File through the webview's file input and the chunked IPC bridge.
+        click("#add-dataset")
+        wait("document.querySelector('#import-limit')?.value==='0'")
         pgn = '[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n'
         archive = Path(__file__).resolve().parents[1] / "runs/real/lichess.pgn"
         if archive.exists():
@@ -337,8 +402,9 @@ def exercise(t):
             raise AssertionError(t.js("document.querySelector('.lab .error').innerText"))
         finished()
         wait(
-            "document.querySelector('#train-source').selectedOptions[0].textContent.includes('实战测试')"
+            "document.querySelector('#train-source')?.selectedOptions[0].textContent.includes('实战测试')"
         )
+        assert not t.js("!!document.querySelector('#dataset-drop')")
         assert t.js(
             "document.querySelector('.lab').scrollWidth<=document.querySelector('.lab').clientWidth+2"
         )
@@ -353,6 +419,10 @@ def exercise(t):
             )
         click(".use-model")
         wait("document.querySelectorAll('.version span').length===2")
+        click(".version[data-kind=nnue] .export-model")
+        wait("document.querySelector('.export-path')?.textContent.includes('.nnue')")
+        copies = Path(os.environ["CHESSALPHA_DATA"]) / "exports/chess"
+        assert {p.suffix for p in copies.iterdir()} == {".nnue", ".onnx"}
         click(".modal .icon")
         click("#new")
         click("#confirm-new")
@@ -380,12 +450,75 @@ def exercise(t):
             and report["model_id"] == ids[selected["nnue"]]
         )
         assert report["mode"] == "hybrid"
+        click("#settings")
+        fill("#engine", "ab", "change")
+        wait("!!document.querySelector('#search-nnue')")
+        assert t.js("document.querySelector('#search-nnue').value") == selected["nnue"]
+        fill("#search-nnue", "classical", "change")
+        click("#apply-settings")
+        wait("!document.querySelector('.modal')")
+        assert state()["model_id"] == "classical-v1"
+        click("#settings")
+        wait("document.querySelector('#search-nnue').options.length>=2")
+        fill("#search-nnue", selected["nnue"], "change")
+        click("#apply-settings")
+        wait("!document.querySelector('.modal')")
+        assert state()["model_id"] == ids[selected["nnue"]]
+        click("#analyze")
+        wait("!!document.querySelector('#analyze') && !document.querySelector('#tree-stats')")
+        assert state()["analysis"]["model_id"] == ids[selected["nnue"]]
         click("#training")
-        click("#train-rollback")
+        assert not t.js("!!document.querySelector('#train-rollback')")
+        click(".version[data-kind='nnue'] .unselect-model")
         wait("document.querySelectorAll('.version span').length===1")
+        assert t.js("!!document.querySelector('.version[data-kind=policy] .unselect-model')")
         assert all(state()["versions"]["chess"].values())
+        click(".version[data-kind='nnue'] .use-model")
+        wait("document.querySelectorAll('.version span').length===2")
+        click("#data-manager")
+        click("#manage-model")
+        click(".delete-model")
+        wait("document.querySelector('#model-trash-confirm')?.textContent.includes('取消选用')")
+        click("#cancel-model-trash")
+        click("#manage-trash-item")
+        click("#confirm-model-trash")
+        wait("document.querySelectorAll('.manager .entry').length===1")
+        click("#manage-trash")
+        click(".manager .entry")
+        click(".restore-item")
+        wait("!document.querySelector('.manager .entry') && !document.querySelector('.restore-item')")
+        click("#manage-model")
+        wait("document.querySelectorAll('.manager .entry').length===2")
+        click(".manager .entry")
+        click("#manage-model-selection")
+        wait("document.querySelectorAll('.version span').length===2")
+        click("#data-manager")
+        click("#manage-model")
+        click(".manager .entry")
+        wait("document.querySelector('#manage-model-selection')?.textContent.includes('取消选用')")
+        click("#manage-model-selection")
+        wait("document.querySelectorAll('.version span').length===1")
+        assert t.js("!!document.querySelector('.version[data-kind=policy] .unselect-model')")
+        print("Model trash confirmation, selection release and restore OK", flush=True)
+        click("#task-nnue")
+        click("#add-dataset")
+        fill("#import-limit", "128", "change")
+        t.js("""(() => {
+            const d = new DataTransfer()
+            d.items.add(new File(['[Result "1-0"]\\n\\n1. e4 e5 2. Nf3 Nc6 1-0\\n'], '拖入测试.pgn'))
+            const event = new Event('drop', {bubbles:true, cancelable:true})
+            Object.defineProperty(event, 'dataTransfer', {value:d})
+            document.querySelector('#dataset-drop').dispatchEvent(event)
+        })()""")
+        t.wait(
+            lambda: t.js("document.querySelector('#train-source')?.selectedOptions[0].textContent.includes('拖入测试')"),
+            timeout=40,
+            description="drop and select imported games",
+        )
+        assert t.js("document.querySelector('.dataset').textContent.includes('128')")
+        print("Data selection, import range, file picker and drop OK", flush=True)
         print(
-            "Training worker, stop, resume, reload, policy/NNUE export, switch and rollback OK",
+            "Training worker, stop, resume, reload, policy/NNUE export, select and unselect OK",
             flush=True,
         )
     click(".modal .icon")

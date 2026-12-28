@@ -123,7 +123,6 @@ def inventory(home, active):
             kind=v["kind"],
             loss=v["metrics"].get("loss"),
             selected=key in catalog["selected"].values(),
-            previous=key in (catalog["previous"] or {}).values(),
         )
     return sorted(result, key=lambda r: r["created"], reverse=True)
 
@@ -132,6 +131,8 @@ def detail(home, category, key):
     folder = locate(home, category, key)
     data = read(folder / KINDS[category][1])
     total = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+    if category == "model":
+        return {"bytes": total, "data": data, "blocked": job_dependency(home, category, key)}
     if category != "job":
         return {"bytes": total, "data": data}
     config = read(folder / "config.json")
@@ -187,12 +188,7 @@ def preview(home, key, index):
     }
 
 
-def check_references(home, category, key):
-    current = registry.current(home)
-    if category == "model" and any(
-        key in (v or {}).values() for v in (current["selected"], current["previous"])
-    ):
-        raise ValueError("当前选用或回滚所需的模型不能移除")
+def job_dependency(home, category, key):
     for path, status in jobs(home):
         if status["state"] == "done":
             continue
@@ -213,7 +209,7 @@ def check_references(home, category, key):
             )
             or (category == "job" and (cfg.get("replay") or "").startswith(key + "-"))
         ):
-            raise ValueError(f"未完成任务 {uid[:8]} 仍依赖此项，请先完成或清理该任务")
+            return f"未完成任务 {uid[:8]} 仍依赖此项，请先完成或清理该任务"
 
 
 def managed_folder(home, category, key, folder):
@@ -249,7 +245,12 @@ def change(home, category, key, op, params):
             tag["trash"] = False
         elif op in ("trash", "purge"):
             target = managed_folder(home, category, key, folder)
-            check_references(home, category, key)
+            if reason := job_dependency(home, category, key):
+                raise ValueError(reason)
+            if category == "model" and key in registry.current(home)["selected"].values():
+                if op != "trash" or params.get("confirm") is not True or params.get("release") is not True:
+                    raise ValueError("模型仍被选用，请刷新后确认取消选用")
+                registry.unselect_locked(home, key)
             if category == "job":
                 with registry.exclusive(target):
                     pass

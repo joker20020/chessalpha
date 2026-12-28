@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ..bindings import Runtime
 from ..training import registry
-from . import matches
+from . import matches, search
 from .records import Records
 from .training import Trainer
 
@@ -20,9 +20,9 @@ def path(tree, cursor):
 
 
 class Studio:
-    def __init__(self, db, emit=lambda data: None):
+    def __init__(self, db, emit=lambda data: None, *, project_runs=False):
         self.lock = RLock()
-        self.trainer = Trainer(db)
+        self.trainer = Trainer(db, project_runs=project_runs)
         self.match = None
         self.default_models = {
             v: file
@@ -35,6 +35,7 @@ class Studio:
             if (file := os.getenv(f"CHESSALPHA_{v.upper()}_POLICY"))
         }
         self.versions = {}
+        self.classical_override = None
         self.runtime = None
         self.records = Records(db)
         self.emit = emit
@@ -52,32 +53,72 @@ class Studio:
             self.active = None
         self.progress = None
 
+    def _runtime_for(self, versions, classical=None):
+        # The old runtime stays alive while a cancelled search drains.
+        if self.runtime and classical == self.classical_override and all(
+            self.versions.get(v, registry.EMPTY) == s for v, s in versions.items()
+        ):
+            return self.runtime, self.policies
+        models = self.default_models.copy()
+        policies = self.default_policies.copy()
+        for v, selection in versions.items():
+            files = registry.models(registry.namespace(self.trainer.root, v), selection)
+            if "nnue" in files:
+                models[v] = files["nnue"]
+            if "policy" in files:
+                policies[v] = files["policy"]
+        if classical:
+            models.pop(classical, None)
+        runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4, batch_us=0)
+        return runtime, policies
+
+    def _switch_nnue(self, key):
+        snap = self.game.snapshot()
+        variant = snap["variant"]
+        if not isinstance(key, str) or not key:
+            raise ValueError("请选择局面评估方式")
+        if key == "external" and variant not in self.default_models:
+            raise ValueError("没有配置外部 NNUE")
+        version = None if key in ("external", "classical") else key
+        if version and not any(
+            m["kind"] == "nnue" and m["key"] == version
+            for m in matches.catalog(registry.namespace(self.trainer.root, variant))
+        ):
+            raise ValueError("此 NNUE 不可用，请重新选择")
+        selection = {**self.versions.get(variant, registry.EMPTY), "nnue": version}
+        versions = {**self.versions, variant: selection}
+        classical = variant if key == "classical" and variant in self.default_models else None
+        runtime, policies = self._runtime_for(versions, classical)
+        if runtime is self.runtime:
+            return
+        # Replay the current branch before switching. A FEN alone loses repetition history.
+        game = runtime.game(
+            variant, start=self.start, rules=snap["rules"],
+            moves=[self.tree[i]["move"] for i in path(self.tree, self.cursor)],
+        )
+        self._invalidate()
+        self.game.close()
+        self.game, self.runtime, self.policies = game, runtime, policies
+        self.versions, self.classical_override = versions, classical
+
     def _new(self, variant, start="startpos"):
-        # Runtime lifetime extends through any watcher still draining an old search.
-        home = registry.namespace(self.trainer.root, variant)
-        selected = registry.current(home)["selected"]
-        versions = {**self.versions, variant: selected}
-        runtime = self.runtime
-        if not runtime or self.versions.get(variant, registry.EMPTY) != selected:
-            models = self.default_models.copy()
-            policies = self.default_policies.copy()
-            for v, s in versions.items():
-                files = registry.models(registry.namespace(self.trainer.root, v), s)
-                if "nnue" in files:
-                    models[v] = files["nnue"]
-                if "policy" in files:
-                    policies[v] = files["policy"]
-            runtime = Runtime(threads=8, models=models, policies=policies, batch_size=4, batch_us=0)
+        # A model for either game may have been removed since this runtime was built.
+        versions = {
+            v: registry.current(registry.namespace(self.trainer.root, v))["selected"]
+            for v in self.versions.keys() | {variant}
+        }
+        runtime, policies = self._runtime_for(versions)
         game = runtime.game(variant, start=start)
-        if runtime is not self.runtime:
-            self.runtime, self.policies = runtime, policies
+        self.runtime, self.policies = runtime, policies
+        self.classical_override = None
         self.versions = versions
         self._invalidate()
         if self.game:
             self.game.close()
         self.game = game
         if self.config.get("mode") in (None, "auto"):
-            self.config.update(mode="auto", simulations=256, bootstrap=False)
+            self.config.update(mode="auto", bootstrap=False)
+            self.config.setdefault("simulations", 256)
         self.start = game.snapshot()["fen"]
         self.tree = [{"parent": None, "move": "", "analysis": None}]
         self.cursor = 0
@@ -175,6 +216,7 @@ class Studio:
         return dict(
             **self.game.snapshot(),
             policy_variants=list(self.policies),
+            external_nnue_variants=list(self.default_models),
             versions=self.versions,
             version=self.version,
             seq=self.seq,
@@ -189,22 +231,10 @@ class Studio:
             running=self.active is not None,
         )
 
-    def _configure(self, config):
-        if (
-            not isinstance(config, dict)
-            or not {"depth", "threads", "time_ms", "lmr"} <= config.keys()
-            or config.keys()
-            - {"depth", "threads", "time_ms", "lmr", "mode", "simulations", "bootstrap"}
-            or config.get("mode", "auto") not in ("auto", "ab", "hybrid", "puct")
-            or type(config.get("bootstrap", False)) is not bool
-            or type(config.get("simulations", 256)) is not int
-            or not 1 <= config.get("simulations", 256) <= 1000000
-            or type(config["lmr"]) is not bool
-        ):
-            raise ValueError("搜索参数无效")
-        for key, low, high in (("depth", 1, 32), ("time_ms", 1, 60000), ("threads", 1, 8)):
-            if type(config[key]) is not int or not low <= config[key] <= high:
-                raise ValueError("搜索参数超出范围")
+    def _configure(self, config, *, nnue=None):
+        search.validate(config)
+        if nnue is not None:
+            self._switch_nnue(nnue)
         self.config = dict(config)
 
     def _search(self, apply, config):
@@ -212,16 +242,7 @@ class Studio:
             raise ValueError("对局已结束")
         self._configure(config)
         self._invalidate()
-        options = dict(config)
-        variant = self.game.snapshot()["variant"]
-        if options.get("mode", "auto") == "auto":
-            options["bootstrap"] = False
-            options["mode"] = "hybrid" if variant in self.policies else "ab"
-        if options["mode"] == "ab":
-            options.pop("bootstrap", None)
-            options.pop("simulations", None)
-        elif not options.get("bootstrap") and variant not in self.policies:
-            raise ValueError("当前棋种没有策略模型，请加载模型或显式启用无权重引导")
+        options = search.options(config, self.game.snapshot()["variant"] in self.policies)
         job = self.game.search(request_id=uuid4().hex, **options)
         self.active = job
         self.progress = {**job.poll(), "config": self.config}
@@ -257,6 +278,8 @@ class Studio:
         with self.lock:
             if self.closed:
                 raise RuntimeError("session closed")
+            if action == "search.parameters":
+                return search.FIELDS
             if action == "match.models":
                 return matches.catalog(registry.namespace(self.trainer.root, params["variant"]))
             if action == "match.start":
@@ -305,7 +328,7 @@ class Studio:
             elif action == "configure":
                 if self.active:
                     raise ValueError("请先停止搜索")
-                self._configure(params["config"])
+                self._configure(params["config"], nnue=params.get("nnue"))
             elif action == "new":
                 self._new(params["variant"], params.get("start", "startpos"))
             elif action == "play":

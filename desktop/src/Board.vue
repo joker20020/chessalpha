@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, ref, useId, watch } from "vue"
+import ChessPiece from "./ChessPiece.vue"
 import type { Snapshot } from "./model"
 
 const props = defineProps<{
-  game: Pick<Snapshot, "variant" | "fen" | "legal_moves" | "last_move"> & { version?: number }
+  game: Pick<Snapshot, "variant" | "fen" | "legal_moves" | "last_move" | "ply" | "turn"> &
+    { version?: number; in_check?: boolean }
   flipped: boolean
   locked: boolean
 }>()
 const emit = defineEmits<{ play: [string] }>()
 const selected = ref("")
+const animate = ref(false)
 const promotions = ref<string[]>([])
+const id = useId()
 const xq = computed(() => props.game.variant === "xiangqi")
 const names: Record<string, string> = {
   K: "帅",
@@ -29,12 +33,19 @@ const names: Record<string, string> = {
 }
 const glyphs: Record<string, string> = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" }
 watch(
-  () => [props.game.version, props.flipped],
+  [() => props.game.version, () => props.flipped],
   () => {
     selected.value = ""
     promotions.value = []
   },
 )
+watch(() => props.game, (now, before) => {
+  if (now.fen === before.fen && now.last_move === before.last_move) return
+  // A rewind or a jump in the move list should not replay an unrelated move.
+  animate.value = now.variant === before.variant && now.ply === before.ply + 1 &&
+    before.legal_moves.includes(now.last_move)
+})
+watch(() => props.flipped, () => { animate.value = false })
 const squares = computed(() => {
   const width = xq.value ? 9 : 8,
     height = xq.value ? 10 : 8,
@@ -62,7 +73,30 @@ const targets = computed(() =>
     ? []
     : props.game.legal_moves.filter((m) => m.startsWith(selected.value)).map((m) => m.slice(2, 4)),
 )
-const last = computed(() => [props.game.last_move.slice(0, 2), props.game.last_move.slice(2, 4)])
+const trace = computed(() => {
+  const move = props.game.last_move
+  if (!move) return
+  const from = squares.value.find((s) => s.name === move.slice(0, 2))
+  const to = squares.value.find((s) => s.name === move.slice(2, 4))
+  if (!from || !to) return
+  const dx = to.x - from.x, dy = to.y - from.y
+  return {
+    from, to,
+    angle: Math.atan2(dy, dx) * 180 / Math.PI,
+    length: Math.hypot(dx, dy) - (xq.value ? 34 : 36),
+    offset: { "--dx": -dx + "px", "--dy": -dy + "px" },
+  }
+})
+const pieces = computed(() => {
+  const to = trace.value?.to
+  const others = squares.value.filter((s) => s.piece && s !== to)
+  if (to?.piece) others.push(to)
+  return others
+})
+const checkedKing = computed(() =>
+  props.game.in_check ? (props.game.turn === "w" ? "K" : "k") : null,
+)
+const movable = computed(() => new Set(props.game.legal_moves.map((move) => move.slice(0, 2))))
 const marks = [
   [1, 2],
   [7, 2],
@@ -81,8 +115,7 @@ function click(name: string) {
     else emit("play", moves[0]!)
     selected.value = ""
   } else
-    selected.value =
-      props.game.legal_moves.some((m) => m.startsWith(name)) && name !== selected.value ? name : ""
+    selected.value = movable.value.has(name) && name !== selected.value ? name : ""
 }
 </script>
 
@@ -94,32 +127,28 @@ function click(name: string) {
       :aria-label="xq ? '中国象棋棋盘' : '国际象棋棋盘'"
     >
       <defs>
-        <linearGradient id="wood" x1="0" y1="0" x2=".9" y2="1">
-          <stop stop-color="#f1cf97" />
-          <stop offset=".56" stop-color="#e9bd7e" />
-          <stop offset="1" stop-color="#daaa6c" />
+        <linearGradient :id="id + '-jade'" x1="0" y1="0" x2=".75" y2="1">
+          <stop stop-color="#eaf4f1" />
+          <stop offset=".48" stop-color="#d8eae6" />
+          <stop offset="1" stop-color="#c1ddd6" />
         </linearGradient>
-        <radialGradient id="disk" cx=".33" cy=".2" r=".9">
-          <stop stop-color="#fff0c9" />
-          <stop offset=".84" stop-color="#f6d398" />
-          <stop offset="1" stop-color="#d49e59" />
+        <radialGradient :id="id + '-disk'" cx=".38" cy=".28" r=".78">
+          <stop stop-color="#fff" />
+          <stop offset=".76" stop-color="#fafcfb" />
+          <stop offset="1" stop-color="#d1e0dd" />
         </radialGradient>
-        <pattern id="grain" width="140" height="53" patternUnits="userSpaceOnUse">
-          <path
-            v-for="i in 13"
-            :key="i"
-            :d="'M0 ' + i * 4 + ' q 35 ' + ((i % 5) - 2) + ' 70 0 t 70 0'"
-            fill="none"
-            stroke="#995d26"
-            :opacity="(i % 3) * 0.045"
-          />
-        </pattern>
       </defs>
       <g v-if="xq">
-        <rect width="620" height="684" rx="13" fill="url(#wood)" />
-        <rect width="620" height="684" rx="13" fill="url(#grain)" />
-        <g stroke="#85532e" fill="none" stroke-width="1.6">
-          <rect x="48" y="48" width="524" height="588" stroke-width="3" />
+        <rect width="620" height="684" rx="15" fill="#1e4944" />
+        <rect x="22" y="22" width="576" height="640" rx="5" :fill="'url(#' + id + '-jade)'" />
+        <rect x="19" y="19" width="582" height="646" rx="7" stroke="#8cb4a9" fill="none" />
+        <g transform="translate(54 310)" fill="#578f88">
+          <path opacity=".12" d="M0 44L30 24L49 31L77 19L119 43L148 39L193 48L223 26L235 30L263 9L307 38L345 27L402 43L437 34L475 17L512 40V64H0Z" />
+          <path opacity=".16" d="M0 30L28 40L48 38L92 53L147 49L178 57L227 45L250 48L279 32L302 42L320 40L372 56L448 46L464 49L512 29V64H0Z" />
+          <path opacity=".2" d="M0 45Q36 42 83 61L178 64L326 52L347 56L390 61L512 47V64H0Z" />
+        </g>
+        <g stroke="#608a80" fill="none" stroke-width="1.5">
+          <rect x="48" y="48" width="524" height="588" stroke="#3b6d63" stroke-width="2.5" />
           <path v-for="i in 10" :key="i" :d="'M54 ' + (54 + 64 * (i - 1)) + 'h512'" />
           <path v-for="i in 9" :key="'v' + i" :d="'M' + (54 + 64 * (i - 1)) + ' 54v256m0 64v256'" />
           <path
@@ -134,7 +163,7 @@ function click(name: string) {
             <path v-if="x < 8" d="M5 -14V-5H14M5 14V5H14" />
           </g>
         </g>
-        <g fill="#8a552d" class="river" text-anchor="middle">
+        <g fill="#36695f" class="river" text-anchor="middle">
           <text x="182" y="354">楚　河</text>
           <text x="438" y="354">漢　界</text>
         </g>
@@ -145,73 +174,74 @@ function click(name: string) {
           y="676"
           font-size="13"
           text-anchor="middle"
-          fill="#744729"
+          fill="#d6ebe5"
         >
           {{ String.fromCharCode(flipped ? 106 - i : 96 + i) }}
         </text>
-        <text v-for="i in 10" :key="'r' + i" x="10" :y="59 + 64 * (i - 1)" font-size="13" fill="#744729">
+        <text v-for="i in 10" :key="'r' + i" x="6" :y="59 + 64 * (i - 1)" font-size="13" fill="#d6ebe5">
           {{ flipped ? i - 1 : 10 - i }}
         </text>
       </g>
       <g v-else>
-        <rect width="644" height="644" rx="12" fill="#244b41" />
-        <g v-for="c in squares" :key="c.name" fill="#f3eddd" font-size="13">
+        <rect width="644" height="644" rx="12" fill="#1e4944" />
+        <g v-for="c in squares" :key="c.name" fill="#e3f1ee" font-size="13">
           <rect
             :x="c.x - 38"
             :y="c.y - 38"
             width="76"
             height="76"
-            :fill="c.light ? '#ede5cf' : '#78a18a'"
+            :fill="c.light ? '#e6f0ee' : '#7da69e'"
           />
           <text v-if="c.x === 56" x="5" :y="c.y + 4">{{ c.name[1] }}</text>
           <text v-if="c.y === 588" :x="c.x - 4" y="640">{{ c.name[0] }}</text>
+        </g>
+      </g>
+      <g v-if="trace" class="move-path" :class="{ quiet: selected }" pointer-events="none"
+        :transform="'translate(' + trace.from.x + ' ' + trace.from.y + ') rotate(' + trace.angle + ')'">
+        <circle r="13" fill="#e6f4ff" stroke="white" stroke-width="6" />
+        <circle r="13" fill="none" stroke="currentColor" stroke-width="3.5" />
+        <path :d="'M14 0H' + (trace.length - 6)" stroke="#fff" stroke-width="6" />
+        <path :d="'M14 0H' + (trace.length - 6)" stroke="currentColor" stroke-width="3.5" />
+        <path :transform="'translate(' + trace.length + ' 0)'" d="M2 0L-10 -7V7Z"
+          fill="currentColor" stroke="#fff" stroke-width="2.8" paint-order="stroke" stroke-linejoin="round" />
+      </g>
+      <g v-for="s in pieces" :key="s.name + s.piece"
+        :transform="'translate(' + s.x + ' ' + s.y + ')'" pointer-events="none">
+        <g :class="{ arrive: animate && s === trace?.to, lifted: s.name === selected }"
+          :style="s === trace?.to ? trace.offset : undefined">
+          <circle v-if="s.piece === checkedKing" r="32" fill="#ffccce" stroke="#cd3242" stroke-width="4" />
+          <g v-if="xq" :color="s.white ? '#bd3540' : '#1c373e'">
+            <circle cy="3.5" r="28.5" fill="#123f3b" opacity=".18" />
+            <circle cy="2" r="27.5" fill="#9bb8b1" stroke="#597d75" />
+            <circle cy="-1" r="27" :fill="'url(#' + id + '-disk)'" stroke="#fff" />
+            <circle cy="-1" r="23.7" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <text text-anchor="middle" y="10.5" fill="currentColor" class="stone">{{ names[s.piece] }}</text>
+          </g>
+          <ChessPiece v-else :piece="s.piece.toLowerCase()" :white="s.white" />
         </g>
       </g>
       <g
         v-for="s in squares"
         :key="s.name"
         :data-square="s.name"
+        :data-last="s === trace?.from ? 'from' : s === trace?.to ? 'to' : undefined"
         :transform="'translate(' + s.x + ' ' + s.y + ')'"
-        :class="{ pick: !locked && (s.piece || targets.includes(s.name)) }"
-        :aria-label="s.name + ' ' + s.piece"
+        :class="{ pick: !locked && (movable.has(s.name) || targets.includes(s.name)) }"
+        :aria-label="s.name + ' ' + (xq ? names[s.piece] ?? '' : s.piece) +
+          (s === trace?.from ? ' 上一步起点' : s === trace?.to ? ' 上一步落点' : '')"
         @click="click(s.name)"
       >
-        <rect
-          :x="xq ? -32 : -38"
-          :y="xq ? -32 : -38"
-          :width="xq ? 64 : 76"
-          :height="xq ? 64 : 76"
-          :fill="selected === s.name ? '#e2ae28aa' : last.includes(s.name) ? '#ffe65388' : 'transparent'"
-          :rx="xq ? 7 : 0"
-        />
-        <g v-if="s.piece && xq" :color="s.white ? '#ac3225' : '#233a38'">
-          <circle cy="3" r="28" fill="#774220" />
-          <circle cy="1" r="27.8" fill="#c78f4c" stroke="#885c34" />
-          <circle cy="-1" r="27" fill="url(#disk)" stroke="#ffe4ac" />
-          <circle cy="-1" r="23.8" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <text text-anchor="middle" y="10" fill="currentColor" class="stone">{{ names[s.piece] }}</text>
+        <rect :x="xq ? -32 : -38" :y="xq ? -32 : -38"
+          :width="xq ? 64 : 76" :height="xq ? 64 : 76" fill="transparent" />
+        <g v-if="s === trace?.to" class="landing" :transform="xq ? undefined : 'scale(1.12)'">
+          <path v-for="angle in [0,90,180,270]" :key="angle" :transform="'rotate(' + angle + ')'"
+            d="M-29 -17V-24Q-29 -29 -24 -29H-17" fill="none" stroke-linecap="round" />
         </g>
-        <text
-          v-else-if="s.piece"
-          text-anchor="middle"
-          y="21"
-          font-family="Segoe UI Symbol, DejaVu Sans"
-          font-size="63"
-          :fill="s.white ? '#fffaf0' : '#183733'"
-          stroke="#173631"
-          :stroke-width="s.white ? 1.5 : 0.45"
-        >
-          {{ glyphs[s.piece.toLowerCase()] }}
-        </text>
-        <circle
-          v-if="targets.includes(s.name)"
-          :r="s.piece ? 30 : 9"
-          :fill="s.piece ? 'none' : '#17634b'"
-          stroke="#17634b"
-          stroke-width="3"
-          opacity=".8"
-        />
-        <circle v-if="selected === s.name" r="31" fill="none" stroke="#125744" stroke-width="3" />
+        <circle v-if="targets.includes(s.name) && !s.piece"
+          r="8.5" fill="#047a58" stroke="#f6fffc" stroke-width="2.5" />
+        <circle v-if="selected === s.name || (targets.includes(s.name) && s.piece)"
+          :r="xq ? 30 : 32" fill="none" :stroke="selected === s.name ? '#008258' : '#cc3446'"
+          stroke-width="4" />
       </g>
     </svg>
     <div v-if="promotions.length" class="promotion">
@@ -221,3 +251,29 @@ function click(name: string) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.move-path,
+.landing {
+  color: #176aca;
+}
+.move-path.quiet {
+  opacity: .6;
+}
+.landing {
+  stroke: currentColor;
+  stroke-width: 4.5;
+}
+.lifted {
+  transform: translateY(-2px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .arrive {
+    animation: play-move 190ms cubic-bezier(.23,.7,.28,1);
+  }
+}
+@keyframes play-move {
+  from { transform: translate(var(--dx), var(--dy)); }
+  to { transform: translate(0, 0); }
+}
+</style>

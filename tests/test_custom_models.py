@@ -4,6 +4,7 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from chessalpha.app.studio import Studio
 from chessalpha.bindings import ModelError
@@ -39,6 +40,49 @@ class CustomModels(unittest.TestCase):
         self.assertFalse(self.call("status")["versions"])
         self.assertEqual(self.call("status")["selected"], registry.EMPTY)
 
+    def test_without_trainer_only_inference_files_can_be_uploaded(self):
+        self.studio.trainer.installed = True
+        with patch.object(league, "ROOT", self.root):
+            self.assertEqual(self.call("status")["component"], "missing")
+            for name in ("games.pgn", "data.cashard", "fake.onnx.json"):
+                with self.assertRaisesRegex(ValueError, "训练组件"):
+                    self.call("begin", name=name, size=7)
+            with self.assertRaises(ModelError):
+                self.upload("broken.onnx", b"invalid")
+            self.assertIsNone(self.studio.trainer.upload)
+            self.assertEqual(self.call("status")["versions"], [])
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_inference_export_and_reimport_without_trainer(self):
+        from chessalpha.training import nnue
+
+        model = self.root / "original.nnue"
+        identity = nnue.export(nnue.NNUE("xiangqi"), model)["model_id"]
+        key = self.upload(model.name, model.read_bytes())
+        self.studio.trainer.installed = True
+        with patch.object(league, "ROOT", self.root):
+            result = self.call("export", key=key, path=str(self.root / "ignored"))
+            output = Path(result["path"])
+            self.assertEqual(output.parent, self.root / "exports/xiangqi")
+            self.assertEqual(output.suffix, ".nnue")
+            self.assertEqual(registry.digest(output), registry.digest(model))
+            self.assertEqual(self.call("export", key=key), result)
+            self.assertFalse((self.root / "ignored").exists())
+            new = self.upload(output.name, output.read_bytes())
+            self.assertEqual(self.call("status")["selected"], registry.EMPTY)
+            self.call("select", key=new)
+            self.studio.dispatch("new", {"version": self.studio.version, "variant": "xiangqi"})
+            self.assertEqual(self.studio.game.evaluate()["model_id"], identity)
+            self.call("manage", category="model", key=key, op="trash")
+            with self.assertRaisesRegex(ValueError, "恢复"):
+                self.call("export", key=key)
+            with self.assertRaises(ValueError):
+                self.call("export", key="../../")
+            (registry.version_dir(self.home, new) / "model.nnue").write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "校验"):
+                self.call("export", key=new)
+            self.assertEqual(list(output.parent.iterdir()), [output])
+
     @unittest.skipUnless(HAS_TRAIN, "training group required")
     def test_external_network_can_play_and_generate_but_has_no_optimizer_weights(self):
         import torch
@@ -73,7 +117,7 @@ class CustomModels(unittest.TestCase):
         # Without candidate following, round two would try to resume the external baseline.
         with self.assertRaisesRegex(ValueError, "ONNX"):
             league.create(self.home, "rounds", candidate=student, follow_candidate=False)
-        self.assertEqual(self.call("rollback")["selected"], registry.EMPTY)
+        self.assertEqual(self.call("unselect", key=key)["selected"], registry.EMPTY)
         (registry.version_dir(self.home, key) / "model.onnx").write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             self.call("select", key=key)
@@ -93,6 +137,57 @@ class CustomModels(unittest.TestCase):
         self.assertEqual(self.studio.game.evaluate()["model_id"], expected)
 
     @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_live_nnue_switch_preserves_history_and_uses_optimized_ab(self):
+        from chessalpha.training import nnue
+
+        def act(action, **params):
+            return self.studio.dispatch(action, {"version": self.studio.version, **params})
+
+        for variant, move in (("xiangqi", "h2e2"), ("chess", "e2e4")):
+            model = self.root / (variant + ".nnue")
+            identity = nnue.export(nnue.NNUE(variant), model)["model_id"]
+            home = self.home.parent / variant
+            key = registry.import_model(home, model)
+            act("new", variant=variant)
+            before = act("play", move=move)
+            cfg = {**before["config"], "mode": "ab", "depth": 3, "time_ms": 3000}
+            after = act("configure", config=cfg, nnue=key)
+            self.assertEqual(after["model_id"], identity)
+            for field in ("fen", "tree", "cursor", "hash", "last_move"):
+                self.assertEqual(before[field], after[field])
+            self.assertEqual(registry.current(home)["selected"], registry.EMPTY)
+            with self.assertRaises(ValueError):
+                act("configure", config={**cfg, "depth": 5}, nnue="../bad")
+            self.assertEqual(act("snapshot")["config"], cfg)
+            act("search", config=cfg, apply=True)
+            for thread in list(self.studio.watchers):
+                thread.join(6)
+            self.assertEqual(act("snapshot")["ply"], 2)
+            restored = act("undo")
+            self.assertEqual(restored["analysis"]["model_id"], identity)
+            self.assertGreater(restored["analysis"]["qnodes"], 0)
+            self.assertTrue(restored["analysis"]["config"]["lmr"])
+            self.assertEqual(act("configure", config=cfg, nnue="classical")["model_id"], "classical-v1")
+            self.assertEqual(act("snapshot")["fen"], before["fen"])
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_purging_loaded_model_keeps_game_until_next_start(self):
+        from chessalpha.training.nnue import NNUE, export
+
+        path = self.root / "model.nnue"
+        expected = export(NNUE("xiangqi"), path)["model_id"]
+        key = self.upload(path.name, path.read_bytes())
+        self.call("select", key=key)
+        self.studio.dispatch("new", {"version": self.studio.version, "variant": "xiangqi"})
+        self.call("manage", category="model", key=key, op="trash", confirm=True, release=True)
+        self.call("manage", category="model", key=key, op="purge", confirm=True)
+        self.assertEqual(self.studio.game.evaluate()["model_id"], expected)
+        self.studio.dispatch("new", {"version": self.studio.version, "variant": "chess"})
+        self.assertIsNone(self.studio.versions["xiangqi"]["nnue"])
+        self.studio.dispatch("new", {"version": self.studio.version, "variant": "xiangqi"})
+        self.assertNotEqual(self.studio.game.evaluate()["model_id"], expected)
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
     def test_custom_shape_survives_rounds_and_weight_reload(self):
         import torch
         from chessalpha.training import policy
@@ -108,6 +203,10 @@ class CustomModels(unittest.TestCase):
         self.assertEqual(result["state"], "done")
         key = result["candidate"]
         info = registry.verify(self.home, key, "policy")
+        output = Path(self.call("export", key=key)["path"])
+        self.assertEqual(output.suffix, ".onnx")
+        self.assertEqual(list(output.parent.iterdir()), [output])
+        self.assertEqual(registry.digest(output), info["sha256"]["model.onnx"])
         self.assertEqual(info["architecture"], shape)
         self.assertEqual(info["parent"]["policy"], uid + "-1")
         path = registry.version_dir(self.home, key) / "weights.pt"

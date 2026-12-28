@@ -9,8 +9,10 @@ import {
   Database,
   SlidersHorizontal,
   ArrowRight,
+  ChevronLeft,
 } from "lucide-vue-next"
 import DataManager from "./DataManager.vue"
+import ModelExport from "./ModelExport.vue"
 import Presets from "./Presets.vue"
 import type { Variant } from "./model"
 
@@ -69,6 +71,7 @@ type Job = {
   warming_up?: boolean
   lr?: number
   promoted?: boolean
+  eval_skipped?: boolean
   arena?: { wins: number; draws: number; losses: number; truncated: number; ci: number[] }
 }
 type Status = {
@@ -80,8 +83,7 @@ type Status = {
   stopping: boolean
   versions: Model[]
   replay?: string
-  previous?: object
-  selected: Record<string, string>
+  selected: Record<string, string | null>
   datasets: Data[]
 }
 const props = defineProps<{
@@ -97,7 +99,7 @@ const help = {
   nnue: "推荐入门。用棋谱训练 NNUE，让引擎判断哪一方占优。",
   policy: "学习下一步走法和胜负。实战棋谱模仿棋手，自博弈数据学习搜索的访问比例。",
   generate: "让 AI 自己下棋，保存对局与搜索分布。完成后可选择「策略与价值」训练。",
-  rounds: "每轮依次下棋、训练策略网络、校验导出并交换先后手评测。无需准备棋谱。",
+  rounds: "每轮依次下棋、训练策略网络并校验导出的模型。可选择是否进行配对评测。",
 }
 const phases: Record<string, string> = {
   warmup: "回放预热",
@@ -125,9 +127,12 @@ const source = ref(""),
   upload = ref<number | null>(null),
   file = ref<HTMLInputElement>()
 const modelFile = ref<HTMLInputElement>()
+const importOpen = ref(false)
 const importLimit = ref(0)
+const dragging = ref(false)
+const fileError = ref("")
 const generating = computed(() => ["generate", "rounds"].includes(kind.value))
-const evaluating = computed(() => ["rounds", "policy"].includes(kind.value))
+const trainsPolicy = computed(() => ["rounds", "policy"].includes(kind.value))
 const percent = (n?: number) => (n == null ? "—" : (n * 100).toFixed(1) + "%")
 const datasets = computed(
   () => info.value?.datasets.filter((d) => kind.value !== "policy" || !d.shard) ?? [],
@@ -154,11 +159,11 @@ const fields = computed(() => forms.value[formKey.value] ?? {})
 const initialPolicy = computed(() =>
   info.value?.versions.find((m) => m.key === (candidate.value || info.value?.selected.policy)),
 )
-const inherit = computed(() => evaluating.value && !!initialPolicy.value && !fields.value.fresh_policy)
+const inherit = computed(() => trainsPolicy.value && !!initialPolicy.value && !fields.value.fresh_policy)
 const network = computed(() =>
   inherit.value ? initialPolicy.value?.architecture ?? schema.value?.defaults.policy : fields.value,
 )
-const updates = computed(() => (evaluating.value ? Number(fields.value.updates_per_round) : 0))
+const updates = computed(() => (trainsPolicy.value ? Number(fields.value.updates_per_round) : 0))
 const starts = ref<Record<string, string>>({})
 const notes: Record<string, string> = {
   策略网络结构:
@@ -170,7 +175,7 @@ const notes: Record<string, string> = {
     "更新间隔与遍数间隔任一满足就保存。正常结束和训练中手动停止时也会保存。保留总数覆盖本任务所有轮次，含最新一次。",
   "NNUE 标注": "只用胜负需有已知结果。教师深度大于 0 时可混合搜索评估与胜负标签。",
   并行与批推理:
-    "并发局数 × 每树线程不能超过搜索线程总数。批推理只用于有策略网络的搜索，自动上限为 8。评测还会按评测线程数限制组批。",
+    "并发局数 × 每树线程不能超过搜索线程总数。推理 GPU 独立于训练设备，填 -1 使用 CPU，填 0 使用第一张可见显卡。需要 CUDA 版 ONNX Runtime。无权重时不做网络推理，评测组批上限受评测线程数限制。",
   "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。",
   "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
   "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
@@ -181,6 +186,13 @@ const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-a
 const manager = ref(!!props.history),
   replayKey = ref("")
 watch(manager, (value) => emit("view", value))
+watch([kind, variant, manager], () => { importOpen.value = false })
+function showImport() {
+  importLimit.value = 0
+  fileError.value = ""
+  dragging.value = false
+  importOpen.value = true
+}
 function switchHistory(v: Variant) {
   variant.value = v
   change()
@@ -203,6 +215,7 @@ const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
+      !(fields.value.skip_eval && ["评测与晋级", "D 根节点复核"].includes(spec.group)) &&
       !(inherit.value && spec.group === "策略网络结构" && key !== "fresh_policy") &&
       !(
         kind.value === "nnue" &&
@@ -246,7 +259,7 @@ const problem = computed(() => {
     if (+f.warmup_samples > Math.min(max, +f.replay_capacity || max))
       return "回放预热数量超过回放容量或计划能生成的最多局面数。"
   }
-  if (evaluating.value && !f.policy_weight && !f.value_weight) return "策略和价值损失权重不能同时为零。"
+  if (trainsPolicy.value && !f.policy_weight && !f.value_weight) return "策略和价值损失权重不能同时为零。"
   return ""
 })
 watch(
@@ -270,10 +283,10 @@ async function loadParameters() {
     error.value = String(e)
   }
 }
-const locked = computed(
-  () => pending.value || info.value?.busy || info.value?.installing ||
-    info.value?.component === "missing" || upload.value != null,
-)
+const modelOnly = computed(() => info.value?.component === "missing")
+const modelBusy = computed(() => !info.value || pending.value || info.value.busy ||
+  info.value.installing || upload.value != null)
+const locked = computed(() => modelOnly.value || modelBusy.value)
 const ready = computed(() =>
   generating.value
     ? !!(fields.value.bootstrap || candidate.value || info.value?.selected.policy)
@@ -296,7 +309,7 @@ function explain(reason: string) {
     .replace("ambiguous move", "走法不唯一")
     .replace("illegal move", "非法走法")
     .replace("result conflicts with position", "结果与终局不符")
-    .replace("empty source", "本地棋谱库还没有该棋种的可用对局，请先保存一盘棋或添加数据集。")
+    .replace("empty source", "本地棋谱库还没有该棋种的可用对局，请先保存一盘棋或导入新数据。")
     .replace("CUDA unavailable", "CUDA 不可用，请将设备改为「自动选择」或 CPU。")
     .replace(
       "No module named 'torch'",
@@ -311,6 +324,7 @@ function recommend() {
   source.value =
     sample?.id ??
     datasets.value.find((d) => d.games <= 1000)?.id ??
+    datasets.value[0]?.id ??
     (kind.value === "nnue" ? "false" : "")
 }
 watch(kind, () => {
@@ -338,6 +352,7 @@ async function request(action = "status", args: object = {}) {
       (initial || waiting === data.job.uid)
     ) {
       source.value = data.job.uid
+      importOpen.value = false
       waiting = ""
       if (data.datasets.find((d) => d.id === source.value)?.shard) kind.value = "nnue"
     }
@@ -373,8 +388,8 @@ function resumeJob(uid: string) {
 }
 async function fromLibrary(action: string, key: string) {
   manager.value = false
-  if (action === "select") {
-    await request("select", { key })
+  if (action === "select" || action === "unselect") {
+    await request(action, { key })
     return
   }
   kind.value = action === "nnue" ? "nnue" : "policy"
@@ -411,6 +426,7 @@ async function reuse(type: string, options: Record<string, unknown>) {
   error.value = ""
 }
 function start() {
+  if (importOpen.value) return
   const dataset = generating.value ? null : (selected.value?.id ?? null)
   request("start", {
     kind: kind.value,
@@ -430,12 +446,30 @@ function start() {
       replay: kind.value === "policy" && source.value === "history" ? replayKey.value : null,
       device: device.value,
       candidate: kind.value === "nnue" ? null : candidate.value || null,
-      amp: evaluating.value && device.value !== "cpu" && !!fields.value.amp,
+      amp: trainsPolicy.value && device.value !== "cpu" && !!fields.value.amp,
     },
   })
 }
-async function add(f?: File) {
-  if (!f || locked.value) return
+function importFiles(files?: FileList | null) {
+  dragging.value = false
+  if (!files?.length || locked.value) return
+  if (files.length !== 1) {
+    fileError.value = "请一次导入一个文件。"
+    return
+  }
+  if (/\.(onnx|nnue)$/i.test(files[0].name)) {
+    fileError.value = "这是模型文件，请在「选用模型」中点击「导入模型」。"
+    return
+  }
+  fileError.value = ""
+  add(files[0], true)
+}
+async function add(f?: File, dataset = false) {
+  if (!f || (dataset ? locked.value : modelBusy.value)) return
+  if (!dataset && !/\.(onnx|nnue)$/i.test(f.name)) {
+    error.value = "请选择 ONNX 或 NNUE 模型文件。"
+    return
+  }
   seq++
   upload.value = 0
   error.value = ""
@@ -454,11 +488,14 @@ async function add(f?: File) {
       upload.value = Math.round((100 * offset) / f.size)
     }
     if (alive) {
-      const result = await call<{ uid?: string }>("finish", { token, limit: importLimit.value })
+      const limit = dataset && !/\.cashard$/i.test(f.name) ? importLimit.value : 0
+      const result = await call<{ uid?: string; key?: string }>("finish", { token, limit })
       waiting = result.uid ?? ""
+      if (result.key) manager.value = false
     }
   } catch (e) {
-    error.value = String(e)
+    if (dataset) fileError.value = String(e)
+    else error.value = String(e)
   } finally {
     upload.value = null
     if (file.value) file.value.value = ""
@@ -478,12 +515,24 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <input
+    ref="modelFile"
+    hidden
+    type="file"
+    id="model-file"
+    accept=".onnx,.nnue"
+    @change="add(modelFile?.files?.[0])"
+  />
   <DataManager
     v-if="manager"
     :key="variant"
     @variant="switchHistory"
     :variant="variant"
-    :locked="!!locked || !info"
+    :locked="!!locked"
+    :model-busy="!!modelBusy"
+    :upload="upload"
+    :upload-error="error"
+    @import-model="modelFile?.click()"
     :rpc="rpc"
     @back="manager = false"
     @refresh="refreshManager"
@@ -495,13 +544,13 @@ onUnmounted(() => {
   <div class="lab" v-else>
     <div class="row" v-if="info && info.component !== 'dev'">
       <small v-if="info.installing">请在安装窗口中完成操作。</small>
-      <small v-else-if="info.component === 'missing'">训练和导入数据集需要 CPU 或 CUDA 组件。请选择随安装包提供的 ZIP 文件。</small>
+      <small v-else-if="info.component === 'missing'">当前可直接导入、导出模型并对弈。训练时再安装组件。</small>
       <small v-else>已安装 {{ info.component.toUpperCase() }} 训练组件</small>
       <button id="train-install" :disabled="info.busy || pending || info.installing || upload != null"
         @click="request('install')">{{ info.component === 'missing' ? '安装训练组件' : '更换训练组件' }}</button>
     </div>
     <div class="row">
-      <h4><b>1</b> 选择训练目标</h4>
+      <h4 v-if="!modelOnly"><b>1</b> 选择训练目标</h4>
       <button id="data-manager" :disabled="pending || upload != null" @click="manager = true">
         <Database />训练记录与数据管理
       </button>
@@ -514,7 +563,7 @@ onUnmounted(() => {
         <option v-for="(name, v) in names" :key="v" :value="v">{{ name }}</option>
       </select>
     </div>
-    <fieldset :disabled="locked">
+    <fieldset v-if="!modelOnly" :disabled="locked">
       <div class="tabs">
         <button
           v-for="(name, k) in tasks"
@@ -528,63 +577,81 @@ onUnmounted(() => {
         </button>
       </div>
       <p>{{ help[kind] }}</p>
-      <h4><b>2</b>{{ generating ? "设置自博弈" : "选择训练数据" }}</h4>
-      <template v-if="!generating">
-        <div class="row">
-          <select id="train-source" v-model="source" aria-label="训练数据">
-            <option disabled value="">添加棋谱或先生成自博弈数据</option>
-            <option v-for="d in datasets" :key="d.id" :value="d.id">
-              {{ d.name }} · {{ d.games.toLocaleString() }} 局
-            </option>
-            <option v-if="kind === 'nnue'" value="true">本地已保存棋谱</option>
-            <option v-if="kind === 'nnue'" value="false">内置 6 个示例局面 · 仅体验</option>
-            <option v-if="kind === 'policy' && replayKey" value="history">
-              历史自博弈 · {{ replayKey.slice(0, 8) }} 第 {{ replayKey.split("-")[1] }} 轮
-            </option>
-            <option v-if="kind === 'policy' && info?.replay" value="replay">最近一批自博弈</option>
+      <div class="row">
+        <h4><b>2</b>{{ generating ? "设置自博弈" : importOpen ? "导入新数据" : "选择训练数据" }}</h4>
+        <button v-if="importOpen" id="cancel-import" class="source-action" @click="importOpen = false">
+          <ChevronLeft />返回已有数据
+        </button>
+        <button v-else-if="!generating" id="add-dataset" class="source-action" @click="showImport">
+          <Upload />导入新数据
+        </button>
+      </div>
+      <div v-if="importOpen" class="import-panel">
+        <label class="import-range">
+          棋谱导入范围
+          <select id="import-limit" v-model="importLimit">
+            <option :value="0">全部对局</option>
+            <option :value="128">前 128 局</option>
+            <option :value="1000">前 1,000 局</option>
           </select>
-          <button id="add-dataset" @click="file?.click()"><Upload />添加数据集</button>
-          <input
-            ref="file"
-            hidden
-            type="file"
-            id="dataset-file"
-            accept=".pgn,.pgns,.gz,.bz2,.zst,.json,.jsonl,.db,.sqlite3,.cashard"
-            @change="add(file?.files?.[0])"
-          />
-        </div>
-        <div class="drop" @dragover.prevent @drop.prevent="add($event.dataTransfer?.files[0])">
-          <Database /><span
-            >可拖入
-            {{
-              variant === "xiangqi" ? "ICCS 坐标 PGN / PGNS" : "标准 PGN / PGN.ZST（SAN）"
-            }}、JSONL、JSON、项目 SQLite 或 NNUE .cashard</span
-          >
-          <select aria-label="导入范围" v-model="importLimit">
-            <option :value="0">导入全部</option>
-            <option :value="128">先试 128 局</option>
-            <option :value="1000">前 1000 局</option>
-          </select>
-        </div>
-        <div v-if="selected" class="dataset">
-          <strong>{{ selected.rows.toLocaleString() }} 个样本</strong>
-          <span
-            >有效 {{ selected.games.toLocaleString() }} 局 · 重复 {{ selected.duplicates }} · 跳过
-            {{ selected.invalid }} · 残局 {{ selected.endings }}</span
-          >
-          <details v-if="selected.errors.length">
-            <summary>查看跳过原因</summary>
+        </label>
+        <input
+          ref="file"
+          hidden
+          type="file"
+          id="dataset-file"
+          accept=".pgn,.pgns,.gz,.bz2,.zst,.json,.jsonl,.db,.sqlite3,.cashard"
+          @change="importFiles(file?.files)"
+        />
+        <button
+          id="dataset-drop"
+          class="drop"
+          :class="{ dragging }"
+          @click="file?.click()"
+          @dragover.prevent="dragging = !locked"
+          @dragleave="dragging = false"
+          @drop.prevent="importFiles($event.dataTransfer?.files)"
+        >
+          <Upload />
+          <strong>{{ dragging ? "松开以导入文件" : "点击选择文件，或拖到这里" }}</strong>
+          <small>{{ variant === "xiangqi" ? "ICCS 坐标 PGN / PGNS" : "标准 PGN（SAN）" }}、JSON、JSONL、SQLite、.cashard</small>
+        </button>
+        <small role="status" aria-live="polite">
+          <template v-if="upload != null">正在上传 {{ upload }}%</template>
+          <template v-else-if="info?.busy && job?.kind === 'import'">正在校验数据，完成后自动选用。</template>
+          <template v-else>导入后自动选用。NNUE 分片（.cashard）始终完整导入。</template>
+        </small>
+        <small v-if="fileError" role="alert" class="error">{{ fileError }}</small>
+      </div>
+      <div v-else-if="!generating" class="source-panel">
+        <select id="train-source" v-model="source" aria-label="训练数据">
+          <option disabled value="">请选择数据，或点击「导入新数据」</option>
+          <option v-for="d in datasets" :key="d.id" :value="d.id">
+            {{ d.name }}{{ d.shard ? "（已标注）" : "" }}
+          </option>
+          <option v-if="kind === 'nnue'" value="true">本地已保存棋谱</option>
+          <option v-if="kind === 'nnue'" value="false">内置 6 个示例局面 · 仅体验</option>
+          <option v-if="kind === 'policy' && replayKey" value="history">
+            历史自博弈 · {{ replayKey.slice(0, 8) }} 第 {{ replayKey.split("-")[1] }} 轮
+          </option>
+          <option v-if="kind === 'policy' && info?.replay" value="replay">最近一批自博弈</option>
+        </select>
+        <div v-if="selected" class="dataset" role="status">
+          <strong>{{ selected.games.toLocaleString() }} 局，{{ selected.rows.toLocaleString() }} 个样本</strong>
+          <small v-if="selected.shard">已划分训练集和验证集</small>
+          <small v-else-if="selected.limit">导入上限 {{ selected.limit.toLocaleString() }} 局</small>
+          <details v-if="!selected.shard">
+            <summary>导入详情{{ selected.invalid ? '（跳过 ' + selected.invalid + ' 局）' : '' }}</summary>
+            <p>重复 {{ selected.duplicates }} 局，跳过 {{ selected.invalid }} 局，提取残局 {{ selected.endings }} 个</p>
             <p v-for="e in selected.errors" :key="e">{{ explain(e) }}</p>
           </details>
-          <p v-if="selected.games > 1000">完整数据集训练可能较久。首次体验可选 128 局入门数据。</p>
         </div>
-        <small v-else-if="source === 'true'"
-          >使用棋谱库中本棋种当前保存的主线，请先保存至少一局。</small
-        >
-        <small v-else-if="source === 'false'">可以直接开始体验。正式训练请添加自己的棋谱。</small>
+        <small v-else-if="source === 'true'">使用棋谱库中{{ names[variant] }}的已保存主线。</small>
+        <small v-else-if="source === 'false'">内置示例仅供试跑。正式训练请选择实战数据。</small>
         <small v-else-if="source === 'history'">使用所选历史轮次的自博弈分片。</small>
         <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，按实际搜索比例学习。</small>
-      </template>
+        <small v-else>可导入实战棋谱，或先用「只生成棋谱」生成自博弈数据。</small>
+      </div>
       <div class="fields" v-else>
         <label
           >自博弈轮数<input id="train-rounds" v-model.number="fields.rounds" type="number" min="1"
@@ -602,8 +669,8 @@ onUnmounted(() => {
       <small v-if="generating"
         >常规参数适合持续训练，可能耗时数小时。初次试跑可在「高级设置与预设」选择快速测试。</small
       >
-      <div class="flags" v-if="generating">
-        <label
+      <div class="flags" v-if="generating || trainsPolicy">
+        <label v-if="generating"
           ><input
             id="train-bootstrap"
             type="checkbox"
@@ -613,7 +680,13 @@ onUnmounted(() => {
         <label v-if="kind === 'rounds'"
           ><input type="checkbox" v-model="fields.follow_candidate" />下轮使用上一轮实验模型</label
         >
+        <label v-if="trainsPolicy"
+          ><input id="train-skip-eval" type="checkbox" v-model="fields.skip_eval" />跳过评测</label
+        >
       </div>
+      <small v-if="trainsPolicy && fields.skip_eval">
+        仍会校验并保存候选模型，跳过战术测试和配对对局，关闭自动晋级。
+      </small>
       <small v-if="generating && !candidate && !info?.selected.policy && !fields.bootstrap"
         >还没有策略模型。首次自博弈请勾选上方「无权重时允许从零启动」。</small
       >
@@ -641,7 +714,7 @@ onUnmounted(() => {
       </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
-        <small v-if="evaluating && network && !(inherit && initialPolicy?.imported)" id="network-summary">
+        <small v-if="trainsPolicy && network && !(inherit && initialPolicy?.imported)" id="network-summary">
           {{ inherit ? "沿用初始模型" : "新网络" }} · {{ network.model_channels }} 通道 ·
           {{ network.model_blocks }} 块 · 策略头 {{ network.policy_channels }} 通道 ·
           价值头 {{ network.value_channels }} 通道 / {{ network.value_hidden }} 隐藏单元
@@ -680,6 +753,9 @@ onUnmounted(() => {
             {{ name }} <small>{{ Object.keys(group).length }} 项</small>
           </summary>
           <p>{{ notes[name] }}</p>
+          <p v-if="name === '更新与回放' && variant === 'chess'">
+            左右镜像仅用于双方均已失去王车易位权的局面，升变和吃过路兵会同步翻转。
+          </p>
           <div class="fields">
             <template v-for="(spec, key) in group" :key="key">
               <label v-if="spec.min != null" :title="key + ' · ' + spec.min + ' – ' + spec.max">
@@ -718,10 +794,10 @@ onUnmounted(() => {
             </option>
           </select></label
         >
-        <div class="flags" v-if="evaluating && device !== 'cpu'">
+        <div class="flags" v-if="trainsPolicy && device !== 'cpu'">
           <label><input type="checkbox" v-model="fields.amp" />CUDA 混合精度</label>
         </div>
-        <small v-if="evaluating">每对评测交换先后手。少于 100 对时只保存候选模型，需手动选用。</small>
+        <small v-if="trainsPolicy && !fields.skip_eval">每对评测交换先后手。少于 100 对时只保存候选模型，需手动选用。</small>
       </details>
       <small v-if="problem" class="error">{{ problem }}</small>
       <small v-else-if="kind === 'rounds'"
@@ -730,7 +806,7 @@ onUnmounted(() => {
         回放预热 {{ fields.warmup_samples }} 个局面</small
       >
     </fieldset>
-    <div class="row launch">
+    <div v-if="!modelOnly" class="row launch">
       <small>{{
         upload != null
           ? "正在导入文件 " + upload + "%"
@@ -761,7 +837,7 @@ onUnmounted(() => {
           <button
             id="train-start"
             class="picked"
-            :disabled="locked || !info || !ready || !!problem"
+            :disabled="importOpen || locked || !info || !ready || !!problem"
             @click="start"
           >
             <Play />{{ kind === "generate" ? "开始自博弈" : "开始训练" }}
@@ -769,7 +845,7 @@ onUnmounted(() => {
         </template>
       </div>
     </div>
-    <div v-if="job" id="train-job" :data-state="job.state" class="summary">
+    <div v-if="job && !modelOnly" id="train-job" :data-state="job.state" class="summary">
       <div class="row">
         <strong>{{ taskName }} · {{ phases[job.state === "running" ? job.phase : job.state] }}</strong>
         <span v-if="job.round"
@@ -837,29 +913,21 @@ onUnmounted(() => {
         {{ job.promoted ? "已晋级" : "未晋级" }}
       </p>
       <p v-else-if="job.phase === 'arena'">已完成 {{ job.pairs_done }} 对</p>
+      <p v-else-if="job.eval_skipped">已跳过评测，候选模型已保存，可手动选用。</p>
     </div>
     <p class="error" v-if="error || job?.error">{{ explain(error || job?.error || "") }}</p>
     <div class="row">
-      <h4><b>3</b>选用模型</h4>
-      <button id="add-model" :disabled="locked" @click="modelFile?.click()">
+      <h4><b v-if="!modelOnly">3</b>选用模型</h4>
+      <button id="add-model" :disabled="modelBusy" @click="modelFile?.click()">
         <Upload />导入模型
       </button>
-      <input
-        ref="modelFile"
-        hidden
-        type="file"
-        id="model-file"
-        accept=".onnx,.nnue"
-        @change="add(modelFile?.files?.[0])"
-      />
-      <button id="train-rollback" :disabled="!info?.previous || pending" @click="request('rollback')">
-        <RotateCcw />回滚
-      </button>
     </div>
+    <small v-if="modelOnly && upload != null" role="status">正在导入模型 {{ upload }}%</small>
     <small>
-      请导入可信的{{ names[variant] }} ONNX 策略模型或 CA-NNUE 模型（最大 512 MiB）。选用后新开一局生效。
+      策略模型和 NNUE 可各选一个版本，改选或取消后新开一局生效。
+      仅导入可信的{{ names[variant] }} ONNX 或 CA-NNUE 文件（最大 512 MiB）。
     </small>
-    <div v-for="m in info?.versions" :key="m.key" class="row version">
+    <div v-for="m in info?.versions" :key="m.key" class="row version" :data-kind="m.kind">
       <div>
         <strong>{{ label(m) }}</strong
         >　{{ new Date(m.created * 1000).toLocaleString()
@@ -871,12 +939,17 @@ onUnmounted(() => {
           <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
         </small>
       </div>
-      <span v-if="info?.selected[m.kind] === m.key"
-        ><Check />已选用 <button @click="emit('play', variant)">新开一局<ArrowRight /></button
-      ></span>
+      <span v-if="info?.selected[m.kind] === m.key">
+        <Check />已选用
+        <button class="unselect-model" :disabled="pending" @click="request('unselect', { key: m.key })">
+          取消选用
+        </button>
+        <button :disabled="pending" @click="emit('play', variant)">新开一局<ArrowRight /></button>
+      </span>
       <button v-else :disabled="pending" class="use-model" @click="request('select', { key: m.key })">
         选用
       </button>
+      <ModelExport :variant="variant" :model-key="m.key" :rpc="rpc" />
     </div>
   </div>
 </template>
@@ -954,21 +1027,46 @@ h4 b {
 .lab label.inline input {
   width: 78px;
 }
-.drop {
-  border: 1px dashed #b8cfc4;
-  border-radius: 9px;
-  padding: 9px 12px;
+.lab .source-action {
+  border: 0;
+  padding: 5px 8px;
+  font-size: 13px;
+  color: var(--green);
 }
-.drop span {
-  flex: 1;
-}
-.lab .drop select {
-  width: 125px;
+.source-panel,
+.import-panel {
+  display: grid;
   min-width: 0;
+  gap: 9px;
+}
+.lab .import-range {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.lab #import-limit {
+  width: auto;
+}
+.lab .drop {
+  flex-direction: column;
+  padding: 16px 10px;
+  gap: 5px;
+  color: var(--green);
+  background: #f9faf8;
+  border: 1px dashed #86ac98;
+  white-space: normal;
+}
+.drop > * {
+  pointer-events: none;
+}
+.lab .drop.dragging,
+.lab .drop:hover:not(:disabled) {
+  border-color: var(--green);
+  background: #edf6f0;
 }
 .lab #train-source {
   min-width: 0;
-  flex: 1;
+  text-overflow: ellipsis;
 }
 .lab fieldset > p {
   margin: 0;
@@ -1062,11 +1160,17 @@ summary {
   font-size: 17px;
   font-variant-numeric: tabular-nums;
 }
+.version {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.version > div:first-child { flex: 1 1 195px; min-width: 0; }
 .version small {
   display: block;
   margin-top: 4px;
 }
 .version span {
+  flex-wrap: wrap;
   color: var(--green);
 }
 .lab .error {

@@ -261,7 +261,7 @@ onUnmounted(() => {
         <Board :game="series.board" :flipped="flipped" locked />
         <div class="row">
           <span>{{ colour(series.config.variant) }}方 AI {{ letter(series.first) }}　黑方 AI {{ letter(1 - series.first) }}</span>
-          <span>{{ series.board.ply }} 手　{{ series.board.last_move }}</span>
+          <span>{{ series.board.ply }} 手　<template v-if="series.board.last_move">{{ series.board.last_move.slice(0, 2) }} → {{ series.board.last_move.slice(2) }}</template></span>
         </div>
       </div>
       <div class="results">
@@ -373,7 +373,7 @@ onUnmounted(() => {
 #match-score {
   grid-column: 2;
   grid-row: 1;
-  color: #efc886;
+  color: #c0ecdf;
   font: bold 32px Georgia, serif;
   font-variant-numeric: tabular-nums;
 }

@@ -1,5 +1,6 @@
 export type Variant = "chess" | "xiangqi"
 export type Config = {
+  [key: string]: number | boolean | string | undefined
   mode?: "auto" | "ab" | "puct" | "hybrid"
   bootstrap?: boolean
   simulations?: number
@@ -32,6 +33,8 @@ export type Report = {
 }
 export type Snapshot = {
   policy_variants: Variant[]
+  versions: Partial<Record<Variant, { nnue: string | null; policy: string | null }>>
+  external_nnue_variants: Variant[]
   model_id: string
   seq: number
   version: number
