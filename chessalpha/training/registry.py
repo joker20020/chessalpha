@@ -184,5 +184,6 @@ def unselect_locked(home, key):
 
 
 def catalog(home):
-    versions = [read(file) for file in (home / "versions").glob("*/version.json")]
+    # A training worker may retire a folder between directory enumeration and read.
+    versions = [info for file in (home / "versions").glob("*/version.json") if (info := read(file))]
     return {**current(home), "versions": sorted(versions, key=lambda v: v["created"], reverse=True)}

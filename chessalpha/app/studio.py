@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ..bindings import Runtime
 from ..training import registry
-from . import matches, search
+from . import checkpoints, matches, search
 from .records import Records
 from .review import Review
 from .training import Trainer
@@ -288,11 +288,15 @@ class Studio:
             if action == "search.parameters":
                 return search.FIELDS
             if action == "match.models":
-                return matches.catalog(registry.namespace(self.trainer.root, params["variant"]))
+                home = registry.namespace(self.trainer.root, params["variant"])
+                rows = matches.catalog(home)
+                if params.get("checkpoints") is True and self.trainer.component != "missing":
+                    rows.extend(model for _, model in checkpoints.catalog(home).values())
+                return rows
             if action == "match.start":
                 if self.match and self.match.active():
                     raise ValueError("请先结束正在进行的 AI 对局")
-                match = matches.Match(self.trainer.root, params)
+                match = matches.Match(self.trainer.root, params, self.trainer.interpreter)
                 match.start()
                 self.match = match
                 return match.dispatch("status", {})

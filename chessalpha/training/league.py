@@ -10,7 +10,7 @@ from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
-from . import arena, corpus, settings
+from . import arena, corpus, retention, settings
 from .data import atomic_output, prepare
 from .registry import (
     FILES,
@@ -48,6 +48,12 @@ def replay_dir(home, key):
 
 
 def create(home, kind, *, source=None, **options):
+    # Publish dependencies atomically with respect to selection and model retention.
+    with exclusive(home):
+        return _create(home, kind, source, options)
+
+
+def _create(home, kind, source, options):
     if kind not in KINDS:
         raise ValueError("训练任务类型无效")
     cfg = settings.normalize(kind, options)
@@ -463,12 +469,16 @@ def execute(home, uid):
                 "lr": 0.003 if cfg["kind"] == "nnue" else 0.001,
             }
         )
-        cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"], **legacy, **cfg}
+        # Never enable destructive retention retroactively on existing job manifests.
+        cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"],
+               "auto_prune_models": False, **legacy, **cfg}
+        history = retention.History(home, job, cfg)
         status = read(job / "status.json")
         stop = (job / "stop").exists
         start = time.monotonic()
 
         def progress(**data):
+            data.pop("model_pruned", None)  # Per-round journal marker, not persistent job status.
             status.update(data, elapsed=round(time.monotonic() - start, 2))
             write(job / "status.json", status)
 
@@ -527,8 +537,12 @@ def execute(home, uid):
                 if kind == "policy":
                     replays = [dataset or replay_dir(home, cfg["replay"])]
                 result = read(folder / "result.json")
+                existing = bool(result)
+                retired = False
                 if result and result.get("candidate"):
-                    verify(home, key, "nnue" if kind == "nnue" else "policy")
+                    retired = kind == "rounds" and retention.is_pruned(home, job, num, result)
+                    if not retired:
+                        verify(home, key, "nnue" if kind == "nnue" else "policy")
                 if not result:
                     progress(
                         round=num,
@@ -618,7 +632,13 @@ def execute(home, uid):
                     if result.get("warming_up"):
                         progress(phase="warmup", **result)
                         continue
-                progress(**result)
+                if kind == "rounds":
+                    history.remember(num, result, retired)
+                    if not existing or num == cfg["rounds"]:
+                        history.trim()
+                    progress(**result, pruned_models=history.pruned, retention_warning=history.warning)
+                else:
+                    progress(**result)
                 if result["promoted"]:
                     baseline = {**baseline, "policy": key}
                 if kind == "rounds":

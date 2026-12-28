@@ -35,9 +35,14 @@ import ReviewSettings from "./ReviewSettings.vue"
 import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
 import WinCurve from "./WinCurve.vue"
-import type { Snapshot, Config, RecordItem, Variant, MoveReview } from "./model"
+import type { Snapshot, Config, RecordItem, Variant, MoveReview, MatchTarget } from "./model"
 
 const game = ref<Snapshot>()
+const matchTarget = ref<MatchTarget>()
+function openMatch(target?: MatchTarget) {
+  matchTarget.value = target
+  dialog.value = "matches"
+}
 const practice = ref<Ending>()
 const hint = ref("")
 const expired = computed(()=>!!practice.value?.line && game.value!.line.length>=practice.value.line.length)
@@ -443,7 +448,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <div class="tools">
-      <button id="matches" @click="dialog='matches'"><Swords/>AI 对局</button>
+      <button id="matches" @click="openMatch()"><Swords/>AI 对局</button>
       <button id="endings" @click="dialog='endings'"><Puzzle/>残局</button>
       <button id="training" @click="dialog = 'training'"><FlaskConical/>训练与模型</button>
       <button id="training-history" @click="dialog = 'history'"><History/>训练记录</button>
@@ -641,9 +646,9 @@ onUnmounted(() => {
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
-      <Matches v-if="dialog==='matches'" :game="game" :rpc="rpc" @preview="preview" />
+      <Matches v-if="dialog==='matches'" :game="game" :target="matchTarget" :rpc="rpc" @preview="preview" />
       <Training v-if="dialog==='training'||dialog==='history'" :history="dialog==='history'"
-        :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview"
+        :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview" @test="openMatch"
         @view="dialog=$event?'history':'training'"/>
       <Endgames v-if="dialog==='endings'" :game="game" :rpc="rpc" @open="beginEnding" @training="dialog='training'"/>
       <ReviewSettings v-if="dialog === 'review'" :game="game" :rpc="rpc" :busy="busy" @apply="configureReview" />

@@ -33,7 +33,7 @@ def px0_stages():
             inference_batch=16, inference_gpu=0, train_threads=4, amp=True,
             replay_capacity=200000, replay_rounds=8, warmup_samples=65536, shuffle_rows=8192,
             epochs=1, batch=256, lr=lr, lr_decay=1.0, final_lr_ratio=end_lr / lr,
-            warmup_steps=20, save_every=250, keep_checkpoints=3,
+            warmup_steps=20, save_every=250, keep_checkpoints=2,
             skip_eval=True, auto_promote=False,
         )
         stages.append({
@@ -126,5 +126,7 @@ def manage(home, p):
                 target.update(fields=fields, device=device, starts=raw)
         else:
             raise ValueError("未知预设操作")
-        registry.write(path, book)
+        # Publish references under the same lock used to retire model versions.
+        with registry.exclusive(home):
+            registry.write(path, book)
         return items

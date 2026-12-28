@@ -2,16 +2,18 @@
 import { computed, onMounted, onUnmounted, ref } from "vue"
 import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
 import Board from "./Board.vue"
-import type { Snapshot, Variant } from "./model"
+import type { MatchTarget, Snapshot, Variant } from "./model"
 
 const props = defineProps<{
   game: Snapshot
+  target?: MatchTarget
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
 const emit = defineEmits<{ preview: [record: object] }>()
 const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "纯 PUCT" }
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const phases = {
+  preparing: "正在转换检查点",
   running: "对局中", paused: "已暂停", stopping: "正在停止", stopped: "已停止",
   done: "对局结束", failed: "对局失败",
 }
@@ -19,7 +21,7 @@ const reasons: Record<string, string> = {
   checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
   perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
 }
-type Model = { key: string; name: string; kind: "policy" | "nnue" }
+type Model = { key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
 type Player = {
   mode: keyof typeof modes
   policy: string | null
@@ -67,11 +69,18 @@ const busy = ref(false)
 const error = ref("")
 const flipped = ref(false)
 const review = ref<number>()
-const active = computed(() => ["running", "paused", "stopping"].includes(series.value?.state ?? ""))
+const active = computed(() => ["preparing", "running", "paused", "stopping"].includes(series.value?.state ?? ""))
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
 const usesNNUE = (p: Player) => p.mode !== "puct" || !p.policy
-const versionName = (name: string, key: string) => name + " · " + key.slice(0, 6) + "-" + key.split("-")[1]
+const versionName = (name: string, key: string) => key.startsWith("pt:") ? name :
+  name + " · " + key.slice(0, 6) + "-" + key.split("-")[1]
+const selected = computed(() => form.value.players.flatMap(p =>
+  [usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy].filter((k): k is string => !!k)))
+const missing = computed(() => selected.value.some(k => !models.value.some(m => m.key === k)))
+const converting = computed(() => selected.value.some(k => k.startsWith("pt:")))
+const loading = ref(false)
+const target = ref(props.target)
 const identical = computed(() => {
   const compare = (p: Player) => [
     p.mode, usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
@@ -93,7 +102,9 @@ async function configure() {
   error.value = ""
   review.value = undefined
   const cfg = series.value?.config
-  if (cfg) {
+  if (target.value) {
+    form.value.variant = target.value.variant
+  } else if (cfg) {
     form.value = {
       ...cfg,
       players: cfg.players.map(p => ({ ...defaults(p.mode), ...p })),
@@ -104,20 +115,35 @@ async function configure() {
   editing.value = true
   await refreshModels()
 }
-async function refreshModels() {
+async function refreshModels(changeVariant = false) {
   const variant = form.value.variant
+  if (changeVariant) {
+    target.value = undefined
+    for (const p of form.value.players) p.policy = p.nnue = null
+  }
   if (variant !== props.game.variant && position.value === "current") position.value = "standard"
-  models.value = []
+  loading.value = true
+  error.value = ""
   try {
-    const rows = await props.rpc<Model[]>("match.models", { variant })
+    const rows = await props.rpc<Model[]>("match.models", { variant, checkpoints: true })
     if (form.value.variant !== variant) return
     models.value = rows
-    for (const p of form.value.players) {
-      for (const kind of ["nnue", "policy"] as const)
-        if (!rows.some(m => m.key === p[kind])) p[kind] = null
+    const t = target.value
+    if (t) {
+      const model = rows.find(m => t.key ? m.key === t.key : m.job === t.job && (!t.round || m.round === t.round))
+      if (!model) {
+        error.value = t.job ? "该任务尚无可用检查点，保存后请刷新模型。" : "该版本已不可用，请重新选择模型。"
+        return
+      }
+      const a = defaults(model.kind === "policy" ? "puct" : "ab")
+      a[model.kind] = model.key
+      form.value.players = [a, defaults("ab")]
+      target.value = undefined
     }
   } catch (e) {
     error.value = String(e)
+  } finally {
+    loading.value = false
   }
 }
 let request = 0
@@ -134,6 +160,11 @@ async function action(name: string, params: object = {}) {
       return
     }
     series.value = state
+    if (target.value) {
+      if (!active.value) return await configure()
+      error.value = "已有 AI 对局正在进行。请先结束当前测试。"
+      target.value = undefined
+    }
     editing.value = false
   } catch (e) {
     if (id === request) error.value = String(e)
@@ -145,6 +176,7 @@ async function action(name: string, params: object = {}) {
   }
 }
 function start() {
+  if (busy.value || loading.value || target.value || missing.value) return
   const start = position.value === "standard" ? "startpos"
     : position.value === "current" ? props.game.fen : fen.value.trim()
   const players = form.value.players.map(p => ({
@@ -153,6 +185,10 @@ function start() {
     policy: p.mode === "ab" ? null : p.policy,
   }))
   void action("start", { ...form.value, start, players })
+}
+function chooseOther() {
+  target.value = undefined
+  error.value = ""
 }
 async function openRecord() {
   try {
@@ -172,7 +208,7 @@ onUnmounted(() => {
   <form v-if="editing" class="match-form" @submit.prevent="start">
     <div class="row">
       <label>棋种
-        <select v-model="form.variant" id="match-variant" @change="refreshModels">
+        <select v-model="form.variant" id="match-variant" :disabled="loading" @change="refreshModels(true)">
           <option v-for="(name, key) in variants" :key="key" :value="key">{{ name }}</option>
         </select>
       </label>
@@ -235,15 +271,24 @@ onUnmounted(() => {
       <label>每方搜索线程<input type="number" v-model.number="form.threads" min="1" max="8" required /></label>
       <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
     </div>
-    <p v-if="identical" class="warning">两方配置相同。选择不同模型、搜索方式或深度可比较效果。</p>
+    <button v-if="target && !loading" type="button" @click="chooseOther">改为手动配置双方</button>
+    <p v-else-if="missing" class="warning">所选模型或检查点已更新，请重新选择。</p>
+    <p v-else-if="converting">开始时锁定检查点，在 CPU 上临时转换。训练继续运行，测试不会新增模型版本。</p>
+    <p v-else-if="identical" class="warning">两方配置相同。选择不同模型、搜索方式或深度可比较效果。</p>
     <p v-else>每组两局使用相同开局并交换执色。达到步限仍未结束的对局单独统计。可在「训练」中导入模型。</p>
     <div class="row">
+      <button id="match-refresh" type="button" :disabled="busy || loading" @click="refreshModels()"><RefreshCw />刷新模型</button>
       <button v-if="series" type="button" @click="editing = false">返回比分</button>
       <small v-else>测试不会更改主棋盘或已选用的模型。</small>
-      <button id="match-start" class="primary" :disabled="busy" type="submit"><Swords />开始对局</button>
+      <button id="match-start" class="primary" :disabled="busy || loading || !!target || missing" type="submit"><Swords />开始对局</button>
     </div>
   </form>
 
+  <div v-else-if="series && !series.board" id="match-live" :data-state="series.state">
+    <p role="status">{{ series.error || phases[series.state] }}</p>
+    <button v-if="active" id="match-stop" @click="action('stop')" :disabled="busy || series.state === 'stopping'">取消测试</button>
+    <button v-else id="match-configure" @click="configure">重新配置</button>
+  </div>
   <div v-else-if="series" id="match-live" :data-state="series.state">
     <div class="scoreboard">
       <div v-for="(p, i) in series.config.players" :key="i" :class="{ right: i }">

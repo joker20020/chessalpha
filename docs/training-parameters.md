@@ -173,8 +173,18 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 | 损失 | `--policy-weight 1 --value-weight 1` | 分别缩放策略交叉熵、有效结果的价值均方误差，不能同时为零。仅训练价值时需要已知结果 |
 | NNUE 标注 | `--depth 4 --beta 0.85 --relabel --label-games 1300` | 训练任务默认复用已有分片。加 `--relabel` 重标并保留原划分。启用 `--use-teacher` 使用选中的 NNUE。原始棋谱可用 `--valid 0.1` 设置验证集比例 |
 | 检查点 | `--save-every 500 --save-epochs 1 --keep-checkpoints 2` | 每 N 次更新或每 N 遍保存，设 0 关闭对应定时保存。训练正常完成也会写入。保留数包含最新文件，按整个任务跨轮计算 |
+| 候选模型 | `--auto-prune-models --keep-models 2 --keep-model-every 10 --keep-best-model` | 仅限多轮自博弈训练。每轮完成后按本任务的保留规则永久删除过期版本，历史回放和轮次报告保留 |
 
 每轮训练建立新的优化器和学习率计划。勾选沿用实验模型会继承上一轮训练出的网络权重。默认按正式晋级结果选择下一轮模型。中断恢复则继续原轮次的优化器、随机状态与采样位置。
+
+### 分别管理检查点和候选模型
+
+在「自博弈训练 → 高级设置与预设」中，「检查点」控制续训用的 `train.pt` 和分步快照。「模型保留」控制 `versions/` 内各轮候选的推理文件与训练权重。两者分别计数。
+
+- 默认保留最近 2 个候选、轮次为 10 的倍数的候选，以及没有截断对局且评测得分最高的候选。同分取较新一轮。跳过评测时不产生最佳评测模型。预热轮次没有候选。
+- 例如，32 轮训练从第 4 轮开始导出、跳过评测且没有额外保护时，默认保留第 10、20、30、31、32 轮。想仅滚动保留最近 2 个，可设 `--keep-models 2 --keep-model-every 0 --no-keep-best-model`。
+- 当前选用、最近晋级、有名称或备注、被预设或未完成任务引用的版本仍受保护。需要长期保存的候选可在训练记录中命名。自动清理不会处理其他任务、导入模型、NNUE 或回收站。
+- 使用 `--no-auto-prune-models` 可保留所有候选。旧任务恢复时沿用原配置，缺少自动清理设置时默认关闭。任务完成后可在[存储清理](data-management.md#存储清理)预览并确认清理。
 
 ## 搜索与评测
 
@@ -191,4 +201,4 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 
 命令行运行 `python -m chessalpha.training.league --help` 可列出选项。[参数定义](../chessalpha/training/settings.py)同时供桌面表单、命令行与任务校验使用。[M5 运行说明](m5-validation.md)介绍数据目录与模型选择。
 
-在 `<根目录>/<棋种>/jobs/<任务ID>/` 查看 `config.json` 和 `status.json`。各轮目录下的 `replay/generation.json` 记录实际批推理和搜索配置，`result.json` 记录回放来源、预热状态及结果。最新训练状态保存为 `train.pt`，历史快照带 `.step-…` 后缀。滚动清理只处理检查点，导出的模型版本和历史棋谱仍占磁盘。桌面点「恢复任务」或在原根目录和棋种下使用 `--resume 任务ID`。
+在 `<根目录>/<棋种>/jobs/<任务ID>/` 查看 `config.json` 和 `status.json`。各轮目录下的 `replay/generation.json` 记录实际批推理和搜索配置，`result.json` 记录回放来源、预热状态及结果。最新训练状态保存为 `train.pt`，历史快照带 `.step-…` 后缀。自动清理过的候选会在对应轮次的 `result.json` 中标记 `model_pruned`，恢复时仍会校验其余版本。桌面点「恢复任务」或在原根目录和棋种下使用 `--resume 任务ID`。

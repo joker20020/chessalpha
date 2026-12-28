@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from chessalpha.app.studio import Studio
-from chessalpha.training import arena, registry
+from chessalpha.training import arena, league, registry
 from tests.test_selfplay import HAS_TRAIN
 
 
@@ -27,10 +27,10 @@ class Matches(unittest.TestCase):
         return self.call("start", **{**self.config, **options})
 
     def finish(self, expected="done"):
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             result = self.call("status")
-            if result["state"] not in ("running", "stopping"):
+            if result["state"] not in ("preparing", "running", "stopping"):
                 self.assertEqual(result["state"], expected, result.get("error"))
                 return result
             time.sleep(0.01)
@@ -65,6 +65,82 @@ class Matches(unittest.TestCase):
         self.assertEqual([r["cursor"] for r in records], [2, 2, 4, 4])
         snap = self.studio.dispatch("import", {"record": records[-1], "version": self.studio.version})
         self.assertEqual(snap["fen"], result["board"]["fen"])
+
+    def test_checkpoint_choices_are_scoped_and_stale_choices_fail(self):
+        home = self.root / "training/chess"
+        uid = league.create(home, "rounds", bootstrap=True)
+        folder = home / "jobs" / uid / "1"
+        folder.mkdir()
+        path = folder / "train.pt"
+        (folder / "train.pt.tmp").touch()
+        (folder / "train.pt.step-000000000007").write_bytes(b"previous")
+        path.write_bytes(b"first")
+        choices = self.call("models", variant="chess", checkpoints=True)
+        self.assertEqual(len(choices), 2)
+        self.assertEqual(self.call("models", variant="chess"), [])
+        self.assertEqual(self.call("models", variant="xiangqi", checkpoints=True), [])
+        self.assertEqual(choices[0]["job"], uid)
+        replacement = folder / "replacement"
+        replacement.write_bytes(b"newer")
+        replacement.replace(path)
+        with self.assertRaisesRegex(ValueError, "检查点"):
+            latest = next(m for m in choices if "本轮最新" in m["name"])
+            self.start(players=[dict(mode="puct", simulations=4, policy=latest["key"])] * 2)
+        registry.write(home / "library.json", {"job." + uid: {"trash": True}})
+        self.assertFalse(self.call("models", variant="chess", checkpoints=True))
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_cancel_during_conversion_preserves_checkpoint(self):
+        home = self.root / "training/chess"
+        job = home / "jobs" / league.create(home, "rounds", bootstrap=True)
+        (job / "1").mkdir()
+        path = job / "1/train.pt"
+        path.write_bytes(b"test")
+        key = self.call("models", variant="chess", checkpoints=True)[0]["key"]
+        params = dict(players=[dict(mode="puct", simulations=4, policy=key)] * 2)
+        self.assertEqual(self.start(**params)["state"], "preparing")
+        self.call("stop")
+        self.finish("stopped")
+        self.assertFalse(list(home.glob(".match-*")))
+        self.assertEqual(path.read_bytes(), b"test")
+        self.start(**params)
+        self.assertIn("转换失败", self.finish("failed")["error"])
+        self.assertFalse(list(home.glob(".match-*")))
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_running_checkpoints_are_frozen_and_exported_only_for_match(self):
+        import torch
+        from chessalpha.training.nnue import NNUE
+        from chessalpha.training.policy import PolicyValue
+
+        home = self.root / "training/chess"
+        files = []
+        for kind in ("rounds", "nnue"):
+            uid = league.create(home, kind, bootstrap=True)
+            job = home / "jobs" / uid
+            registry.write(job / "status.json", dict(state="running", kind=kind))
+            folder = job / "1"
+            folder.mkdir()
+            path = folder / "train.pt"
+            files.append(path)
+            if kind == "rounds":
+                net = PolicyValue("chess", model_channels=4, model_blocks=1, policy_channels=1)
+                torch.save(dict(model=net.state_dict()), path)
+            else:
+                net = NNUE("chess")
+                torch.save(dict(schema=1, encoding=1, model=net.state_dict(),
+                                config=dict(variant="chess", architecture=net.architecture)), path)
+        keys = {m["kind"]: m["key"] for m in self.call("models", variant="chess", checkpoints=True)}
+        self.start(players=[dict(mode="puct", simulations=8, policy=keys["policy"]),
+                            dict(mode="ab", depth=1, nnue=keys["nnue"])])
+        for file in files:
+            file.unlink()  # The trainer has rolled both files off disk.
+        result = self.finish()
+        self.assertNotEqual(result["stats"][0]["policy_id"], "bootstrap")
+        self.assertNotEqual(result["stats"][1]["model_id"], "classical-v1")
+        self.assertFalse(registry.catalog(home)["versions"])
+        self.assertEqual(registry.current(home)["selected"], registry.EMPTY)
+        self.assertFalse(list(home.glob(".match-*")))
 
     def test_black_to_move_and_draw(self):
         self.start(start="7k/8/6K1/8/8/8/8/7R b - - 99 1", games=1)

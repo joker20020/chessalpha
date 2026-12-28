@@ -13,10 +13,14 @@ TACTICS = {
 
 
 def engine(home, selection, threads=1, config=None, *, initial=None):
-    config = config or settings.defaults("policy")
     paths = models(home, selection)
     if initial is not None:
         paths["policy"] = initial
+    return engine_from_paths(home, paths, threads, config)
+
+
+def engine_from_paths(home, paths, threads, config=None):
+    config = config or settings.defaults("policy")
     return Runtime(
         threads=threads,
         models={home.name: paths["nnue"]} if "nnue" in paths else {},

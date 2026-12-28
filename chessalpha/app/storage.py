@@ -7,10 +7,10 @@ import stat
 from collections import defaultdict
 from contextlib import ExitStack
 
-from ..training import registry
+from ..training import registry, retention
 from . import library
 
-GROUPS = ("temporary", "snapshots", "checkpoints", "labels", "replays", "trash")
+GROUPS = ("temporary", "snapshots", "checkpoints", "models", "labels", "replays", "trash")
 UID = re.compile(r"[a-f0-9]{32}")
 REPLAY = re.compile(r"game-\d+\.capv|manifest\.json|generation\.json|\.writer")
 
@@ -54,6 +54,7 @@ def files(folder, unsafe):
 class Plan:
     def __init__(self, home):
         self.groups = {key: {} for key in GROUPS}
+        self.models = {}
         self.trash = {}
         self.trash_bytes = defaultdict(int)
         self.total = 0
@@ -112,6 +113,7 @@ class Plan:
             library.managed_folder(home, category, key, library.locate(home, category, key))
             self.trash[folder] = (category, key)
 
+        results = defaultdict(dict)
         replays = defaultdict(dict)
         for path, signature in entries.items():
             parts = path.relative_to(home).parts
@@ -138,7 +140,12 @@ class Plan:
                         self.groups["temporary"][path] = signature
                 elif re.fullmatch("[1-9][0-9]{0,3}", parts[2]):
                     if len(parts) == 4:
-                        if name == "train.pt":
+                        if name == "result.json" and kind == "rounds":
+                            result = registry.read(path, {})
+                            key = f"{folder.name}-{parts[2]}"
+                            if result.get("candidate") == key and home / "versions" / key not in trashed:
+                                results[folder][int(parts[2])] = result
+                        elif name == "train.pt":
                             self.groups["checkpoints"][path] = signature
                         elif re.fullmatch(r"train\.pt\.step-\d{12}", name):
                             self.groups["snapshots"][path] = signature
@@ -152,8 +159,30 @@ class Plan:
             if all(REPLAY.fullmatch(p.name) for p in batch):
                 self.groups["replays"].update(batch)
 
+        if results:
+            protected = retention.protected_keys(home)
+            for job, rows in results.items():
+                cfg = registry.read(job / "config.json")
+                for number, result in rows.items():
+                    if not retention.is_pruned(home, job, number, result):
+                        continue
+                    # A file lock can interrupt deletion after the version was unpublished.
+                    pending = job / str(number) / retention.RETIRED
+                    if pending not in unsafe and pending.is_dir():
+                        leftovers = list(pending.iterdir())
+                        if all(p.name in retention.FILES and p in entries for p in leftovers):
+                            self.groups["temporary"].update((p, entries[p]) for p in leftovers)
+                candidates = retention.expired(home, job, cfg, rows, protected)
+                for number, result in candidates.items():
+                    folder = registry.version_dir(home, result["candidate"])
+                    paths = [folder / name for name in retention.FILES]
+                    if folder not in unsafe and all(path in entries for path in paths):
+                        self.models[folder] = (job, number, result)
+                        self.groups["models"].update((path, entries[path]) for path in paths)
+
     def preview(self):
         result = {"total": self.total, "protected": self.protected, "tokens": {}, "groups": {}}
+        counts = {"trash": len(self.trash), "models": len(self.models)}
         for key, items in self.groups.items():
             digest = hashlib.sha256()
             for path, signature in sorted(items.items()):
@@ -161,7 +190,7 @@ class Plan:
             result["tokens"][key] = digest.hexdigest()
             result["groups"][key] = {
                 "bytes": sum(s[-1] for s in items.values()),
-                "count": len(self.trash) if key == "trash" else len(items),
+                "count": counts.get(key, len(items)),
             }
         return result
 
@@ -182,7 +211,7 @@ def cleanup(home, params):
         removed = failed = 0
         jobs = defaultdict(list)
         for key in keys:
-            if key == "trash":
+            if key in ("trash", "models"):
                 continue
             for path, signature in plan.groups[key].items():
                 job = None if key == "labels" else home / "jobs" / path.relative_to(home).parts[1]
@@ -212,6 +241,19 @@ def cleanup(home, params):
                         failed += 1
                         if path.name == "manifest.json":
                             blocked.add(path.parent)
+        if "models" in keys:
+            for folder, (job, number, result) in plan.models.items():
+                try:
+                    with registry.exclusive(job):
+                        if registry.read(job / "status.json", {}).get("state") != "done":
+                            raise ValueError("任务状态已变化")
+                        paths = [folder / name for name in retention.FILES]
+                        if any(fingerprint(p.lstat()) != plan.groups["models"][p] for p in paths):
+                            raise ValueError("模型已变化")
+                        retention.purge(home, job, number, result)
+                        removed += sum(plan.groups["models"][p][-1] for p in paths)
+                except (OSError, ValueError, RuntimeError):
+                    failed += 1
         if "trash" in keys:
             for folder, (category, key) in plan.trash.items():
                 try:

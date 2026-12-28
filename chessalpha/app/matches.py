@@ -2,9 +2,12 @@
 
 from contextlib import ExitStack
 from copy import deepcopy
-from threading import Condition, Thread
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Condition, Event, Thread
 
 from ..training import arena, registry
+from . import checkpoints
 from .library import labels
 
 
@@ -41,6 +44,8 @@ def player(data, available):
     for kind in ("nnue", "policy"):
         key = data.get(kind)
         if key is not None:
+            if isinstance(key, str) and key.startswith("pt:") and key not in available:
+                raise ValueError("检查点已更新或清理，请刷新模型列表")
             if not isinstance(key, str) or key not in available or available[key]["kind"] != kind:
                 raise ValueError("模型不可用，请重新选择")
             if kind == "policy" and mode == "ab":
@@ -53,7 +58,7 @@ def player(data, available):
 
 
 class Match:
-    def __init__(self, root, params):
+    def __init__(self, root, params, interpreter=None):
         self.home = registry.namespace(root, params["variant"])
         start = params.get("start", "startpos")
         if not isinstance(start, str) or not 1 <= len(start) <= 256:
@@ -65,6 +70,13 @@ class Match:
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
         available = {m["key"]: m for m in catalog(self.home)}
+        needs_export = any(
+            isinstance(p.get(k), str) and p[k].startswith("pt:")
+            for p in players if isinstance(p, dict) for k in ("policy", "nnue")
+        )
+        if needs_export:
+            snapshots = checkpoints.catalog(self.home)
+            available.update((key, m) for key, (_, m) in snapshots.items())
         self.config = {
             "variant": self.home.name,
             "start": start,
@@ -77,33 +89,82 @@ class Match:
         self.condition = Condition()
         self.records = []
         self.worker = Thread(target=self._run, daemon=True)
-        with ExitStack() as stack:
-            self.engines = []
-            for p in self.config["players"]:
-                selection = {k: p[k] for k in ("nnue", "policy")}
-                engine = arena.engine(self.home, selection, self.config["threads"])
-                self.engines.append(stack.enter_context(engine))
-            with self.engines[0].game(self.home.name, start=start) as game:
-                board = game.snapshot()
-                if board["result"] != "*":
-                    raise ValueError("起始局面已终局")
-            self.start_fen = board["fen"]
-            self.openings = [[]] * max(1, games // 2)
-            if start == "startpos" and games > 2:
-                self.openings[1:] = arena.openings(self.engines[0], self.home.name, games // 2 - 1)
-            self.data = {
-                "state": "running",
-                "config": self.config,
-                "board": board,
-                "first": 0,
-                "game": 1,
-                "results": [],
-                "wins": [0, 0],
-                "draws": 0,
-                "truncated": 0,
-                "stats": [dict(moves=0, elapsed_ms=0) for _ in players],
-            }
-            self.resources = stack.pop_all()
+        self.stopped = Event()
+        self.data = {"state": "preparing", "config": self.config}
+        self.resources = ExitStack()
+        self.exports = {}
+        self.paths = []
+        try:
+            if needs_export:
+                if interpreter is None:
+                    raise ValueError("测试检查点需要训练组件")
+                self.python = interpreter()
+                self.temp = TemporaryDirectory(dir=self.home, prefix=".match-")
+                self.resources.callback(self.temp.cleanup)
+                self._freeze(snapshots)
+            else:
+                self._prepare()
+        except Exception:
+            self.resources.close()
+            raise
+
+    def _freeze(self, snapshots):
+        # Pin both sides before returning from start, even if one is a rolling candidate.
+        frozen = {}
+        for p in self.config["players"]:
+            paths = {}
+            for kind in ("policy", "nnue"):
+                key = p[kind]
+                if not key:
+                    continue
+                if key not in frozen:
+                    if key in snapshots:
+                        source = snapshots[key][0]
+                    else:
+                        source = registry.models(self.home, {kind: key})[kind]
+                    target = Path(self.temp.name) / f"{len(frozen)}{source.suffix}"
+                    checkpoints.freeze(source, target, key)
+                    frozen[key] = target
+                    if key in snapshots:
+                        self.exports[target] = kind
+                paths[kind] = frozen[key]
+            self.paths.append(paths)
+
+    def _prepare(self):
+        if self.exports:
+            for source, kind in self.exports.items():
+                output = checkpoints.convert(self.python, self.home.name, source, kind, self.stopped)
+                for paths in self.paths:
+                    if paths.get(kind) == source:
+                        paths[kind] = output
+        self.engines = []
+        for i, p in enumerate(self.config["players"]):
+            if self.stopped.is_set():
+                raise InterruptedError
+            threads = self.config["threads"]
+            if self.exports:
+                engine = arena.engine_from_paths(self.home, self.paths[i], threads)
+            else:
+                engine = arena.engine(self.home, {k: p[k] for k in ("nnue", "policy")}, threads)
+            self.engines.append(self.resources.enter_context(engine))
+        if self.exports:
+            self.temp.cleanup()
+        start, games = self.config["start"], self.config["games"]
+        with self.engines[0].game(self.home.name, start=start) as game:
+            board = game.snapshot()
+            if board["result"] != "*":
+                raise ValueError("起始局面已终局")
+        self.start_fen = board["fen"]
+        self.openings = [[]] * max(1, games // 2)
+        if start == "startpos" and games > 2:
+            self.openings[1:] = arena.openings(self.engines[0], self.home.name, games // 2 - 1)
+        with self.condition:
+            if self.stopped.is_set():
+                raise InterruptedError
+            self.data.update(
+                state="running", board=board, first=0, game=1, results=[], wins=[0, 0],
+                draws=0, truncated=0, stats=[dict(moves=0, elapsed_ms=0) for _ in self.engines],
+            )
 
     def start(self):
         try:
@@ -114,7 +175,7 @@ class Match:
 
     def active(self):
         with self.condition:
-            return self.data["state"] in ("running", "paused", "stopping")
+            return self.data["state"] in ("preparing", "running", "paused", "stopping")
 
     def close(self):
         if self.active():
@@ -129,6 +190,7 @@ class Match:
                 return self.records[index]
             if action == "stop":
                 if self.active():
+                    self.stopped.set()
                     self.data["state"] = "stopping"
             elif action == "pause" and state == "running":
                 self.data["state"] = "paused"
@@ -143,6 +205,8 @@ class Match:
     def _run(self):
         try:
             with self.resources:
+                if self.exports:
+                    self._prepare()
                 for index in range(self.config["games"]):
                     self._game(index, self.openings[index // 2])
             state = "done"

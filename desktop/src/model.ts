@@ -1,4 +1,5 @@
 export type Variant = "chess" | "xiangqi"
+export type MatchTarget = { variant: Variant; key?: string; job?: string; round?: number }
 export type Config = {
   [key: string]: number | boolean | string | undefined
   mode?: "auto" | "ab" | "puct" | "hybrid"

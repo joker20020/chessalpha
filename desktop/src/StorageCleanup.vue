@@ -7,6 +7,7 @@ const entries = {
   temporary: ["日志和中间文件", "已完成任务的运行日志、临时训练分片和已入库的自博弈副本。"],
   snapshots: ["历史快照", "删除已完成任务的分步快照，保留各轮最终检查点。"],
   checkpoints: ["最终检查点", "删除已完成任务的 train.pt，无法再从这些文件导出或续训。已发布模型保留。"],
+  models: ["过期候选模型", "按已完成自博弈任务的保留设置永久删除旧版本。旧任务默认留最近 2 个、每 10 轮和最佳评测版本。已选用、命名或被引用的模型受保护。"],
   labels: ["教师评分缓存", "已生成的数据集保留。再次标注时需要重新搜索。"],
   replays: ["历史自博弈回放", "保留最近一批和未完成任务所需的回放。清理后无法再用旧轮次训练。"],
   trash: ["清空回收站", "永久删除回收站内可清理的模型、数据集和已完成任务，无法恢复。"],
@@ -105,7 +106,7 @@ onMounted(refresh)
               <small>{{ entries[key][1] }}</small>
             </span>
             <span class="amount">{{ size(view.groups[key].bytes) }}
-              <small v-if="view.groups[key].count">{{ view.groups[key].count }} {{ key === "trash" ? "项" : "个文件" }}</small>
+              <small v-if="view.groups[key].count">{{ view.groups[key].count }} {{ key === "trash" ? "项" : key === "models" ? "个模型" : "个文件" }}</small>
             </span>
           </label>
         </div>

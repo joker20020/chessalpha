@@ -136,7 +136,16 @@ group(
     TRAIN,
     ("save_every", "每隔多少次更新保存 · 0 关闭", 500, 0, 10000000),
     ("save_epochs", "每隔多少遍保存 · 0 关闭", 1, 0, 10000),
-    ("keep_checkpoints", "保留检查点总数", 2, 1, 1000),
+    ("keep_checkpoints", "保留训练检查点数", 2, 1, 1000),
+)
+
+group(
+    "模型保留",
+    ("rounds",),
+    ("auto_prune_models", "自动清理过期候选模型", True),
+    ("keep_models", "保留最近模型数", 2, 1, 9999),
+    ("keep_model_every", "每隔多少轮保留 · 0 关闭", 10, 0, 9999),
+    ("keep_best_model", "保留最佳评测模型", True),
 )
 
 group("基本参数", ("nnue",), ("relabel", "重新生成教师评分", False))

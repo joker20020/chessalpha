@@ -44,7 +44,7 @@ class Trainer:
     def running(self):
         return self.process is not None and self.process.poll() is None
 
-    def start(self, home, uid):
+    def interpreter(self):
         python = (
             league.ROOT / "trainer/python.exe"
             if self.installed
@@ -61,6 +61,10 @@ class Trainer:
             raise ValueError(
                 "未找到训练环境，请先在仓库根目录运行 uv sync --locked --group train"
             )
+        return python
+
+    def start(self, home, uid):
+        python = self.interpreter()
         folder = league.job_dir(home, uid)
         (folder / "stop").unlink(missing_ok=True)
         status = registry.read(folder / "status.json")

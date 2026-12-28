@@ -15,7 +15,7 @@ import DataManager from "./DataManager.vue"
 import TeacherSelect from "./TeacherSelect.vue"
 import ModelExport from "./ModelExport.vue"
 import Presets from "./Presets.vue"
-import type { Variant } from "./model"
+import type { MatchTarget, Variant } from "./model"
 
 type Model = {
   name?: string
@@ -65,6 +65,8 @@ type Job = {
   selfplay_eval?: string
   model_id?: string
   q_rows?: number
+  pruned_models?: number
+  retention_warning?: string
   device?: string
   pairs_done?: number
   dataset?: string
@@ -103,7 +105,7 @@ const props = defineProps<{
   variant: Variant
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
-const emit = defineEmits<{ view: [boolean]; preview: [record: object]; play: [v: Variant] }>()
+const emit = defineEmits<{ view: [boolean]; preview: [record: object]; play: [v: Variant]; test: [MatchTarget] }>()
 const variant = ref(props.variant)
 const names = { xiangqi: "中国象棋", chess: "国际象棋" }
 const tasks = { nnue: "局面评估", policy: "策略与价值", generate: "只生成棋谱", rounds: "自博弈训练" }
@@ -321,7 +323,9 @@ const notes: Record<string, string> = {
     "每轮更新次数大于 0 时替代训练遍数，数据用完后重新打乱。自博弈先按轮数筛选，再保留最新局面。未达到回放预热数量时只生成数据。",
   优化器: "训练批大小按局面计。学习率从每轮第一次更新起线性升至目标值，预热设为 0 可直接使用目标值。",
   检查点:
-    "更新间隔与遍数间隔任一满足就保存。正常结束和训练中手动停止时也会保存。保留总数覆盖本任务所有轮次，含最新一次。",
+    "仅控制断点续训用的 train.pt 和分步快照，跨轮计数，含最新一次。每隔指定更新次数或遍数保存，正常结束和训练中手动停止时也会保存。",
+  模型保留:
+    "每轮结束后永久删除本任务的过期候选模型。最近版本、指定轮次和最佳评测版本合并保留。当前选用、最近晋级、已命名、已备注或被预设及未完成任务引用的版本受保护。",
   "NNUE 标注": "深度为 0 时只用胜负和。深度大于 0 时用 Alpha-Beta 标注，默认教师使用基础评估。多线程按棋局并行，恢复任务时复用已标注的棋局。",
   并行与批推理:
     "并发局数 × 每树线程不能超过搜索线程总数。推理 GPU 独立于训练设备，填 -1 使用 CPU，填 0 使用第一张可见显卡。需要 CUDA 版 ONNX Runtime。无权重时不做网络推理，评测组批上限受评测线程数限制。",
@@ -759,6 +763,7 @@ onUnmounted(() => {
     @back="manager = false"
     @refresh="refreshManager"
     @preview="emit('preview', $event)"
+    @test="emit('test', $event)"
     @resume="resumeJob"
     @use="fromLibrary"
     @reuse="reuse"
@@ -1065,7 +1070,7 @@ onUnmounted(() => {
           v-for="(group, name) in groups"
           :key="name"
           class="section"
-          :open="name === '更新与回放' || name === 'NNUE 网络结构'"
+          :open="name === '更新与回放' || name === 'NNUE 网络结构' || name === '模型保留'"
         >
           <summary>
             {{ name }} <small>{{ Object.keys(group).length }} 项</small>
@@ -1080,6 +1085,7 @@ onUnmounted(() => {
             </div>
           </template>
           <p v-else>{{ notes[name] }}</p>
+          <p v-if="name === '模型保留' && fields.skip_eval">已跳过评测，本任务不会产生最佳评测模型。</p>
           <p v-if="name === '优化器' && trainsPolicy">
             Q 占比控制搜索与终局的混合。旧回放和棋谱只用已知结果，有 Q 的截断局可单独学习搜索价值。EMA 平滑每轮导出的权重。
           </p>
@@ -1124,7 +1130,15 @@ onUnmounted(() => {
       <small v-else-if="kind === 'rounds'"
         >计划 {{ +fields.games * +fields.rounds }} 局 · 每轮
         {{ updates ? updates + " 次更新" : fields.epochs + " 遍" }} · 训练批 {{ fields.batch }} ·
-        回放预热 {{ fields.warmup_samples }} 个局面</small
+        回放预热 {{ fields.warmup_samples }} 个局面
+        <br />
+        <template v-if="fields.auto_prune_models">
+          自动清理旧模型 · 保留最近 {{ fields.keep_models }} 个
+          <template v-if="fields.keep_model_every">及每 {{ fields.keep_model_every }} 轮的版本</template>
+          <template v-if="fields.keep_best_model && !fields.skip_eval">、最佳评测模型</template>
+          和受保护版本
+        </template>
+        <template v-else>自动清理已关闭，保留所有候选模型</template></small
       >
     </fieldset>
     <div v-if="!modelOnly" class="row launch">
@@ -1169,6 +1183,8 @@ onUnmounted(() => {
     <div v-if="job && !modelOnly" id="train-job" :data-state="job.state" class="summary">
       <div class="row">
         <strong>{{ taskName }} · {{ phases[job.state === "running" ? job.phase : job.state] }}</strong>
+        <button v-if="['rounds', 'nnue', 'policy'].includes(job.kind)" id="test-checkpoint"
+          :disabled="pending" @click="emit('test', { variant, job: job.uid })">测试最新检查点</button>
         <span v-if="job.round"
           >{{ job.rounds! > 1 ? "第 " + job.round + " / " + job.rounds + " 轮" : "" }}　{{
             job.device?.toUpperCase()
@@ -1242,6 +1258,8 @@ onUnmounted(() => {
         <template v-else-if="job.model_id"> · {{ job.model_id === "classical-v1" ? "基础评估" : "NNUE " + job.model_id }}</template>
         <template v-if="job.q_rows"> · Q 标签 {{ job.q_rows.toLocaleString() }} 个</template>
       </small>
+      <small v-if="job.pruned_models">本任务已清理 {{ job.pruned_models }} 个过期候选模型，轮次记录仍可查看。</small>
+      <small v-if="job.retention_warning" role="status">{{ job.retention_warning }}</small>
       <p v-if="job.arena">
         评测 {{ job.arena.wins }} 胜 {{ job.arena.draws }} 和 {{ job.arena.losses }} 负 ·
         {{ job.arena.truncated }} 截断　95% 区间 {{ job.arena.ci.map(percent).join(" – ") }} ·
@@ -1264,7 +1282,7 @@ onUnmounted(() => {
     </small>
     <div v-for="m in info?.versions" :key="m.key" class="row version" :data-kind="m.kind">
       <div>
-        <strong>{{ label(m) }}</strong
+        <strong>{{ label(m) }}{{ !m.imported && m.kind === 'policy' ? ' · 第 ' + m.key.split('-')[1] + ' 轮' : '' }}</strong
         >　{{ new Date(m.created * 1000).toLocaleString()
         }}<small>{{ m.name || m.id }}
           <template v-if="m.imported"> · 外部模型 · 仅推理</template>
@@ -1287,6 +1305,7 @@ onUnmounted(() => {
       <button v-else :disabled="pending" class="use-model" @click="request('select', { key: m.key })">
         选用
       </button>
+      <button class="test-model" :disabled="pending" @click="emit('test', { variant, key: m.key })">对局测试</button>
       <ModelExport :variant="variant" :model-key="m.key" :rpc="rpc" />
     </div>
   </div>

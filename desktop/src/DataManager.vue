@@ -4,7 +4,7 @@ import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload
 import ModelExport from "./ModelExport.vue"
 import DatasetBuilder from "./DatasetBuilder.vue"
 import StorageCleanup from "./StorageCleanup.vue"
-import type { Variant } from "./model"
+import type { MatchTarget, Variant } from "./model"
 
 const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站", storage: "存储清理" }
 type Category = keyof typeof tabs
@@ -31,6 +31,8 @@ type Item = {
 type Round = {
   round: number
   checkpoints: number
+  candidate?: string
+  model_pruned?: boolean
   replay: boolean
   rows?: number
   train_rows?: number
@@ -84,6 +86,7 @@ const emit = defineEmits<{
   refresh: [clearedReplay?: boolean]
   importModel: []
   preview: [object]
+  test: [MatchTarget]
   resume: [string]
   use: [string, string]
   reuse: [string, Record<string, unknown>]
@@ -461,11 +464,13 @@ onMounted(() => run(async () => {
         </button>
         <button
           v-if="item.category === 'model'" id="manage-model-selection"
-          :disabled="modelBusy || busy"
+          :disabled="busy || upload != null"
           @click="emit('use', item.selected ? 'unselect' : 'select', item.key)"
         >
           {{ item.selected ? '取消选用' : '选用模型' }}
         </button>
+        <button v-if="item.category === 'model'" id="manage-test-model" :disabled="busy"
+          @click="emit('test', { variant, key: item.key })">对局测试</button>
         <ModelExport v-if="item.category === 'model'" :key="item.key"
           :variant="variant" :model-key="item.key" :rpc="rpc" />
       </div>
@@ -484,6 +489,7 @@ onMounted(() => run(async () => {
               <th>损失 / 验证</th>
               <th>胜和负</th>
               <th>检查点</th>
+              <th v-if="item.kind === 'rounds'">候选模型</th>
               <th></th>
             </tr>
           </thead>
@@ -500,7 +506,15 @@ onMounted(() => run(async () => {
                 </template>
                 <template v-else>{{ r.eval_skipped ? "跳过评测" : "—" }}</template>
               </td>
-              <td>{{ r.checkpoints }}</td>
+              <td>{{ r.checkpoints }}
+                <button v-if="r.checkpoints && !item.trash && !modelOnly" class="test-round-checkpoint"
+                  @click="emit('test', {variant, job: item.key, round: r.round})">测试</button>
+              </td>
+              <td v-if="item.kind === 'rounds'">
+                <button v-if="r.candidate && !r.model_pruned && !item.trash" class="test-candidate"
+                  @click="emit('test', {variant, key: r.candidate})">对局测试</button>
+                <template v-else>{{ r.model_pruned ? "已清理" : r.candidate ? "已生成" : "—" }}</template>
+              </td>
               <td>
                 <button
                   v-if="r.replay && !item.trash"
