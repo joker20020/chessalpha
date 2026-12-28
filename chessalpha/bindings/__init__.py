@@ -178,12 +178,25 @@ class Runtime(_Resource):
         batch_size=None,
         queue_size=64,
         batch_us=500,
+        inference_gpu=-1,
     ):
         dll = load_library(library)
         handle = C.c_void_p()
         paths = {k: os.fspath(v) for k, v in (models or {}).items()}
         settings = {"schema": 1, "threads": threads, "models": paths}
+        if type(inference_gpu) is not int or not -1 <= inference_gpu <= 127:
+            raise ValueError("invalid inference GPU index")
         if policies:
+            if inference_gpu >= 0:
+                # Load the CUDA/cuDNN libraries shipped with the training environment
+                # before the native runtime loads the ORT provider plugin.
+                try:
+                    import torch
+                except ImportError as exc:
+                    raise ModelError("CUDA 推理需要安装 cuda 依赖组") from exc
+                if inference_gpu >= torch.cuda.device_count():
+                    raise ModelError(f"CUDA 推理设备 {inference_gpu} 不可用，请检查可见 GPU 编号")
+                settings["inference_gpu"] = inference_gpu
             settings.update(
                 policies={k: os.fspath(v) for k, v in policies.items()},
                 ort=ort_path(),
@@ -193,7 +206,12 @@ class Runtime(_Resource):
             if batch_size is not None:
                 settings["batch_size"] = batch_size
         config = json.dumps(settings).encode()
-        _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
+        try:
+            _check(dll, dll.ca_runtime_create(config, C.byref(handle)))
+        except ModelError as exc:
+            if policies and inference_gpu >= 0:
+                raise ModelError(f"CUDA 推理初始化失败，请检查模型和 onnxruntime-gpu 环境。{exc}") from exc
+            raise
         self._destroy = dll.ca_runtime_destroy
         self._own(dll, handle, self._destroy)
 

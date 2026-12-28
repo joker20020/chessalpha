@@ -116,7 +116,8 @@ source = { editable = "../../" }
 cuda = [
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "onnx", specifier = "==1.18.0" },
-    { name = "onnxruntime", specifier = "==1.23.2" },
+    { name = "onnxruntime", marker = "(platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32')", specifier = "==1.23.2" },
+    { name = "onnxruntime-gpu", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = "==1.23.2" },
     { name = "torch", marker = "sys_platform != 'darwin'", specifier = "==2.8.0", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "chessalpha", group = "cuda" } },
     { name = "torch", marker = "sys_platform == 'darwin'", specifier = "==2.8.0" },
     { name = "zstandard", specifier = ">=0.23,<1" },

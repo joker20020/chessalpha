@@ -18,10 +18,17 @@ dev = [
 ]
 policy = ["onnx==1.18.0", "onnxruntime==1.23.2"]
 train = ["torch==2.8.0", "numpy>=1.26,<3", "zstandard>=0.23,<1", { include-group = "policy" }]
-cuda = ["torch==2.8.0", "numpy>=1.26,<3", "zstandard>=0.23,<1", { include-group = "policy" }]
+cuda = [
+    "torch==2.8.0", "numpy>=1.26,<3", "zstandard>=0.23,<1", "onnx==1.18.0",
+    "onnxruntime-gpu==1.23.2 ; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "onnxruntime==1.23.2 ; (sys_platform != 'linux' or platform_machine != 'x86_64') and (sys_platform != 'win32' or platform_machine != 'AMD64')",
+]
 
 [tool.uv]
-conflicts = [[{ group = "train" }, { group = "cuda" }]]
+conflicts = [
+    [{ group = "train" }, { group = "cuda" }],
+    [{ group = "policy" }, { group = "cuda" }],
+]
 
 [tool.uv.sources]
 torch = [

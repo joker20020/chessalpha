@@ -21,6 +21,7 @@ def engine(home, selection, threads=1, config=None):
         policies={home.name: paths["policy"]} if "policy" in paths else {},
         batch_size=config["inference_batch"] or min(threads, 8),
         batch_us=config["batch_us"],
+        inference_gpu=config["inference_gpu"],
         queue_size=config["queue_size"],
     )
 
@@ -162,6 +163,8 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
                 simulations=config["eval_simulations"],
                 tactical_simulations=config["tactical_simulations"],
             )
+        if config["inference_gpu"] >= 0:
+            spec["inference_gpu"] = config["inference_gpu"]
         log = read(path, {"spec": spec, "pairs": []})
         if log["spec"] != spec:
             raise ValueError("arena configuration changed")

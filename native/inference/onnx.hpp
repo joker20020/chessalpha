@@ -62,6 +62,9 @@ class Onnx final:public Backend {
     Owned<OrtSession> session{api.ReleaseSession};
     Owned<OrtMemoryInfo> memory{api.ReleaseMemoryInfo};
     int channels,height,width,actions;
+    size_t cuda_batch;
+    // The session belongs to one batch worker. Reuse its host buffers.
+    std::vector<float> input,policy,values;
     std::string identity;
 
     void check(OrtStatus* status) const {
@@ -71,9 +74,9 @@ class Onnx final:public Backend {
         throw nnue::ModelError(error);
     }
 public:
-    Onnx(const std::string& library,const std::string& file,bool xq):
+    Onnx(const std::string& library,const std::string& file,bool xq,int gpu,int batch):
         api(ort_api(library)),channels(xq?66:60),height(xq?10:8),width(xq?9:8),
-        actions(xq?8100:4184) {
+        actions(xq?8100:4184),cuda_batch(gpu>=0?batch:0) {
         std::ifstream stream(nnue::utf8_path(file),std::ios::binary|std::ios::ate);
         auto size=stream.tellg();
         if (size<=0 || size>512*1024*1024) throw nnue::ModelError("invalid ONNX model size");
@@ -86,6 +89,17 @@ public:
         check(api.CreateSessionOptions(&opt.ptr));
         check(api.SetIntraOpNumThreads(opt.ptr,1));
         check(api.SetInterOpNumThreads(opt.ptr,1));
+        if (gpu>=0) {
+            Owned<OrtCUDAProviderOptionsV2> cuda(api.ReleaseCUDAProviderOptions);
+            check(api.CreateCUDAProviderOptions(&cuda.ptr));
+            // Self-play produces many batch sizes. Avoid exhaustive cuDNN tuning
+            // on each new size and keep FP32 parity with CPU search.
+            auto device=std::to_string(gpu);
+            const char* keys[]={"device_id","cudnn_conv_algo_search","use_tf32"};
+            const char* values[]={device.c_str(),"HEURISTIC","0"};
+            check(api.UpdateCUDAProviderOptions(cuda.ptr,keys,values,3));
+            check(api.SessionOptionsAppendExecutionProvider_CUDA_V2(opt.ptr,cuda.ptr));
+        }
         check(api.CreateSessionFromArray(env.ptr,data.data(),data.size(),opt.ptr,&session.ptr));
         check(api.CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory.ptr));
         Owned<OrtModelMetadata> meta(api.ReleaseModelMetadata);
@@ -106,13 +120,18 @@ public:
     }
     std::string id() const override { return identity; }
     Predictions run(const Batch& batch) override {
-        int64_t n=batch.size();
-        std::vector<float> input,policy(n*actions),values(n);
+        // Changing the batch size rebuilds cuDNN convolution plans. Keep CUDA
+        // shapes stable without waiting for extra games or returning padded rows.
+        int64_t n=std::max(cuda_batch,batch.size());
+        input.clear();
         input.reserve(n*channels*height*width);
         for (const auto& row:batch) {
             if (row.size()!=size_t(channels*height*width)) throw nnue::ModelError("bad input shape");
             input.insert(input.end(),row.begin(),row.end());
         }
+        input.resize(n*channels*height*width,0.f);
+        policy.resize(n*actions);
+        values.resize(n);
         Owned<OrtValue> x(api.ReleaseValue),pi(api.ReleaseValue),v(api.ReleaseValue);
         auto bind=[&](auto& t,auto& floats,std::initializer_list<int64_t> shape){
             check(api.CreateTensorWithDataAsOrtValue(memory.ptr,floats.data(),floats.size()*sizeof(float),
@@ -127,7 +146,8 @@ public:
         OrtValue* outputs[]={pi.ptr,v.ptr};
         check(api.Run(session.ptr,nullptr,in,inputs,1,out,2,outputs));
         Predictions result;
-        for (int i=0;i<n;++i) {
+        result.reserve(batch.size());
+        for (size_t i=0;i<batch.size();++i) {
             auto begin=policy.begin()+i*actions;
             result.push_back({{begin,begin+actions},values[i]});
         }

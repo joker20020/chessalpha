@@ -25,6 +25,28 @@ def buffers(variant, n, pin=False):
     )
 
 
+def mirror_positions(variant, x, mask, pi, selected):
+    """Reflect the same rows in all history planes and both endpoints of each move."""
+    _, height, width, _ = SHAPES[variant]
+    regular = (height * width) ** 2
+    if variant == "chess":
+        # Four history frames of 13 planes precede the four castling flags.
+        # The e-file king's start square has no reflected castling equivalent.
+        selected = selected & ~x[:, 52:56, 0, 0].bool().any(dim=1)
+
+    def actions(t):
+        moves = t[:, :regular].reshape(-1, height, width, height, width)
+        reflected = moves.flip((2, 4)).flatten(1)
+        if variant == "chess":
+            # The 22 promotion file pairs reverse in order. Keep Q/R/B/N intact.
+            promotions = t[:, regular:].reshape(-1, 22, 4).flip(1).flatten(1)
+            reflected = torch.cat((reflected, promotions), dim=1)
+        return torch.where(selected[:, None], reflected, t)
+
+    planes = torch.where(selected[:, None, None, None], x.flip(-1), x)
+    return planes, actions(mask), actions(pi)
+
+
 def train(
     directories,
     variant,
@@ -38,6 +60,7 @@ def train(
     seed=42,
     lr=0.001,
     amp=False,
+    mirror=False,
     save_every=100,
     save_epochs=1,
     keep_checkpoints=1,
@@ -94,6 +117,7 @@ def train(
         "batch": batch,
         "lr": lr,
         "mixed": mixed,
+        "mirror": mirror,
         "initial": digest(initial) if initial else None,
         "manifests": [digest(Path(d) / "manifest.json") for d in directories],
     }
@@ -115,6 +139,7 @@ def train(
             {
                 **optimizer.options(0, 0.01, 0.0, 0.9, 0.999, 1e-8),
                 "architecture": settings.architecture({}),
+                "mirror": False,
                 "updates_per_round": 0,
                 "replay_capacity": 0,
                 "shuffle_rows": 512,
@@ -194,6 +219,10 @@ def train(
                             save(source.cursor())
                             raise InterruptedError
                         continue
+                    if mirror:
+                        # The checkpoint already saves the RNG for this device.
+                        selected = torch.rand(n, device=device) < 0.5
+                        x, mask, pi = mirror_positions(variant, x, mask, pi, selected)
                     rate = optimizer.learning_rate(optim, config, steps)
                     optim.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device, enabled=mixed):

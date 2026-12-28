@@ -29,6 +29,7 @@ group(
 )
 group("基本参数", TRAIN, ("epochs", "训练遍数", 2, 1, 10000))
 group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
+group("基本参数", POLICY, ("skip_eval", "跳过评测", False))
 group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 
@@ -54,6 +55,7 @@ group(
     POLICY,
     ("updates_per_round", "每轮更新次数 · 0 按遍", 0, 0, 10000000),
     ("shuffle_rows", "打乱窗口 · 局面", 512, 1, 16384),
+    ("mirror", "左右镜像增强 · 50%", False),
 )
 group(
     "更新与回放",
@@ -113,6 +115,7 @@ group(
     "并行与批推理",
     TREE,
     ("inference_batch", "批推理上限 · 0 自动", 4, 0, 128),
+    ("inference_gpu", "推理 GPU 编号 · -1 使用 CPU", -1, -1, 127),
     ("batch_us", "组批等待 · 微秒", 0, 0, 100000),
     ("queue_size", "推理队列容量", 64, 1, 4096),
 )
@@ -278,6 +281,8 @@ def normalize(kind, options):
         cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])
         if cfg["warmup_samples"] > min(cap, cfg["replay_capacity"] or cap):
             raise ValueError("回放预热数量超过当前容量或轮数可产生的最大局面数")
+    if kind in POLICY and cfg["skip_eval"]:
+        cfg["auto_promote"] = False
     if kind in POLICY and not (cfg["value_weight"] or cfg["policy_weight"]):
         raise ValueError("策略和价值损失权重不能同时为零")
     return cfg

@@ -34,6 +34,7 @@ def main():
     )
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--batch-us", type=int, default=500)
+    parser.add_argument("--inference-gpu", type=int, default=-1, help="visible CUDA index, -1 for CPU")
     parser.add_argument("--ab-nodes", type=int, default=100000)
     args = parser.parse_args()
     mode = args.mode or (
@@ -55,6 +56,7 @@ def main():
                 policies={args.variant: args.policy} if args.policy else {},
                 batch_size=args.batch_size,
                 batch_us=args.batch_us,
+                inference_gpu=args.inference_gpu,
                 models={args.variant: args.nnue} if args.nnue else {},
             ) as runtime,
             runtime.game(args.variant, start=fen, moves=args.moves) as game,

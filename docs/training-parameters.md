@@ -1,6 +1,6 @@
 # 训练参数与三轮示例
 
-先按 [README](../README.md) 编译 ABI 7 并安装训练依赖。桌面端在「训练」选棋种和任务，再展开「高级设置与预设」。鼠标悬停在数字标签上可查看参数名和范围。每个棋种和任务可分别保存多份命名预设，包含起始局面和设备。填写名称点「另存为新预设」，选中已有条目后可载入、重命名、覆盖或删除。覆盖和删除都要确认。旧版单槽预设会在首次访问对应任务时迁移。载入时请另选数据集及初始模型。恢复已创建的任务会使用原配置，调整参数后请新建任务。
+先按 [README](../README.md) 编译 ABI 7 并安装训练依赖。桌面端在「训练与模型」选棋种和任务，再展开「高级设置与预设」。鼠标悬停在数字标签上可查看参数名和范围。每个棋种和任务可分别保存多份命名预设，包含起始局面和设备。填写名称点「另存为新预设」，选中已有条目后可载入、重命名、覆盖或删除。覆盖和删除都要确认。旧版单槽预设会在首次访问对应任务时迁移。载入时请另选数据集及初始模型。恢复已创建的任务会使用原配置，调整参数后请新建任务。
 
 ## 选择训练规模
 
@@ -21,6 +21,24 @@
 uv run --locked --group train python -m chessalpha.training.league --variant chess --kind rounds --root runs/params --device cpu --rounds 3 --games 2 --simulations 6 --plies 4 --bootstrap --follow-candidate --updates-per-round 5 --replay-capacity 11 --replay-rounds 0 --warmup-samples 10 --batch 4 --warmup-steps 3 --save-every 2 --save-epochs 0 --keep-checkpoints 3 --eval-plies 4
 ```
 
+## GPU 推理与镜像增强
+
+在 Linux 或 Windows x86-64 上用 `uv sync --locked --group cuda` 安装含 CUDA 的 ONNX Runtime，再用 `uv run --locked --group cuda python -m chessalpha.build` 编译原生引擎。不要在同一个环境中混装 `onnxruntime` 和 `onnxruntime-gpu`。
+
+在「并行与批推理」设置推理 GPU 编号。默认 `-1` 使用 CPU，`0` 选择第一张可见显卡。编号按 `CUDA_VISIBLE_DEVICES` 过滤后的顺序计算。显式选择的 GPU 不可用时，加载策略模型会报错。自博弈与配对评测共用此选项，首次无权重引导仍由 CPU 搜索。训练设备由 `--device` 单独控制。生成、训练和评测按顺序运行。
+
+CUDA 推理用零填充未满的批次，保持输入形状固定，只返回实际请求的结果。导入的策略模型应对各局面独立预测。建议从每树 1 线程、并发 16 局、批上限 8 或 16 开始测试。批上限过大会增加填充开销。
+
+以下命令在同一张显卡上进行两轮短测。若系统有两张可见显卡，可改为 `--inference-gpu 1`，让第一张卡训练、第二张卡推理。正式训练时增加局数和步限，观察有效胜负标签比例。
+
+```bash
+uv run --locked --group cuda python -m chessalpha.training.league --root runs/gpu-test --kind rounds --variant xiangqi --bootstrap --device cuda --amp --inference-gpu 0 --mirror --threads 16 --active 16 --workers-per-tree 1 --inference-batch 16 --batch-us 0 --games 16 --rounds 2 --simulations 32 --plies 32 --eval-plies 8 --epochs 1 --batch 128 --no-auto-promote
+```
+
+国际象棋把上例的 `--variant xiangqi` 换成 `--variant chess`。在任一棋种的「自博弈训练」或「策略与价值」中打开「更新与回放 → 左右镜像增强」（`--mirror`）。每次读取符合条件的样本后，以 50% 概率同步翻转所有历史局面、合法走法掩码和策略分布的起点与终点。胜负标签、回放文件和每遍样本数保持不变。默认关闭。中断恢复沿用原设置和随机状态。
+
+国际象棋中，任一方仍有王车易位权的局面保持原样，即使当前易位路线被阻挡。双方均失去易位权后，镜像会同步翻转吃过路兵目标格、升变前后的兵线，并保留升变的棋子类型。
+
 ## 如何控制训练量
 
 | 目标 | 命令行选项及默认值 | 实际行为 |
@@ -39,6 +57,8 @@ uv run --locked --group train python -m chessalpha.training.league --variant che
 每轮训练建立新的优化器和学习率计划。勾选沿用实验模型会继承上一轮训练出的网络权重。默认按正式晋级结果选择下一轮模型。中断恢复则继续原轮次的优化器、随机状态与采样位置。
 
 ## 搜索与评测
+
+在「自博弈训练」或「策略与价值」中勾选「跳过评测」，或在上例中追加 `--skip-eval`。这会跳过战术测试和配对对局，关闭自动晋级。每轮仍保存并校验候选模型，训练记录会显示「跳过评测」。多轮训练建议保持「下轮使用上一轮实验模型」开启，否则会沿用原基准。保留默认设置或使用 `--no-skip-eval` 可正常评测。`--no-auto-promote` 单独使用时仍会评测。
 
 - **并行和推理**　`--threads 8 --active 2 --workers-per-tree 0`。每树线程为 0 时按搜索线程总数除以并发局数向下取整。并发局数不能超过每轮局数，总分配不能超过搜索线程数。`--write-queue 4` 按局计。`--inference-batch 4 --batch-us 0 --queue-size 64` 控制 ONNX 推理批上限、等待微秒和请求队列。手动设批上限为 0 时启用自动模式，批大小为线程数与 8 中的较小值，评测还限制在单方评测线程数以内。无权重引导阶段不使用策略网络推理。
 - **MCTS**　`--cpuct 1.5 --tree-mb 128 --virtual-visits --virtual-loss 1`。内存按树计。自博弈探索使用 `--noise 0.25 --alpha 0.3 --temperature 1 --temperature-plies 20`。评测不加噪声。`--seed 42` 是基础种子，任务 ID、轮次、局号及并行调度也会影响结果。

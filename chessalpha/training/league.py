@@ -28,6 +28,11 @@ KINDS = ("generate", "policy", "rounds", "nnue", "import")
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def default_root():
+    """Share the project or installation root regardless of the launch directory."""
+    return ROOT / "runs" / "league"
+
+
 def job_dir(home, uid):
     if not re.fullmatch("[0-9a-f]{32}", uid):
         raise ValueError("无效任务 ID")
@@ -273,6 +278,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             initial=initial,
             architecture=settings.architecture(cfg),
             amp=cfg["amp"],
+            mirror=cfg["mirror"],
             updates_per_round=cfg["updates_per_round"],
             shuffle_rows=cfg["shuffle_rows"],
             replay_capacity=cfg["replay_capacity"] if cfg["kind"] == "rounds" else 0,
@@ -425,6 +431,7 @@ def execute(home, uid):
                         selection=selection,
                         candidate=None,
                         pairs_done=0,
+                        eval_skipped=False,
                         promoted=False,
                         steps=0,
                         lr=None,
@@ -467,23 +474,28 @@ def execute(home, uid):
                             candidate=key, candidate_id=version["id"], **version["metrics"]
                         )
                         progress(**result)
-                    if kind in ("rounds", "policy"):
+                    if kind in settings.POLICY:
                         import torch
 
                         gc.collect()
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
-                        progress(phase="arena")
-                        score = arena.evaluate(
-                            home, baseline, key, folder / "arena.json", cfg, progress, stop
-                        )
-                        result["arena"] = score
                         if stop():
                             raise InterruptedError
-                        if cfg["auto_promote"] and score["eligible"]:
-                            result["promoted"] = select(home, key, expected=baseline) or (
-                                current(home)["selected"] == {**baseline, "policy": key}
+                        if cfg["skip_eval"]:
+                            result.update(eval_skipped=True, arena=None)
+                        else:
+                            progress(phase="arena")
+                            score = arena.evaluate(
+                                home, baseline, key, folder / "arena.json", cfg, progress, stop
                             )
+                            result["arena"] = score
+                            if stop():
+                                raise InterruptedError
+                            if cfg["auto_promote"] and score["eligible"]:
+                                result["promoted"] = select(home, key, expected=baseline) or (
+                                    current(home)["selected"] == {**baseline, "policy": key}
+                                )
                     write(folder / "result.json", result)
                 elif kind == "rounds":
                     window.append(folder / "replay", result["rows"])
@@ -508,14 +520,14 @@ def main():
     import json
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("runs/league"))
+    parser.add_argument("--root", type=Path, default=default_root())
     parser.add_argument("--variant", choices=("chess", "xiangqi"), required=True)
     parser.add_argument("--kind", choices=KINDS, default="rounds")
     parser.add_argument("--resume")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     for k, f in settings.FIELDS.items():
-        spec = {"default": argparse.SUPPRESS, "help": f["label"]}
+        spec = {"default": argparse.SUPPRESS, "help": f["label"].replace("%", "%%")}
         if "min" in f:
             spec.update(type=int if f["integer"] else float)
         else:
