@@ -54,6 +54,28 @@ def exercise(t):
     assert t.js(
         "document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight"
     )
+    original = state()["fen"]
+    click("#matches")
+    fill("#match-mode-1", "ab", "change")
+    fill("#match-depth-0", "2")
+    fill("#match-depth-1", "3")
+    fill("#match-position", "custom", "change")
+    wait("!!document.querySelector('#match-fen')")
+    fill("#match-fen", "4k4/9/3R1R3/R8/9/9/9/9/9/3K5 w - - 0 1")
+    click("#match-start")
+    wait("document.querySelector('#match-live')?.dataset.state==='done'")
+    assert t.js("document.querySelectorAll('.match-result').length") == 2
+    assert t.js("document.querySelector('#match-score').innerText.includes('1 : 1')")
+    assert state()["fen"] == original
+    click(".match-result")
+    click("#match-review")
+    wait("!document.querySelector('.modal')")
+    assert state()["result"] == "1-0"
+    click("#new")
+    click("#confirm-new")
+    wait("!document.querySelector('.modal')")
+    fill("#mode", "black", "change")
+    print("AI match, colour reversal and replay OK", flush=True)
     click("#flip")
     click("#flip")
     click("#settings")

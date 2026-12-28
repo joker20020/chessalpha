@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue"
 import { invoke } from "@serpens-app/api/core"
 import { listen } from "@serpens-app/api/event"
 import {
+  Swords,
   Puzzle,
   FlaskConical,
   BookOpen,
@@ -29,6 +30,7 @@ import {
 import Endgames from "./Endgames.vue"
 import { puzzles, type Ending } from "./endgames"
 import Library from "./Library.vue"
+import Matches from "./Matches.vue"
 import Training from "./Training.vue"
 import Board from "./Board.vue"
 import type { Snapshot, Config, RecordItem, Variant } from "./model"
@@ -62,6 +64,7 @@ const exchange = ref("")
 const startsBlack = computed(() => game.value?.start.split(" ")[1] === "b")
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const titles: Record<string, string> = {
+  matches: "AI 对局",
   training: "训练与模型",
   history: "训练记录与数据管理",
   endings: "残局练习",
@@ -374,6 +377,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <div class="tools">
+      <button id="matches" @click="dialog='matches'"><Swords/>AI 对局</button>
       <button id="endings" @click="dialog='endings'"><Puzzle/>残局</button>
       <button id="training" @click="dialog = 'training'"><FlaskConical/>训练</button>
       <button id="training-history" @click="dialog = 'history'"><History/>训练记录</button>
@@ -557,11 +561,12 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal" :class="{wide:dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
+    <section class="panel modal" :class="{duel:dialog==='matches',wide:dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
       <div class="row">
         <h3>{{ titles[dialog] }}</h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
+      <Matches v-if="dialog==='matches'" :game="game" :rpc="rpc" @preview="preview" />
       <Training v-if="dialog==='training'||dialog==='history'" :history="dialog==='history'"
         :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview"
         @view="dialog=$event?'history':'training'"/>

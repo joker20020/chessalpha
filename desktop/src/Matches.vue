@@ -1,0 +1,425 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue"
+import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
+import Board from "./Board.vue"
+import type { Snapshot, Variant } from "./model"
+
+const props = defineProps<{
+  game: Snapshot
+  rpc: <T>(action: string, params: object) => Promise<T>
+}>()
+const emit = defineEmits<{ preview: [record: object] }>()
+const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "纯 PUCT" }
+const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
+const phases = {
+  running: "对局中", paused: "已暂停", stopping: "正在停止", stopped: "已停止",
+  done: "对局结束", failed: "对局失败",
+}
+const reasons: Record<string, string> = {
+  checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
+  perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
+}
+type Model = { key: string; name: string; kind: "policy" | "nnue" }
+type Player = {
+  mode: keyof typeof modes
+  policy: string | null
+  nnue: string | null
+  depth: number
+  simulations: number
+  names?: { policy?: string; nnue?: string }
+}
+type Series = {
+  state: keyof typeof phases
+  config: {
+    players: Player[]
+    variant: Variant
+    start: string
+    games: number
+    plies: number
+    threads: number
+    time_ms: number
+  }
+  error?: string
+  board: Pick<Snapshot, "variant" | "turn" | "fen" | "legal_moves" | "last_move" | "ply">
+  game: number
+  first: number
+  wins: number[]
+  draws: number
+  truncated: number
+  stats: { moves: number; elapsed_ms: number }[]
+  results: { first: number; winner: number | null; reason: string; plies: number }[]
+}
+const letter = (index: number) => index === 0 ? "A" : "B"
+const colour = (v: Variant) => v === "chess" ? "白" : "红"
+const defaults = (mode: Player["mode"]): Player => ({
+  mode, policy: null, nnue: null, depth: 5, simulations: 128,
+})
+const form = ref<Series["config"]>({
+  variant: props.game.variant, start: "startpos", games: 2, plies: 512, threads: 2,
+  time_ms: 250, players: [defaults("ab"), defaults("hybrid")],
+})
+const models = ref<Model[]>([])
+const position = ref("standard")
+const fen = ref(props.game.fen)
+const series = ref<Series>()
+const editing = ref(false)
+const busy = ref(false)
+const error = ref("")
+const flipped = ref(false)
+const review = ref<number>()
+const active = computed(() => ["running", "paused", "stopping"].includes(series.value?.state ?? ""))
+const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
+const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
+const usesNNUE = (p: Player) => p.mode !== "puct" || !p.policy
+const versionName = (name: string, key: string) => name + " · " + key.slice(0, 6) + "-" + key.split("-")[1]
+const identical = computed(() => {
+  const compare = (p: Player) => [
+    p.mode, usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
+    p.mode !== "puct" && p.depth,
+  ]
+  return JSON.stringify(compare(form.value.players[0])) === JSON.stringify(compare(form.value.players[1]))
+})
+function describe(p: Player) {
+  return [
+    usesNNUE(p) && (p.nnue ? versionName(p.names!.nnue!, p.nnue) : "基础评估"),
+    p.mode !== "ab" && (p.policy ? versionName(p.names!.policy!, p.policy) : "无权重引导"),
+    p.mode !== "puct" && "深度 " + p.depth,
+    p.mode !== "ab" && p.simulations + " 次模拟",
+  ].filter(Boolean).join(" · ")
+}
+let timer: number
+let alive = true
+async function configure() {
+  error.value = ""
+  review.value = undefined
+  const cfg = series.value?.config
+  if (cfg) {
+    form.value = {
+      ...cfg,
+      players: cfg.players.map(p => ({ ...defaults(p.mode), ...p })),
+    }
+    position.value = cfg.start === "startpos" ? "standard" : "custom"
+    if (position.value === "custom") fen.value = cfg.start
+  }
+  editing.value = true
+  await refreshModels()
+}
+async function refreshModels() {
+  const variant = form.value.variant
+  if (variant !== props.game.variant && position.value === "current") position.value = "standard"
+  models.value = []
+  try {
+    const rows = await props.rpc<Model[]>("match.models", { variant })
+    if (form.value.variant !== variant) return
+    models.value = rows
+    for (const p of form.value.players) {
+      for (const kind of ["nnue", "policy"] as const)
+        if (!rows.some(m => m.key === p[kind])) p[kind] = null
+    }
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+let request = 0
+async function action(name: string, params: object = {}) {
+  const id = ++request
+  clearTimeout(timer)
+  busy.value = name !== "status"
+  error.value = ""
+  try {
+    const state = await props.rpc<Series | { state: "idle" }>("match." + name, params)
+    if (!alive || id !== request) return
+    if (state.state === "idle") {
+      await configure()
+      return
+    }
+    series.value = state
+    editing.value = false
+  } catch (e) {
+    if (id === request) error.value = String(e)
+  } finally {
+    if (alive && id === request) {
+      busy.value = false
+      if (active.value) timer = window.setTimeout(() => action("status"), 160)
+    }
+  }
+}
+function start() {
+  const start = position.value === "standard" ? "startpos"
+    : position.value === "current" ? props.game.fen : fen.value.trim()
+  const players = form.value.players.map(p => ({
+    ...p,
+    nnue: usesNNUE(p) ? p.nnue : null,
+    policy: p.mode === "ab" ? null : p.policy,
+  }))
+  void action("start", { ...form.value, start, players })
+}
+async function openRecord() {
+  try {
+    emit("preview", await props.rpc<object>("match.record", { index: review.value }))
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+onMounted(() => action("status"))
+onUnmounted(() => {
+  alive = false
+  clearTimeout(timer)
+})
+</script>
+
+<template>
+  <form v-if="editing" class="match-form" @submit.prevent="start">
+    <div class="row">
+      <label>棋种
+        <select v-model="form.variant" id="match-variant" @change="refreshModels">
+          <option v-for="(name, key) in variants" :key="key" :value="key">{{ name }}</option>
+        </select>
+      </label>
+      <label>起始局面
+        <select id="match-position" v-model="position">
+          <option value="standard">标准开局{{ form.games > 2 ? "和不同开局分支" : "" }}</option>
+          <option v-if="form.variant === game.variant" value="current">当前棋盘（仅 FEN）</option>
+          <option value="custom">自定义 FEN</option>
+        </select>
+      </label>
+      <label>测试局数
+        <select v-model="form.games" id="match-games">
+          <option :value="1">单局 · A 执{{ colour(form.variant) }}</option>
+          <option v-for="n in [2, 4, 10, 20, 40]" :key="n" :value="n">{{ n }} 局 · {{ n / 2 }} 组换边</option>
+        </select>
+      </label>
+    </div>
+    <textarea v-if="position === 'custom'" id="match-fen" aria-label="起始 FEN"
+      v-model="fen" required rows="2" spellcheck="false" />
+    <div class="contestants">
+      <section v-for="(player, i) in form.players" :key="i">
+        <div class="row">
+          <h3><b class="badge" :class="{ bronze: i }">{{ letter(i) }}</b>AI {{ letter(i) }}</h3>
+          <small>首局执{{ i ? "黑" : colour(form.variant) }}</small>
+        </div>
+        <label>搜索方式
+          <select :id="'match-mode-' + i" v-model="player.mode">
+            <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
+          </select>
+        </label>
+        <label v-if="usesNNUE(player)">局面评估
+          <select :id="'match-nnue-' + i" v-model="player.nnue">
+            <option :value="null">基础评估</option>
+            <option v-for="m in models.filter(m => m.kind === 'nnue')" :key="m.key" :value="m.key">
+              {{ versionName(m.name, m.key) }}
+            </option>
+          </select>
+        </label>
+        <label v-if="player.mode !== 'ab'">策略与价值
+          <select :id="'match-policy-' + i" v-model="player.policy">
+            <option :value="null">无权重引导</option>
+            <option v-for="m in models.filter(m => m.kind === 'policy')" :key="m.key" :value="m.key">
+              {{ versionName(m.name, m.key) }}
+            </option>
+          </select>
+        </label>
+        <small v-if="!usesNNUE(player)">纯 PUCT 直接使用策略网络的价值输出。</small>
+        <div class="row">
+          <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
+            <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
+          </label>
+          <label v-if="player.mode !== 'ab'">每步模拟上限
+            <input :id="'match-sims-' + i" type="number" v-model.number="player.simulations" min="1" max="1000000" required />
+          </label>
+        </div>
+      </section>
+    </div>
+    <div class="row">
+      <label>双方每步限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
+      <label>每方搜索线程<input type="number" v-model.number="form.threads" min="1" max="8" required /></label>
+      <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
+    </div>
+    <p v-if="identical" class="warning">两方配置相同。选择不同模型、搜索方式或深度可比较效果。</p>
+    <p v-else>每组两局使用相同开局并交换执色。达到步限仍未结束的对局单独统计。可在「训练」中导入模型。</p>
+    <div class="row">
+      <button v-if="series" type="button" @click="editing = false">返回比分</button>
+      <small v-else>测试不会更改主棋盘或已选用的模型。</small>
+      <button id="match-start" class="primary" :disabled="busy" type="submit"><Swords />开始对局</button>
+    </div>
+  </form>
+
+  <div v-else-if="series" id="match-live" :data-state="series.state">
+    <div class="scoreboard">
+      <div v-for="(p, i) in series.config.players" :key="i" :class="{ right: i }">
+        <h3>AI {{ letter(i) }} · {{ modes[p.mode] }}</h3>
+        <small :title="describe(p)">{{ describe(p) }}</small>
+      </div>
+      <strong id="match-score">{{ score }}</strong>
+    </div>
+    <div class="live-grid">
+      <div class="watch">
+        <div class="row">
+          <strong>{{ variants[series.config.variant] }} · 第 {{ series.game }} / {{ series.config.games }} 局</strong>
+          <button class="icon" @click="flipped = !flipped"><RefreshCw />翻转</button>
+        </div>
+        <Board :game="series.board" :flipped="flipped" locked />
+        <div class="row">
+          <span>{{ colour(series.config.variant) }}方 AI {{ letter(series.first) }}　黑方 AI {{ letter(1 - series.first) }}</span>
+          <span>{{ series.board.ply }} 手　{{ series.board.last_move }}</span>
+        </div>
+      </div>
+      <div class="results">
+        <div class="row">
+          <h3>{{ phases[series.state] }}<template v-if="series.state === 'running'"> · AI {{ letter(turn) }} 思考中</template></h3>
+          <small>{{ series.config.time_ms }} ms / 步 · {{ series.config.threads }} 线程</small>
+        </div>
+        <div class="tally">
+          <span>A 胜 <b>{{ series.wins[0] }}</b></span><span>和棋 <b>{{ series.draws }}</b></span>
+          <span>B 胜 <b>{{ series.wins[1] }}</b></span><span>截断 <b>{{ series.truncated }}</b></span>
+        </div>
+        <small>胜 1 分，和 0.5 分。截断与中止的对局不计分。</small>
+        <div class="row">
+          <span v-for="(stat, i) in series.stats" :key="i">
+            {{ letter(i) }} 平均用时 {{ stat.moves ? Math.round(stat.elapsed_ms / stat.moves) + " ms" : "—" }}
+          </span>
+        </div>
+        <div class="buttons" v-if="active">
+          <button v-if="series.state === 'paused'" id="match-resume" @click="action('resume')" :disabled="busy"><Play />继续</button>
+          <button v-else id="match-pause" @click="action('pause')" :disabled="busy || series.state !== 'running'"><Pause />暂停</button>
+          <button id="match-stop" @click="action('stop')" :disabled="busy || series.state === 'stopping'"><Square />结束测试</button>
+        </div>
+        <button v-else id="match-configure" class="primary" @click="configure"><Settings2 />重新配置</button>
+        <div class="row"><strong>逐局结果</strong><small>已完成 {{ series.results.length }} 局</small></div>
+        <div class="rounds">
+          <p v-if="!series.results.length">首局结束后可在这里查看结果和棋谱。</p>
+          <button v-for="(g, i) in series.results" :key="i" class="match-result"
+            :class="{ selected: review === i }" @click="review = i">
+            <span>{{ i + 1 }}.　{{ letter(g.first) }} 执{{ colour(series.config.variant) }}</span>
+            <strong>{{ g.winner != null ? letter(g.winner) + " 胜" : g.reason === "truncated" ? "截断" : "和棋" }}</strong>
+            <small>{{ g.plies }} 手 · {{ reasons[g.reason] || g.reason }}</small><ChevronRight />
+          </button>
+        </div>
+        <template v-if="review != null">
+          <p>复盘会替换主棋盘，未保存的对局将丢失。</p>
+          <button id="match-review" @click="openRecord">在主棋盘复盘第 {{ review + 1 }} 局</button>
+        </template>
+        <small v-else-if="active">关闭面板会保留当前状态，点「AI 对局」可返回。</small>
+        <small v-else>下一次测试将替换本次结果，所需棋谱可在复盘时保存。</small>
+      </div>
+    </div>
+    <p v-if="series.error" class="warning">{{ series.error }}</p>
+  </div>
+  <p v-else-if="!error">正在读取对局…</p>
+  <p v-if="error" class="warning" role="alert">{{ error }}</p>
+</template>
+
+<style scoped>
+.match-form, #match-live, .contestants section {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.match-form label {
+  flex: 1;
+  min-width: 0;
+}
+.match-form :is(select, input) {
+  min-width: 0;
+  height: 37px;
+}
+.match-form p, .results p { line-height: 1.55; }
+.contestants, .live-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.contestants section {
+  align-content: start;
+  padding: 16px 18px;
+  background: #eff6f2;
+  border-top: 3px solid var(--green);
+  border-radius: 4px 4px 12px 12px;
+  gap: 12px;
+}
+.contestants section + section { background: #faf4e9; border-color: #ad722c; }
+.contestants :is(select, input) { background: white; }
+.badge {
+  display: grid;
+  place-items: center;
+  background: var(--green);
+  color: white;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+}
+.bronze { background: #965e20; }
+.scoreboard {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px 20px;
+  background: #153c33;
+  color: white;
+  border-radius: 12px;
+}
+.scoreboard > div { min-width: 0; }
+.scoreboard small {
+  display: block;
+  margin-top: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #c6dcd3;
+}
+.scoreboard .right { grid-column: 3; text-align: right; }
+.right h3 { justify-content: flex-end; }
+#match-score {
+  grid-column: 2;
+  grid-row: 1;
+  color: #efc886;
+  font: bold 32px Georgia, serif;
+  font-variant-numeric: tabular-nums;
+}
+.watch {
+  --size: 100%;
+  width: min(100%, max(295px, calc((94vh - 258px) * .9)));
+  justify-self: center;
+  align-self: center;
+}
+.watch .row { padding: 8px 0; font-size: 13px; }
+.results {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.tally {
+  display: flex;
+  justify-content: space-between;
+  padding: 14px;
+  background: #f2f6f2;
+  border-radius: 9px;
+}
+.tally b { font-size: 18px; margin-left: 4px; }
+.rounds { flex: 1 1 86px; overflow-y: auto; border-top: 1px solid var(--border); }
+.rounds p { text-align: center; padding: 20px 0; }
+.match-result {
+  display: grid;
+  grid-template-columns: 1fr auto 1.4fr auto;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 10px 6px;
+}
+.match-result small { text-align: right; }
+.match-result.selected { background: #e6f3ed; }
+.warning { color: #a33f25; }
+@media (max-width: 820px), (max-height: 780px) {
+  .contestants, .live-grid, .results, .match-form, #match-live { gap: 10px; }
+  .contestants section { gap: 8px; padding: 12px; }
+  .results .row { flex-wrap: wrap; }
+  .scoreboard { padding: 12px; }
+  .tally { padding: 10px; }
+}
+</style>

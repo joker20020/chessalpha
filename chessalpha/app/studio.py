@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from ..bindings import Runtime
 from ..training import registry
+from . import matches
 from .records import Records
 from .training import Trainer
 
@@ -22,6 +23,7 @@ class Studio:
     def __init__(self, db, emit=lambda data: None):
         self.lock = RLock()
         self.trainer = Trainer(db)
+        self.match = None
         self.default_models = {
             v: file
             for v in ("chess", "xiangqi")
@@ -255,6 +257,21 @@ class Studio:
         with self.lock:
             if self.closed:
                 raise RuntimeError("session closed")
+            if action == "match.models":
+                return matches.catalog(registry.namespace(self.trainer.root, params["variant"]))
+            if action == "match.start":
+                if self.match and self.match.active():
+                    raise ValueError("请先结束正在进行的 AI 对局")
+                match = matches.Match(self.trainer.root, params)
+                match.start()
+                self.match = match
+                return match.dispatch("status", {})
+            if action.startswith("match."):
+                if not self.match:
+                    if action == "match.status":
+                        return {"state": "idle"}
+                    raise ValueError("尚未开始 AI 对局")
+                return self.match.dispatch(action.removeprefix("match."), params)
             if action.startswith("training."):
                 return self.trainer.dispatch(action.removeprefix("training."), params)
             if action == "endgame.check":
@@ -329,6 +346,8 @@ class Studio:
             workers = list(self.watchers)
         for worker in workers:
             worker.join()
+        if self.match:
+            self.match.close()
         self.game.close()
         self.runtime.close()
         self.records.close()

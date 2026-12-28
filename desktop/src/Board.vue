@@ -2,7 +2,11 @@
 import { computed, ref, watch } from "vue"
 import type { Snapshot } from "./model"
 
-const props = defineProps<{ game: Snapshot; flipped: boolean; locked: boolean }>()
+const props = defineProps<{
+  game: Pick<Snapshot, "variant" | "fen" | "legal_moves" | "last_move"> & { version?: number }
+  flipped: boolean
+  locked: boolean
+}>()
 const emit = defineEmits<{ play: [string] }>()
 const selected = ref("")
 const promotions = ref<string[]>([])
