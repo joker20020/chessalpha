@@ -630,6 +630,24 @@ def exercise(t):
         assert t.js("document.querySelector('#data-teacher').value") == ""
         click("#return-training")
         print("NNUE self-play, custom teacher, separate labeling and training handoff OK", flush=True)
+        click("#data-manager")
+        click("#manage-storage")
+        wait("!!document.querySelector('#cleanup-start:not(:disabled)')")
+        assert t.js("document.querySelector('#cleanup-temporary').checked")
+        assert not t.js("document.querySelector('#cleanup-checkpoints').checked")
+        assert not t.js("document.querySelector('#cleanup-trash').checked")
+        click("#cleanup-start")
+        click("#cleanup-cancel")
+        assert (play_job / "games.jsonl").exists()
+        click("#cleanup-start")
+        click("#cleanup-confirm")
+        wait("!!document.querySelector('#cleanup-result')")
+        wait("document.querySelector('#cleanup-temporary')?.disabled === true")
+        assert not (play_job / "games.jsonl").exists()
+        assert (play_job.parents[1] / "datasets" / play_status["uid"] / "samples.cashard").exists()
+        assert list(play_job.parent.glob("*/1/train.pt"))
+        click("#return-training")
+        print("Storage preview, cancel, cleanup and protected datasets OK", flush=True)
         print(
             "Training worker, stop, resume, reload, policy/NNUE export, select and unselect OK",
             flush=True,

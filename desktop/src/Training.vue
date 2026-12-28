@@ -459,7 +459,11 @@ function resume() {
   waiting = job.value!.uid
   request("resume")
 }
-async function refreshManager() {
+async function refreshManager(clearedReplay = false) {
+  if (clearedReplay && replayKey.value) {
+    replayKey.value = ""
+    if (source.value === "history") source.value = ""
+  }
   await request()
   if (candidate.value && !info.value?.versions.some((m) => m.key === candidate.value))
     candidate.value = ""

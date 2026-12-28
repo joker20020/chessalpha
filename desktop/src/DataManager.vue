@@ -3,9 +3,10 @@ import { computed, ref, onMounted, watch } from "vue"
 import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload } from "lucide-vue-next"
 import ModelExport from "./ModelExport.vue"
 import DatasetBuilder from "./DatasetBuilder.vue"
+import StorageCleanup from "./StorageCleanup.vue"
 import type { Variant } from "./model"
 
-const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站" }
+const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站", storage: "存储清理" }
 type Category = keyof typeof tabs
 type Item = {
   category: Category
@@ -80,7 +81,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   variant: [Variant]
   back: []
-  refresh: []
+  refresh: [clearedReplay?: boolean]
   importModel: []
   preview: [object]
   resume: [string]
@@ -253,7 +254,7 @@ onMounted(() => run(async () => {
         <option value="xiangqi">中国象棋</option>
         <option value="chess">国际象棋</option>
       </select>
-      <button @click="run(refresh)" :disabled="busy || !!item"><RefreshCw />刷新</button>
+      <button v-if="tab !== 'storage'" @click="run(refresh)" :disabled="busy || !!item"><RefreshCw />刷新</button>
     </div>
     <div class="tools8">
       <button
@@ -264,13 +265,16 @@ onMounted(() => run(async () => {
         :class="{ on: tab === id }"
         @click="choose(id)"
       >
-        {{ name }} ·
-        {{ items.filter((i) => (id === "trash" ? i.trash : !i.trash && i.category === id)).length }}
+        {{ name }}<template v-if="id !== 'storage'"> ·
+          {{ items.filter((i) => (id === "trash" ? i.trash : !i.trash && i.category === id)).length }}
+        </template>
       </button>
     </div>
     <small v-if="error" class="error">{{ error }}</small>
     <small v-if="tab === 'dataset' && uploadError" class="error">{{ uploadError }}</small>
-    <DatasetBuilder v-if="builder" :playing="builder === 'play'" :source="source"
+    <StorageCleanup v-if="tab === 'storage'" :variant="variant" :rpc="rpc"
+      :locked="modelBusy || busy" @cleaned="emit('refresh', $event); run(refresh)" />
+    <DatasetBuilder v-else-if="builder" :playing="builder === 'play'" :source="source"
       :models="items.filter(i => i.category === 'model' && !i.trash)" :datasets="datasets"
       :locked="locked || busy" @back="back" @start="(kind, options) => emit('startData', kind, options)" />
     <template v-else-if="!item">

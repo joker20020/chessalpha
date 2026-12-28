@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+from contextlib import nullcontext
 from itertools import islice
 
 from ..training import corpus, data as training_data, league, registry, settings
@@ -234,9 +235,9 @@ def managed_folder(home, category, key, folder):
     return expected
 
 
-def change(home, category, key, op, params):
+def change(home, category, key, op, params, *, locked=False):
     folder = locate(home, category, key)
-    with registry.exclusive(home):
+    with nullcontext() if locked else registry.exclusive(home):
         meta = labels(home)
         token = category + "." + key
         tag = meta.setdefault(token, {})

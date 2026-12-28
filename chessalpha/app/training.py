@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..training import corpus, league, registry, settings
-from . import library, presets
+from . import library, presets, storage
 
 
 class Trainer:
@@ -163,6 +163,12 @@ class Trainer:
 
     def dispatch(self, action, params):
         home = registry.namespace(self.root, params["variant"])
+        if action == "storage":
+            return storage.Plan(home).preview()
+        if action == "cleanup":
+            if self.running or self.installing or self.upload:
+                raise ValueError("请先结束训练、安装或导入任务")
+            return storage.cleanup(home, params)
         if action == "install":
             if not self.installed or self.running or self.installing or self.upload:
                 raise ValueError("请先完成当前任务")
