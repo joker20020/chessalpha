@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from chessalpha.bindings import Runtime
 from chessalpha.training import league, registry, settings
@@ -137,6 +138,31 @@ class Parameters(unittest.TestCase):
             train([self.root], "chess", path, **{**options, "warmup_steps": 1})
 
     @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_nnue_reports_training_and_validation_between_epochs(self):
+        from chessalpha.training.data import prepare
+
+        shard = self.root / "split.cashard"
+        header = prepare(league.ROOT / "examples/chess.jsonl", shard, "chess", depth=1, valid=0.2)
+        self.assertEqual(header["rows"], {"train": 5, "valid": 1})
+        uid = league.create(self.home, "nnue", source=shard, batch=2, epochs=2, device="cpu")
+        events = []
+
+        def capture(path, data):
+            if path.name == "status.json" and data["phase"] in ("train", "validate"):
+                events.append(data.copy())
+            registry.write(path, data)
+
+        with patch.object(league, "write", capture):
+            status = league.execute(self.home, uid)
+        self.assertEqual((status["state"], status["steps"], status["update_target"]), ("done", 6, 6))
+        live = [e for e in events if e.get("epochs") == 2 and e.get("epoch")]
+        self.assertTrue(any(e["steps"] == 1 and e["seen"] == 2 and e["epoch"] == 1 for e in live))
+        self.assertTrue(any(e["phase"] == "validate" and e["valid_seen"] == 1 for e in live))
+        totals = [(e["epoch"] - 1) * 6 + e["seen"] + e["valid_seen"] for e in live]
+        self.assertEqual(totals, sorted(totals))
+        self.assertEqual(totals[-1], 12)
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
     def test_nnue_controls(self):
         import torch
 
@@ -170,6 +196,8 @@ class Parameters(unittest.TestCase):
             size = struct.unpack("<8sII", f.read(16))[1]
             header = json.loads(f.read(size))
         self.assertEqual(header["seed"], 127)
+        self.assertEqual(status["update_target"], header["rows"]["train"])
+        self.assertEqual(status["valid_seen"], 0)
         self.assertEqual(header["search"]["tt_entries"], 1025)
         self.assertFalse(header["search"]["pvs"])
         self.assertEqual(len(list(folder.glob("train.pt*"))), 2)

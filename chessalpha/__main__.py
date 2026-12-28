@@ -19,7 +19,8 @@ def main():
     parser.add_argument("--divide", action="store_true", help="report counts per root move")
     parser.add_argument("--search", type=int, metavar="DEPTH", help="AB or hybrid review depth")
     parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--nnue", type=Path, help="CA-NNUE v1 deployment weights")
+    parser.add_argument("--nnue", type=Path, help="CA-NNUE v1/v2 deployment weights")
+    parser.add_argument("--nnue-int8", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--time-ms", type=int, default=0)
     parser.add_argument("--nodes", type=int, default=0)
     parser.add_argument("--no-lmr", action="store_true")
@@ -79,6 +80,8 @@ def main():
                         "ab_nodes": args.ab_nodes,
                     }
                 )
+                if args.nnue_int8 is not None:
+                    settings["nnue_int8"] = args.nnue_int8
                 with game.search(
                     mode=mode,
                     depth=args.search if args.search is not None else 4,

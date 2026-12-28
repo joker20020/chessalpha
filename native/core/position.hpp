@@ -82,6 +82,7 @@ public:
     std::string model_id() const { return model ? model->id() : "classical-v1"; }
     bool has_network() const { return bool(model); }
     auto network_dimensions() const { return model->dimensions(); }
+    float quantized_score() const { return model->fast_score(current_accumulator(),st.black); }
     float neural_score(bool refresh=false) const {
         if (!model) throw std::logic_error("no NNUE for this variant");
         if (refresh) return model->score(model->full(*this),st.black);

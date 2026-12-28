@@ -7,6 +7,7 @@ PLAY = ("generate", "rounds")
 POLICY = ("policy", "rounds")
 TREE = ("generate", "policy", "rounds")
 ALL = ("nnue", "generate", "policy", "rounds")
+DATA_JOBS = ("nnue_play", "label")
 FIELDS = {}
 
 
@@ -32,6 +33,13 @@ group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
 group("基本参数", POLICY, ("skip_eval", "跳过评测", False))
 group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
+group(
+    "NNUE 自博弈",
+    ("nnue_play",),
+    ("opening_plies", "开局采样步数", 12, 0, 2048),
+    ("top_moves", "开局候选着法数", 5, 1, 64),
+    ("score_margin", "候选最大分差", 60, 0, 2000),
+)
 
 group(
     "NNUE 网络结构",
@@ -107,9 +115,11 @@ group(
     ("keep_checkpoints", "保留检查点总数", 2, 1, 1000),
 )
 
+group("基本参数", ("nnue",), ("relabel", "重新生成教师评分", False))
 group(
     "NNUE 标注",
     ("nnue",),
+    ("label_games", "标注局数上限 · 0 全部", 0, 0, 200000),
     ("depth", "教师搜索深度 · 0 仅用胜负", 2, 0, 64),
     ("valid", "验证集比例", 0.1, 0.0, 0.999999),
     ("beta", "教师分占比", 0.7, 0.0, 1.0),
@@ -221,6 +231,10 @@ OPTIMIZER = (
 
 def defaults(kind):
     values = {k: f["default"] for k, f in FIELDS.items()}
+    if kind == "label":
+        values.update(depth=4)
+    if kind == "nnue_play":
+        values.update(plies=256, games=32)
     if kind == "nnue":
         values.update(batch=512)
     if kind == "policy":
@@ -254,7 +268,7 @@ def quick(kind):
 
 def normalize(kind, options):
     cfg = defaults(kind)
-    cfg.update(device="auto", candidate=None, replay=None, dataset=None, starts=["startpos"])
+    cfg.update(device="auto", teacher_key=None, candidate=None, replay=None, dataset=None, starts=["startpos"])
     extra = options.keys() - cfg.keys()
     if extra:
         raise ValueError("未知参数 " + ", ".join(sorted(extra)))
@@ -272,6 +286,20 @@ def normalize(kind, options):
             raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
     if cfg["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("设备无效")
+    if cfg["teacher_key"] is not None and (
+        kind not in (*DATA_JOBS, "nnue") or not isinstance(cfg["teacher_key"], str)
+        or not cfg["teacher_key"] or not cfg["depth"]
+    ):
+        raise ValueError("教师模型或搜索深度无效")
+    if kind == "nnue" and cfg["relabel"] and not cfg["depth"]:
+        raise ValueError("重新标注需要大于 0 的教师搜索深度")
+    if kind in DATA_JOBS:
+        if not cfg["depth"]:
+            raise ValueError("搜索深度至少为 1")
+        if cfg["replay"] or (kind == "label") != bool(cfg["dataset"]):
+            raise ValueError("生成教师评分需选择一个数据集，自博弈无需输入数据集")
+        if cfg["candidate"] is not None:
+            raise ValueError("NNUE 模型编号无效")
     if kind in PLAY:
         if "active" not in options:
             cfg["active"] = min(
@@ -283,6 +311,7 @@ def normalize(kind, options):
             raise ValueError("并发局数不能超过线程数或每轮局数")
         if cfg["active"] * cfg["workers_per_tree"] > cfg["threads"]:
             raise ValueError("并发局数 × 每树线程不能超过搜索线程总数")
+    if kind in PLAY or kind == "nnue_play":
         starts = cfg["starts"]
         if (
             not isinstance(starts, list)

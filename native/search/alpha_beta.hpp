@@ -11,6 +11,7 @@ struct Options {
     int depth=4, threads=1, time_ms=0;
     uint64_t max_nodes=0;
     int tt_entries=65536, q_depth=8, lmr_depth=3, lmr_after=3, lmr_reduction=1;
+    bool nnue_int8=false;
     bool tt=true, ordering=true, pvs=true, lmr=true, quiescence=true;
 };
 
@@ -65,8 +66,8 @@ inline int material(char pc, bool xq) {
 }
 
 template<bool X>
-int evaluate(const Position<X>& p) {
-    if (p.has_network()) return int(std::round(std::clamp(p.neural_score(),-20000.f,20000.f)));
+int evaluate(const Position<X>& p,bool fast=false) {
+    if (p.has_network()) return int(std::round(std::clamp(fast?p.quantized_score():p.neural_score(),-20000.f,20000.f)));
     using Pos=Position<X>;
     int value=0;
     for (int i=0; i<Pos::S; ++i) {
@@ -122,9 +123,9 @@ struct Searcher {
         const auto& s=p.state();
         if (outcome.over()) return terminal_score(outcome,s.black,ply);
         int best=-INF, original=alpha;
-        if (q && !o.quiescence) return evaluate(p);
+        if (q && !o.quiescence) return evaluate(p,o.nnue_int8);
         if (q && !s.check) {
-            best=evaluate(p);
+            best=evaluate(p,o.nnue_int8);
             if (best>=beta || depth<=-o.q_depth) return best;
             alpha=std::max(alpha,best);
             std::erase_if(moves,[&](Move m){return !m.promotion && !m.en_passant && !p.piece(m.to);});

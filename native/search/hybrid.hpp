@@ -32,7 +32,7 @@ struct LeafEvaluator {
             p.unmake();
             if (check) return 2;
         }
-        return cfg.on_disagreement && std::abs(value-normalized<P>(evaluate(p)))>=cfg.disagreement ? 3 : -1;
+        return cfg.on_disagreement && std::abs(value-normalized<P>(evaluate(p,probe.opt.nnue_int8)))>=cfg.disagreement ? 3 : -1;
     }
     double blend(P& p,const Line& moves,double value) {
         ++progress.evaluated;
@@ -82,7 +82,7 @@ struct LeafEvaluator {
             for (auto m:moves) ids.push_back(pv::action<P>(m,p.state().black));
             priors=pv::softmax(result.result.logits,ids);
             v=result.result.value;
-        } else v=normalized<P>(evaluate(p));
+        } else v=normalized<P>(evaluate(p,probe.opt.nnue_int8));
         if (root_rng) RootPrior::apply(priors,cfg,*root_rng);
         else v=blend(p,moves,v);
         edges.reserve(moves.size());

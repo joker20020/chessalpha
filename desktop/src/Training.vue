@@ -12,6 +12,7 @@ import {
   ChevronLeft,
 } from "lucide-vue-next"
 import DataManager from "./DataManager.vue"
+import TeacherSelect from "./TeacherSelect.vue"
 import ModelExport from "./ModelExport.vue"
 import Presets from "./Presets.vue"
 import type { Variant } from "./model"
@@ -38,6 +39,8 @@ type Data = {
   endings: number
   limit: number
   shard?: boolean
+  teacher_depth?: number
+  teacher?: string
 }
 type Job = {
   uid: string
@@ -51,8 +54,11 @@ type Job = {
   games?: number
   rows?: number
   train_rows?: number
+  valid_rows?: number
+  valid_seen?: number
   loss?: number
   epoch?: number
+  epochs?: number
   valid_rate?: number
   truncated_rate?: number
   policy_id?: string
@@ -63,6 +69,9 @@ type Job = {
   invalid?: number
   duplicates?: number
   processed?: number
+  cached?: number
+  truncated?: number
+  teacher_depth?: number
   seen?: number
   steps?: number
   update_target?: number
@@ -107,7 +116,9 @@ const phases: Record<string, string> = {
   init: "初始化",
   import: "检查走法与去重",
   generate: "自博弈",
+  pack: "整理自博弈局面",
   train: "正在训练",
+  validate: "正在验证",
   annotate: "准备训练样本",
   export: "导出校验",
   arena: "配对评测",
@@ -119,6 +130,21 @@ const phases: Record<string, string> = {
 const kind = ref<keyof typeof tasks>("nnue")
 const info = ref<Status>()
 const job = computed(() => info.value?.job)
+const nnueProgress = computed(() => {
+  const j = job.value
+  if (j?.kind !== "nnue" || !j.epoch || !j.epochs || !j.train_rows ||
+      !["train", "validate"].includes(j.phase)) return
+  const perEpoch = j.train_rows + (j.valid_rows ?? 0)
+  const value = (j.epoch - 1) * perEpoch + (j.seen ?? 0) + (j.valid_seen ?? 0)
+  const max = j.epochs * perEpoch
+  const validating = j.phase === "validate"
+  return {
+    value, max, percent: (Math.floor(value * 1000 / max) / 10).toFixed(1),
+    label: validating ? "本遍验证" : "本遍训练",
+    current: validating ? j.valid_seen : j.seen,
+    total: validating ? j.valid_rows : j.train_rows,
+  }
+})
 const device = ref("auto"),
   candidate = ref(""),
   error = ref(""),
@@ -156,6 +182,26 @@ const schema = ref<Schema>()
 const forms = ref<Record<string, Form>>({})
 const formKey = computed(() => variant.value + "/" + kind.value)
 const fields = computed(() => forms.value[formKey.value] ?? {})
+const reuseShard = computed(() => selected.value?.shard && !fields.value.relabel)
+const teacherKey = ref("")
+const scoring = computed(() => kind.value === "nnue" && !reuseShard.value && !!fields.value.depth)
+function labelDefaults() {
+  if (kind.value !== "nnue" || !schema.value) return
+  fields.value.relabel = false
+  teacherKey.value = ""
+  fields.value.use_teacher = false
+  fields.value.label_games = 0
+  fields.value.depth = selected.value?.shard ? 4 : selected.value?.known ? 0 : 2
+  fields.value.beta = selected.value?.teacher_depth ? 0.85 : 0.7
+}
+function toggleRelabel() {
+  if (!fields.value.relabel) return
+  fields.value.depth = 4
+  fields.value.beta = 0.85
+  fields.value.label_games = 1300
+  fields.value.use_teacher = false
+  teacherKey.value = ""
+}
 function nnueShape(shape: Form) {
   const w = Number(shape.nnue_width), h = Number(shape.nnue_hidden), h2 = Number(shape.nnue_hidden2)
   if (!w || !h || shape.nnue_hidden2 === "") return "请补全网络参数"
@@ -187,7 +233,7 @@ const notes: Record<string, string> = {
   优化器: "训练批大小按局面计。学习率从每轮第一次更新起线性升至目标值，预热设为 0 可直接使用目标值。",
   检查点:
     "更新间隔与遍数间隔任一满足就保存。正常结束和训练中手动停止时也会保存。保留总数覆盖本任务所有轮次，含最新一次。",
-  "NNUE 标注": "只用胜负需有已知结果。教师深度大于 0 时可混合搜索评估与胜负标签。",
+  "NNUE 标注": "深度为 0 时只用胜负和。深度大于 0 时用 Alpha-Beta 标注，默认教师使用基础评估。多线程按棋局并行，恢复任务时复用已标注的棋局。",
   并行与批推理:
     "并发局数 × 每树线程不能超过搜索线程总数。推理 GPU 独立于训练设备，填 -1 使用 CPU，填 0 使用第一张可见显卡。需要 CUDA 版 ONNX Runtime。无权重时不做网络推理，评测组批上限受评测线程数限制。",
   "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。",
@@ -199,7 +245,11 @@ const notes: Record<string, string> = {
 const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-active" }
 const manager = ref(!!props.history),
   replayKey = ref("")
-watch(manager, (value) => emit("view", value))
+const openPlay = ref(false)
+watch(manager, (value) => {
+  if (!value) openPlay.value = false
+  emit("view", value)
+})
 watch([kind, variant, manager], () => { importOpen.value = false })
 function showImport() {
   importLimit.value = 0
@@ -227,13 +277,14 @@ function applyPreset(data: { fields: Form; device: string; starts?: string }) {
   forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
   device.value = data.device
   starts.value[formKey.value] = data.starts ?? ""
+  teacherKey.value = data.fields.use_teacher ? info.value?.selected.nnue ?? "" : ""
 }
 function resetForm(quick = false) {
   if (!schema.value) return
   forms.value[formKey.value] = { ...(quick ? schema.value.quick : schema.value.defaults)[kind.value] }
   device.value = "auto"
   candidate.value = ""
-  if (kind.value === "nnue" && selected.value?.known) fields.value.depth = 0
+  labelDefaults()
   starts.value[formKey.value] = ""
 }
 const applicable = computed(() =>
@@ -242,17 +293,20 @@ const applicable = computed(() =>
       spec.modes.includes(kind.value) &&
       !(fields.value.skip_eval && ["评测与晋级", "D 根节点复核"].includes(spec.group)) &&
       !(inherit.value && spec.group === "策略网络结构" && key !== "fresh_policy") &&
-      !(
-        kind.value === "nnue" &&
-        selected.value?.shard &&
-        (spec.group === "Alpha-Beta 搜索" || ["threads", "valid", "depth", "use_teacher"].includes(key))
-      ),
+      !(kind.value === "nnue" && (
+        (key === "relabel" && !selected.value?.shard) ||
+        (key === "valid" && selected.value?.shard) ||
+        (key === "beta" && !(reuseShard.value ? selected.value?.teacher_depth : fields.value.depth)) ||
+        (reuseShard.value && (spec.group === "Alpha-Beta 搜索" ||
+          ["threads", "depth", "label_games", "use_teacher"].includes(key)))
+      )),
   ),
 )
 const groups = computed(() => {
   const sections: Record<string, Record<string, Field>> = {}
   for (const [key, spec] of applicable.value) {
     if (spec.group === "基本参数") continue
+    if (selected.value?.shard && fields.value.relabel && ["depth", "label_games", "beta"].includes(key)) continue
     ;(sections[spec.group] ??= {})[key] = spec
   }
   return sections
@@ -260,6 +314,10 @@ const groups = computed(() => {
 const problem = computed(() => {
   const f = fields.value
   if (!schema.value) return "正在加载参数…"
+  if (scoring.value && teacherKey.value && !info.value?.versions.some(m => m.kind === "nnue" && m.key === teacherKey.value))
+    return "教师模型不可用，请重新选择。"
+  if (kind.value === "nnue" && selected.value?.shard && fields.value.relabel && !fields.value.depth)
+    return "重新生成评分时，教师深度至少为 1。"
   if (inherit.value && initialPolicy.value?.imported)
     return "外部 ONNX 仅支持推理。请在「高级设置与预设 → 策略网络结构」勾选从头训练，或切换初始策略。"
   for (const [k, s] of applicable.value) {
@@ -297,7 +355,7 @@ watch(
 watch(
   () => selected.value?.id,
   () => {
-    if (schema.value && kind.value === "nnue") fields.value.depth = selected.value?.known ? 0 : 2
+    labelDefaults()
   },
 )
 async function loadParameters() {
@@ -320,9 +378,8 @@ const ready = computed(() =>
       ["true", "false"].includes(source.value) ||
       !!(info.value?.replay && source.value === "replay"),
 )
-const taskName = computed(() =>
-  job.value?.kind === "import" ? "棋谱导入" : tasks[job.value?.kind as keyof typeof tasks],
-)
+const jobNames: Record<string, string> = { ...tasks, import: "棋谱导入", label: "生成教师评分", nnue_play: "NNUE 自博弈" }
+const taskName = computed(() => jobNames[job.value?.kind ?? ""])
 const label = (m: Model) => (m.kind === "nnue" ? "局面评估 · NNUE" : "策略与价值")
 let timer: number | undefined,
   seq = 0,
@@ -371,7 +428,7 @@ async function request(action = "status", args: object = {}) {
     if (data.component === "cpu" && device.value === "cuda") device.value = "cpu"
     if (initial) recommend()
     if (
-      data.job?.kind === "import" &&
+      data.job && ["import", "label", "nnue_play"].includes(data.job.kind) &&
       data.job.state === "done" &&
       data.datasets.some((d) => d.id === data.job?.uid) &&
       (initial || waiting === data.job.uid)
@@ -389,6 +446,8 @@ async function request(action = "status", args: object = {}) {
 }
 function change() {
   candidate.value = ""
+  teacherKey.value = ""
+  openPlay.value = false
   replayKey.value = ""
   info.value = undefined
   source.value = ""
@@ -447,6 +506,7 @@ async function reuse(type: string, options: Record<string, unknown>) {
     device: String(options.device ?? "auto"),
     starts: Array.isArray(options.starts) ? options.starts.join("\n") : "",
   })
+  if (type === "nnue" && typeof options.teacher_key === "string") teacherKey.value = options.teacher_key
   if (advanced.value) advanced.value.open = true
   error.value = ""
 }
@@ -471,6 +531,7 @@ function start() {
       replay: kind.value === "policy" && source.value === "history" ? replayKey.value : null,
       device: device.value,
       candidate: kind.value === "nnue" ? null : candidate.value || null,
+      ...(kind.value === "nnue" ? { teacher_key: scoring.value ? teacherKey.value || null : null, use_teacher: false } : {}),
       amp: trainsPolicy.value && device.value !== "cpu" && !!fields.value.amp,
     },
   })
@@ -555,6 +616,12 @@ onUnmounted(() => {
     :variant="variant"
     :locked="!!locked"
     :model-busy="!!modelBusy"
+    :model-only="modelOnly"
+    :open-play="openPlay"
+    :job="job"
+    :stopping="info?.stopping"
+    @start-data="(kind, options) => request('start', { kind, options })"
+    @stop="request('stop')"
     :upload="upload"
     :upload-error="error"
     @import-model="modelFile?.click()"
@@ -607,9 +674,15 @@ onUnmounted(() => {
         <button v-if="importOpen" id="cancel-import" class="source-action" @click="importOpen = false">
           <ChevronLeft />返回已有数据
         </button>
-        <button v-else-if="!generating" id="add-dataset" class="source-action" @click="showImport">
-          <Upload />导入新数据
-        </button>
+        <div v-else-if="!generating" class="row">
+          <button v-if="kind === 'nnue'" id="nnue-play" class="source-action"
+            @click="openPlay = true; manager = true">
+            <Play />NNUE 自博弈
+          </button>
+          <button id="add-dataset" class="source-action" @click="showImport">
+            <Upload />导入新数据
+          </button>
+        </div>
       </div>
       <div v-if="importOpen" class="import-panel">
         <label class="import-range">
@@ -663,7 +736,11 @@ onUnmounted(() => {
         </select>
         <div v-if="selected" class="dataset" role="status">
           <strong>{{ selected.games.toLocaleString() }} 局，{{ selected.rows.toLocaleString() }} 个样本</strong>
-          <small v-if="selected.shard">已划分训练集和验证集</small>
+          <small v-if="selected.shard">
+            {{ selected.teacher_depth == null ? "标签信息不可用" : selected.teacher_depth === 0
+              ? "仅胜负和 · 无教师评分" : "教师深度 " + selected.teacher_depth +
+                " · " + (selected.teacher === "classical-v1" ? "基础评估" : "NNUE") }}
+          </small>
           <small v-else-if="selected.limit">导入上限 {{ selected.limit.toLocaleString() }} 局</small>
           <details v-if="!selected.shard">
             <summary>导入详情{{ selected.invalid ? '（跳过 ' + selected.invalid + ' 局）' : '' }}</summary>
@@ -671,11 +748,27 @@ onUnmounted(() => {
             <p v-for="e in selected.errors" :key="e">{{ explain(e) }}</p>
           </details>
         </div>
-        <small v-else-if="source === 'true'">使用棋谱库中{{ names[variant] }}的已保存主线。</small>
+        <template v-if="kind === 'nnue' && selected?.shard && schema">
+          <div class="flags">
+            <label><input id="relabel" type="checkbox" v-model="fields.relabel" @change="toggleRelabel" />重新生成教师评分</label>
+            <small v-if="reuseShard && selected.teacher_depth">教师分占比 {{ fields.beta }} · 可在高级设置中修改</small>
+          </div>
+          <div v-if="fields.relabel" class="section">
+            <div class="fields">
+              <label>教师搜索深度<input id="label-depth" type="number" min="1" max="64" v-model.number="fields.depth" /></label>
+              <label>标注局数 · 0 全部<input id="label-games" type="number" min="0" max="200000" v-model.number="fields.label_games" /></label>
+              <label>教师分占比<input id="label-beta" type="number" min="0" max="1" step="any" v-model.number="fields.beta" /></label>
+            </div>
+            <small>保留原训练集和验证集划分，原文件不变。全量标注可能需要数小时，支持停止后恢复。</small>
+          </div>
+        </template>
+        <TeacherSelect v-if="scoring" id="train-teacher" v-model="teacherKey"
+          :models="info?.versions ?? []" :selected="info?.selected.nnue" />
+        <small v-if="source === 'true'">使用棋谱库中{{ names[variant] }}的已保存主线。</small>
         <small v-else-if="source === 'false'">内置示例仅供试跑。正式训练请选择实战数据。</small>
         <small v-else-if="source === 'history'">使用所选历史轮次的自博弈分片。</small>
         <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，按实际搜索比例学习。</small>
-        <small v-else>可导入实战棋谱，或先用「只生成棋谱」生成自博弈数据。</small>
+        <small v-else-if="!selected">可导入实战棋谱，或先用「只生成棋谱」生成自博弈数据。</small>
       </div>
       <div class="fields" v-else>
         <label
@@ -806,7 +899,7 @@ onUnmounted(() => {
           </div>
           <div class="flags">
             <template v-for="(spec, key) in group" :key="key">
-              <label v-if="spec.min == null" :title="key"
+              <label v-if="spec.min == null && key !== 'use_teacher'" :title="key"
                 ><input :id="'param-' + key" type="checkbox" v-model="fields[key]" />{{
                   spec.label
                 }}</label
@@ -884,11 +977,18 @@ onUnmounted(() => {
           >{{ job.rounds! > 1 ? "第 " + job.round + " / " + job.rounds + " 轮" : "" }}　{{
             job.device?.toUpperCase()
           }}
-          {{ job.epoch ? " · 第 " + job.epoch + " 遍" : "" }}</span
+          <template v-if="job.epoch"> · 第 {{ job.epoch }}{{ job.epochs ? " / " + job.epochs : "" }} 遍</template></span
         >
       </div>
+      <template v-if="nnueProgress">
+        <div class="row" id="nnue-progress">
+          <small>{{ nnueProgress.label }} {{ nnueProgress.current?.toLocaleString() }} / {{ nnueProgress.total?.toLocaleString() }} 个局面</small>
+          <strong>总进度 {{ nnueProgress.percent }}%</strong>
+        </div>
+        <progress aria-label="训练与验证总进度" :value="nnueProgress.value" :max="nnueProgress.max" />
+      </template>
       <progress
-        v-if="job.state === 'running'"
+        v-else-if="job.state === 'running'"
         :value="
           job.phase === 'annotate'
             ? job.processed
@@ -903,6 +1003,9 @@ onUnmounted(() => {
         :max="job.phase === 'train' ? job.update_target || job.replay_rows || job.rows : job.target"
       />
       <small v-if="job.dataset_name">{{ job.dataset_name }}</small>
+      <small v-if="job.phase === 'annotate' && job.target">
+        {{ job.teacher_depth ? "教师深度 " + job.teacher_depth : "胜负和" }} · 已处理 {{ job.processed }} / {{ job.target }} 局 · 复用 {{ job.cached ?? 0 }} 局
+      </small>
       <small v-if="job.replay_rows != null"
         >经验回放 {{ job.replay_rows }} 个局面<span v-if="job.warming_up">
           · 未达到 {{ job.warmup_samples }} 个局面的预热门槛，本轮只生成数据</span

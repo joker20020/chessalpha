@@ -132,4 +132,17 @@ class Corpus(unittest.TestCase):
         with self.assertRaises(ValueError):
             league.create(self.home, "policy", dataset=info["id"])
         uid = league.create(self.home, "nnue", dataset=info["id"], device="cpu")
-        self.assertEqual(league.execute(self.home, uid)["state"], "done")
+        direct = league.execute(self.home, uid)
+        self.assertEqual(direct["state"], "done")
+        self.assertEqual(direct["teacher_depth"], 0)
+        self.assertEqual(info["teacher_depth"], 0)
+        before = shard.read_bytes()
+        for cached in (0, 1):
+            uid = league.create(self.home, "nnue", dataset=info["id"], device="cpu",
+                                relabel=True, depth=4, epochs=1, beta=.85)
+            status = league.execute(self.home, uid)
+            self.assertEqual(status["cached"], cached)
+            self.assertEqual(status["teacher_depth"], 4)
+            header = data.shard_header(league.job_dir(self.home, uid) / "1/samples.bin")
+            self.assertEqual((header["depth"], header["teacher"]), (4, "classical-v1"))
+        self.assertEqual((corpus.locate(self.home, info["id"]) / "samples.cashard").read_bytes(), before)

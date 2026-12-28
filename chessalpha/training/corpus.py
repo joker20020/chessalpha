@@ -7,7 +7,9 @@ import hashlib
 import io
 import json
 import re
+import time
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -124,6 +126,13 @@ def pgn_records(path, variant):
             yield tags, "\n".join(body)
 
 
+@lru_cache(maxsize=16)
+def _shard_teacher(path, mtime_ns):
+    # Legacy catalog entries lack label provenance. Don't parse large headers on every UI poll.
+    header = data.shard_header(path)
+    return header["depth"], header.get("teacher")
+
+
 def datasets(home):
     found = []
     for base in (home, SAMPLES / home.name):
@@ -132,6 +141,14 @@ def datasets(home):
         for path in (base / "datasets").glob("*/summary.json"):
             summary = registry.read(path)
             if summary and summary["variant"] == home.name:
+                if summary.get("shard") and "teacher_depth" not in summary:
+                    shard = path.parent / "samples.cashard"
+                    try:
+                        summary["teacher_depth"], summary["teacher"] = _shard_teacher(
+                            shard, shard.stat().st_mtime_ns
+                        )
+                    except (OSError, ValueError, KeyError):
+                        pass  # A damaged dataset must remain visible for removal.
                 found.append(summary)
     return sorted(found, key=lambda s: s["created"], reverse=True)
 
@@ -155,11 +172,25 @@ def verify(folder):
     return info
 
 
+def publish_shard(home, key, name, header, **metadata):
+    """The summary is the publication marker for a fully written NNUE shard."""
+    folder = home / "datasets" / key
+    count = len(header["games"])
+    rows = sum(g["rows"] for g in header["games"])
+    summary = dict(
+        variant=home.name, id=key, name=name, created=time.time(), games=count, rows=rows,
+        known=rows, invalid=0, errors=[], shard=True, teacher_depth=header["depth"],
+        teacher=header.get("teacher"), duplicates=0, total=count, endings=0, limit=0,
+        sha256={"samples.cashard": registry.digest(folder / "samples.cashard")},
+    )
+    summary.update(metadata)
+    registry.write(folder / "summary.json", summary)
+    return summary
+
+
 def ingest(
     home, source, *, key=None, name=None, limit=0, progress=lambda **e: None, stop=lambda: False
 ):
-    import time
-
     variant = home.name
     key = key or uuid4().hex
     path = Path(source)
@@ -170,7 +201,6 @@ def ingest(
         return verify(folder)
     if path.suffix.lower() == ".cashard":
         import shutil
-        import struct
 
         import torch
 
@@ -188,28 +218,10 @@ def ingest(
                         rows += n
                 if not rows:
                     raise ValueError("NNUE 数据集缺少训练样本")
-            with tmp.open("rb") as f:
-                _, size, _ = struct.unpack("<8sII", f.read(16))
-                count = len(json.loads(f.read(size))["games"])
-        summary = {
-            "variant": variant,
-            "id": key,
-            "name": name or path.name,
-            "created": time.time(),
-            "games": count,
-            "rows": rows,
-            "known": rows,
-            "invalid": 0,
-            "errors": [],
-            "shard": True,
-            "duplicates": 0,
-            "total": count,
-            "endings": 0,
-            "limit": 0,
-            "sha256": {"samples.cashard": registry.digest(target)},
-        }
-        registry.write(folder / "summary.json", summary)
-        return summary
+            header = data.shard_header(tmp)
+            if rows != sum(g["rows"] for g in header["games"]):
+                raise ValueError("NNUE 数据集样本数不一致")
+        return publish_shard(home, key, name or path.name, header)
     is_pgn = path.name.lower().endswith((".pgn", ".pgns", ".pgn.gz", ".pgn.bz2", ".pgn.zst"))
     records = pgn_records(path, variant) if is_pgn else data.records(path, variant)
     seen = {}

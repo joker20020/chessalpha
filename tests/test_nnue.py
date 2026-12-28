@@ -54,6 +54,32 @@ class Files(unittest.TestCase):
 
 
 class TestDataset(Files):
+    def test_deep_relabel_preserves_split_and_resumes(self):
+        original = self.make([{"moves": [move], "result": "1-0"}
+                              for move in ("a2a3", "b2b3", "c2c3", "d2d3")], depth=0, valid=.25)
+        output = self.root / "deeper.cashard"
+        cache = self.root / "labels.sqlite3"
+        opts = dict(depth=4, threads=2, cache=cache)
+        events = []
+        with self.assertRaises(InterruptedError):
+            prepare(self.shard, output, "chess", **opts,
+                    progress=lambda **e: events.append(e),
+                    stop=lambda: any(e.get("processed", 0) >= 1 for e in events))
+        self.assertFalse(output.exists())
+        events.clear()
+        marked = prepare(self.shard, output, "chess", **opts, progress=lambda **e: events.append(e))
+        self.assertGreater(events[-1]["cached"], 0)
+        self.assertEqual(marked["teacher"], "classical-v1")
+        self.assertEqual(marked["depth"], 4)
+        self.assertEqual(marked["rows"], original["rows"])
+        self.assertEqual([(e["id"],e["split"]) for e in marked["games"]],
+                         [(e["id"],e["split"]) for e in original["games"]])
+        with Runtime() as runtime, runtime.dataset(output, "chess", beta=1) as reader:
+            self.assertTrue(any(abs(y)<.9 for _,y in batch(reader)))
+        events.clear()
+        prepare(self.shard, output, "chess", depth=3, cache=cache, progress=lambda **e: events.append(e))
+        self.assertEqual(events[-1]["cached"], 0)
+
     def test_sparse_layout(self):
         with Runtime() as r:
             for variant, king, rook, count in (
@@ -225,6 +251,27 @@ class TestNNUE(Files):
         self.assertIn("-v1-", export_checkpoint(self.ckpt, self.weights)["model_id"])
         train(self.shard, "chess", self.ckpt, epochs=2, resume=True, device="cpu")
 
+    def test_int8_search_and_reference_across_moves(self):
+        torch.manual_seed(123)
+        for variant, shape in (("chess", {}), ("xiangqi", {"nnue_width": 73,
+                              "nnue_hidden": 37, "nnue_hidden2": 11})):
+            net = NNUE(variant, **shape)
+            export(net, self.weights)
+            with Runtime(models={variant: self.weights}) as rt, rt.game(variant) as game:
+                scores = []
+                for move in game.snapshot()["legal_moves"]:
+                    game.play(move)
+                    data = game.evaluate()
+                    scores.append(data)
+                    self.assertLess(abs(data["int8_score"] - data["score"]), 8)
+                    game.undo()
+                for fast, field in ((True, "int8_score"), (False, "score")):
+                    with game.search(mode="ab", depth=1, quiescence=False, nnue_int8=fast) as job:
+                        job.wait()
+                        result = job.poll()
+                    self.assertEqual(result["nnue_backend"], data["int8_backend"] if fast else "fp32")
+                    self.assertEqual(result["score"], max(-round(s[field]) for s in scores))
+
     def test_overfit_and_incremental(self):
         for variant in ("chess", "xiangqi"):
             with self.subTest(variant=variant):
@@ -252,6 +299,22 @@ class TestNNUE(Files):
                 self.assertGreater(check["positions"], 200)
                 self.assertLess(check["max_error"], 0.1)
                 self.assertLess(check["accumulator_error"], 1e-4)
+
+    def test_live_progress_restores_mid_epoch_counts(self):
+        prepare(ROOT / "examples/chess.jsonl", self.shard, "chess", depth=1, valid=0.2)
+        events = []
+        options = dict(
+            epochs=2, batch=2, device="cpu", architecture={"nnue_width": 16},
+            batch_progress=lambda **e: events.append(e),
+        )
+        with self.assertRaises(InterruptedError):
+            train(self.shard, "chess", self.ckpt, stop=lambda: True, **options)
+        last = events[-1]
+        self.assertEqual((last["seen"], last["steps"], last["epoch"]), (2, 1, 1))
+        events.clear()
+        train(self.shard, "chess", self.ckpt, resume=True, **options)
+        self.assertEqual(events[0], last)
+        self.assertEqual((events[-1]["steps"], events[-1]["update_target"]), (6, 6))
 
     def test_resume_mid_epoch(self):
         for variant in ("chess", "xiangqi"):

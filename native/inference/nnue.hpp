@@ -1,4 +1,5 @@
 #pragma once
+#include "int8.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -93,6 +94,8 @@ class Network {
     std::vector<float> weights;
     unsigned width,hidden,second;
     size_t bias;
+    Dense8 first8,second8;
+    Dense8::Kernel kernel=Dense8::select();
     std::string identity;
 
     void add(float* acc,int index,float sign) const {
@@ -138,6 +141,9 @@ public:
             throw ModelError("CA-NNUE size or checksum mismatch");
         for (float v:weights) if (!std::isfinite(v) || std::abs(v)>20000)
             throw ModelError("invalid CA-NNUE weight");
+        const auto* matrix=weights.data()+bias+width;
+        first8.pack(matrix,stride(),hidden);
+        if (second) second8.pack(matrix+(stride()+1)*hidden,hidden,second);
         identity=std::string(xq?"xiangqi":"chess")+"-v"+std::to_string(h[0])+"-"+std::to_string(h[crc]);
     }
     unsigned stride() const { return 2*width; }
@@ -173,6 +179,27 @@ public:
             }
             apply(m.to,p.piece(m.to),1);
         }
+    }
+
+    // Keep incremental sums and the small output projection in FP32. Quantize
+    // only the expensive dense layers; the original on-disk weights stay intact.
+    float fast_score(std::span<const float> acc,bool black) const {
+        std::array<uint8_t,MaxWidth*2> input;
+        for (unsigned side=0;side<2;++side)
+            activate8(acc.data()+(side^black)*width,input.data()+side*width,width);
+        std::fill(input.data()+stride(),input.data()+first8.pitch,0);
+        std::array<float,MaxHidden> h;
+        kernel(first8,input.data(),h.data());
+        if (second) {
+            activate8(h.data(),input.data(),hidden);
+            std::fill(input.data()+hidden,input.data()+second8.pitch,0);
+            kernel(second8,input.data(),h.data());
+        }
+        const unsigned n=second?second:hidden;
+        const auto* output=weights.data()+weights.size()-n-1;
+        float result=output[n];
+        for (unsigned j=0;j<n;++j) result+=output[j]*std::clamp(h[j],0.f,1.f);
+        return result;
     }
 
     float score(std::span<const float> acc,bool black) const {

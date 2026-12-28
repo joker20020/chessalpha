@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from ..bindings import Runtime, StateError
+from .labels import annotate
 
 
 @contextmanager
@@ -38,6 +39,55 @@ def atomic_output(path):
 
 def encode(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+def shard_header(path):
+    with Path(path).open("rb") as file:
+        prefix = file.read(16)
+        if len(prefix) != 16:
+            raise ValueError("truncated training shard header")
+        magic, size, crc = struct.unpack("<8sII", prefix)
+        if magic != b"CADATA1\0" or not 0 < size <= 64 * 1024**2:
+            raise ValueError("invalid training shard header")
+        raw = file.read(size)
+        if len(raw) != size or zlib.crc32(raw) != crc:
+            raise ValueError("invalid training shard header")
+    return json.loads(raw)
+
+
+def shard_info(path):
+    """Read the split sizes from a native-validated shard without replaying its games."""
+    header = shard_header(path)
+    games = header["games"]
+    rows = {"train": 0, "valid": 0}
+    for game in games:
+        rows[game["split"]] += game["rows"]
+    return dict(games=len(games), rows=sum(rows.values()), teacher_depth=header["depth"],
+                teacher=header.get("teacher")), rows
+
+
+def shard_records(path, variant, limit, *, index=None):
+    """Use the original whole-game split even when only labelling a pilot subset."""
+    header = shard_header(path)
+    if header["variant"] != variant:
+        raise ValueError("mixed variants")
+    games = header["games"] if index is None else header["games"][index:index+1]
+    train = [g for g in games if g["split"] == "train"]
+    valid = [g for g in games if g["split"] == "valid"]
+    if limit and limit < len(games):
+        nv = min(limit - 1, max(1, round(limit * len(valid) / len(games)))) if valid else 0
+        train, valid = train[:limit - nv], valid[:nv]
+    with Path(path).open("rb") as f:
+        base = f.seek(0, 2) - header["body_size"]
+        for entry in train + valid:
+            f.seek(base + entry["offset"])
+            size, = struct.unpack("<I", f.read(4))
+            if size != entry["size"] or not 0 < size <= 64 * 1024**2:
+                raise ValueError("invalid training shard record")
+            raw = f.read(size)
+            if len(raw) != size or zlib.crc32(raw) != entry["crc"]:
+                raise ValueError("invalid training shard checksum")
+            yield dict(json.loads(raw), variant=variant, rules=header["rules"], split=entry["split"])
 
 
 def records(path, variant):
@@ -102,9 +152,14 @@ def prepare(
     stop=lambda: False,
     progress=lambda **event: None,
     search_options=None,
+    cache=None,
+    label_games=0,
+    from_selfplay=False,
 ):
     if (
         not 0 <= valid < 1
+        or label_games < 0
+        or (cache and Path(cache).resolve() in (Path(source).resolve(), Path(output).resolve()))
         or not 0 <= depth <= 64
         or Path(source).resolve() == Path(output).resolve()
         or (teacher and Path(teacher).resolve() == Path(output).resolve())
@@ -112,7 +167,13 @@ def prepare(
         raise ValueError("invalid split, depth or output")
     games = {}
     with Runtime(threads=threads, models={variant: teacher} if teacher else {}) as runtime:
-        for record in records(source, variant):
+        shard = Path(source).suffix.lower() == ".cashard"
+        if shard:
+            with runtime.dataset(source, variant):
+                pass
+        source_games = shard_records(source, variant, label_games) if shard else records(source, variant)
+        original_split = {}
+        for record in source_games:
             if stop():
                 raise InterruptedError
             if record["variant"] != variant:
@@ -123,6 +184,10 @@ def prepare(
             ) as game:
                 snap = game.snapshot()
             gid = hashlib.sha256(encode([variant, snap["fen"], moves])).hexdigest()
+            if shard:
+                if gid in original_split:
+                    raise ValueError("duplicate game in training shard")
+                original_split[gid] = record["split"]
             result = record.get("result", "*")
             if result not in ("*", "1-0", "0-1", "1/2-1/2"):
                 raise ValueError("invalid game result")
@@ -144,10 +209,19 @@ def prepare(
                     raise ValueError("conflicting duplicate results")
                 continue
             games[gid] = {"start": snap["fen"], "moves": moves, "result": result}
+            if from_selfplay:
+                if record["teacher"] != snap["model_id"]:
+                    raise ValueError("自博弈评估模型不一致")
+                games[gid]["scores"] = record["scores"]
 
         if not games:
             raise ValueError("empty source")
-        order = sorted(games, key=lambda gid: hashlib.sha256(encode([seed, gid])).digest())
+        if shard:
+            order = list(games)
+        else:
+            order = sorted(games, key=lambda gid: hashlib.sha256(encode([seed, gid])).digest())
+            if label_games:
+                order = order[:label_games]
         nvalid = min(len(order) - 1, max(1, round(valid * len(order)))) if valid else 0
         header = {
             "schema": 1,
@@ -164,29 +238,25 @@ def prepare(
         }
         training_inputs = set()
         digest = hashlib.sha256()
-        with tempfile.TemporaryFile() as body:
-            for i, gid in enumerate(order):
-                if i % 20 == 0 or i == len(order) - 1:
-                    progress(processed=i, target=len(order))
+        # Only internal self-play journals carry trusted search scores. Replay at
+        # depth zero to verify legality and compute the native split keys once.
+        replay = {**header, "depth": 0} if from_selfplay else header
+        reports = annotate(runtime, games, order, replay, cache, stop, progress)
+        with tempfile.TemporaryFile() as body, closing(reports):
+            for i, report in enumerate(reports):
+                gid = order[i]
                 record = games[gid]
-                split = "train" if i < len(order) - nvalid else "valid"
-                with (
-                    runtime.game(variant, start=record["start"]) as game,
-                    game.annotate(record["moves"], depth=depth, **(search_options or {})) as job,
-                ):
-                    while not job.wait(200):
-                        if stop():
-                            raise InterruptedError
-                    if stop():
-                        raise InterruptedError
-                    report = job.poll()
-                if report["state"] != "done":
-                    raise ValueError(f"{gid}: {report['stop_reason']}")
+                split = original_split.get(gid, "train" if i < len(order) - nvalid else "valid")
                 if report["result"] != "*":
                     if record["result"] not in ("*", report["result"]):
                         raise ValueError("result disagrees with replay")
                     record["result"] = report["result"]
                 keys = report["inputs"]
+                if from_selfplay:
+                    scores = record.pop("scores")
+                    if len(scores) != len(keys) or any(type(s) is not int or abs(s) > 32000 for s in scores):
+                        raise ValueError("自博弈局面与评分不匹配")
+                    report["scores"] = scores
                 keep = [True] * len(keys)
                 if split == "train":
                     training_inputs.update(keys)

@@ -22,7 +22,7 @@ struct Task {
     Budget budget;
     std::string id;
     const std::string evaluator;
-    bool annotate=false;
+    bool annotate=false, root_scores=false;
     std::vector<std::string> moves;
     std::vector<int> scores;
     std::vector<Key> inputs;
@@ -111,7 +111,7 @@ class Scheduler {
         {
             std::lock_guard lock(task.mutex);
             task.report.pv={Pos::text(moves[0])};
-            task.report.score=evaluate(root);
+            task.report.score=evaluate(root,b.opt.nnue_int8);
         }
         for (int d=1;d<=b.opt.depth;++d) {
             if (d>1 && b.opt.time_ms && b.elapsed()>=b.opt.time_ms*9/10) return "time";
@@ -139,6 +139,11 @@ class Scheduler {
             {
                 std::lock_guard lock(task.mutex);
                 task.report=std::move(report);
+                if (task.root_scores) {
+                    auto& values=task.detail["root_scores"];
+                    for (size_t i=0;i<moves.size();++i)
+                        values[Pos::text(moves[i])]=scores[i];
+                }
             }
             if (b.opt.ordering)
                 std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t c){return scores[a]>scores[c];});
@@ -150,13 +155,29 @@ class Scheduler {
     std::string annotate(Task& task,Pos& p) {
         // Only complete iterations are eligible as teacher labels.
         // Include the last position for FEN-only records and truncated games.
+        // When games run in parallel, keep one TT per game and share the root
+        // alpha bound across moves. No worker barrier per position or depth.
+        auto& budget=task.budget;
+        std::unique_ptr<Searcher> teacher;
+        if (budget.opt.threads==1 && budget.opt.depth>=3)
+            teacher=std::make_unique<Searcher>(budget);
         for (size_t i=0;;++i) {
             if (task.budget.cancelled) return "cancelled";
             auto outcome=p.adjudicate(p.legal());
             if (outcome.over() && i<task.moves.size())
                 throw std::invalid_argument("moves after terminal position");
             if (!outcome.over()) {
-                if (task.budget.opt.depth>0) {
+                if (teacher) {
+                    Line pv;
+                    int score=0;
+                    try {
+                        for (int d=1;d<=budget.opt.depth;++d)
+                            score=teacher->negamax(p,d,0,-INF,INF,pv);
+                    } catch (Interrupted&) { return budget.cancelled?"cancelled":"stack"; }
+                    std::lock_guard lock(task.mutex);
+                    task.report.score=score;
+                    task.report.depth=budget.opt.depth;
+                } else if (task.budget.opt.depth>0) {
                     auto reason=search(task,p);
                     if (reason!="depth") return reason;
                 }
@@ -220,8 +241,10 @@ class Scheduler {
             catch (const std::invalid_argument&) { state=CA_FAILED; reason="invalid game record"; }
             catch (...) { state=CA_FAILED; reason="internal"; }
             std::lock_guard lock(t.mutex);
-            t.detail=std::move(detail);
-            if (t.progress) t.progress->phase="done";
+            if (t.progress) {
+                t.detail=std::move(detail);
+                t.progress->phase="done";
+            }
             t.state=t.budget.cancelled ? unsigned(CA_CANCELLED) : state;
             t.report.reason=t.budget.cancelled ? "cancelled" : std::move(reason);
             if (t.state!=CA_DONE) t.report.pv.clear();

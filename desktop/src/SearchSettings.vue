@@ -61,6 +61,7 @@ const requires: Record<string, string> = {
 const groups = computed(() => {
   const result: Record<string, Record<string, Field>> = {}
   for (const [k, f] of Object.entries(fields.value)) {
+    if (k === "nnue_int8" && (!usesNNUE.value || nnue.value === "classical")) continue
     if (!f.modes.includes(engine.value) || (requires[k] && !config.value[requires[k]])) continue
     if (engine.value === "hybrid" && !config.value.ab_nodes &&
         f.group !== "MCTS 搜索" && k !== "ab_nodes") continue

@@ -23,6 +23,7 @@ T param(const Json& j,const char* key,T fallback,T low,T high) {
 }
 inline Options alpha_beta(const Json& j) {
     Options opt;
+    opt.nnue_int8=j.value("nnue_int8",false);
     opt.tt=j.value("tt",true);
     opt.ordering=j.value("ordering",true);
     opt.pvs=j.value("pvs",true);
@@ -126,7 +127,7 @@ struct Config {
             {"time_ms",c.ms},{"tree_mb",c.tree_mb},{"exploration",c.self}};
         if (c.self) c.plan.update({{"temperature",c.temperature},{"noise",c.noise},{"alpha",c.alpha}});
         for (auto field:{"tt","pvs","lmr","ordering","quiescence","tt_entries","q_depth",
-                         "lmr_depth","lmr_after","lmr_reduction","temperature_plies"})
+                         "lmr_depth","lmr_after","lmr_reduction","nnue_int8","temperature_plies"})
             if (j.contains(field)) c.plan[field]=j[field];
         return c;
     }

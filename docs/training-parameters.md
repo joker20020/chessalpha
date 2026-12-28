@@ -22,6 +22,32 @@
 
 结构可随预设保存。恢复任务、从检查点导出时会沿用原结构，改变结构需新开训练任务。默认结构导出为 CA-NNUE v1，其余结构使用 v2。旧版桌面端需要更新原生库才能加载 v2。
 
+## NNUE 教师标注与全量入口
+
+**仅生成数据**可使用「训练记录 → 数据集」的「NNUE 自博弈」与「生成教师评分」。两者都支持指定同棋种的 NNUE 版本，包括导入的权重。任务创建后固定该版本，生成过程中不会切换模型。生成结果保存在 `runs/league/<棋种>/datasets/<任务ID>/samples.cashard`，任务记录与输出数据集可以分别管理。
+
+命令行示例如下。把 `MODEL_KEY` 替换为完整 NNUE 版本号，把 `DATASET_ID` 替换为已有数据集编号或第一条命令的任务 ID。省略 `--teacher-key` 默认用基础评估，加 `--use-teacher` 可以使用当前选用的 NNUE。
+
+```bash
+python -m chessalpha.training.league --variant xiangqi --kind nnue_play --teacher-key MODEL_KEY --depth 2 --games 32 --plies 256 --threads 8 --opening-plies 12 --top-moves 5 --score-margin 60
+python -m chessalpha.training.league --variant xiangqi --kind label --dataset DATASET_ID --teacher-key MODEL_KEY --depth 4 --threads 8 --label-games 1300
+```
+
+**标注后接着训练**可直接在「局面评估」启用搜索标注并选择「教师模型」。对应的 `--kind nnue` 也接受 `--teacher-key`。
+
+在「训练与模型 → 局面评估」选择已有的 `.cashard`。界面会标明其标签是「仅胜负和」还是已有教师评分。直接训练使用分片内的标签。仅胜负和的数据没有教师评分，因此隐藏教师分占比。
+
+- 要给已有分片增加或更新评分，勾选「重新生成教师评分」。默认用基础评估做深度 4 的 Alpha-Beta 搜索，先标注 1,300 局。教师分占比 0.85 表示有两种标签的局面用 85% 的教师目标和 15% 的实战结果训练。这个比例只影响训练目标，对弈时只使用选定的评估器。
+- **全量标注**时选择原始分片，把「标注局数」设为 0。不要选择试标子集作为全量输入。训练集与验证集沿用原分片的整局划分，输出写入该任务的轮次目录，原分片不变。标注结束后任务会自动训练。
+- 在「高级设置与预设」调整线程数和 Alpha-Beta 选项。每局由一个线程搜索，多局并行。选择 NNUE 教师时会固定任务创建时选用的权重，默认使用 FP32。对弈的 INT8 开关不改变标注精度。
+- 进度栏按棋局显示标注进度。已完成的评分缓存在棋种目录的 `labels` 下。停止后可恢复任务，未完成的棋局会重新标注。同一数据集扩展至全量时可复用相同棋局、教师、深度及搜索参数的缓存。训练阶段按所有遍数的训练和验证局面数累计进度。
+
+以下示例单独生成新分片，适用于两种棋。全量时保留同一输入和缓存，将 `--label-games` 改为 0 并为输出另取文件名。导入新分片后直接训练即可。
+
+```bash
+python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.cashard --depth 4 --threads 8 --label-games 1300 --cache runs/labels.sqlite3
+```
+
 ## 跑通一次自博弈
 
 1. 选择「自博弈训练」，设 3 轮、每轮 2 局、每步 6 次模拟、每局最多 4 个半回合。在「并行与批推理」把并发局数设为 2。勾选「无权重时允许从零启动」和「下轮使用上一轮实验模型」。
@@ -65,7 +91,7 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 | 学习率 | `--lr 0.0005 --warmup-steps 50 --lr-decay 0.96` | 自博弈每轮预热 20 次，独立训练预热 50 次。设预热 W 次时，每轮第 i 次更新使用目标学习率乘以 min(i/W, 1)。策略训练在达到目标后的遍末乘以衰减倍率，1 表示不衰减 |
 | 优化器 | `--weight-decay 0.01 --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --grad-clip 1` | AdamW，梯度范数上限 0 表示不裁剪。PyTorch 默认使用 2 个 CPU 线程，可调 `--train-threads` |
 | 损失 | `--policy-weight 1 --value-weight 1` | 分别缩放策略交叉熵、有效结果的价值均方误差，不能同时为零。仅训练价值时需要已知结果 |
-| NNUE 标注 | `--depth 2 --valid 0.1 --beta 0.7` | 深度 0 只学胜负。桌面选择有结果的实战数据时默认深度 0。启用 `--use-teacher` 使用选中的 NNUE。已标注分片直接训练，不重新划分和标注 |
+| NNUE 标注 | `--depth 4 --beta 0.85 --relabel --label-games 1300` | 训练任务默认复用已有分片。加 `--relabel` 重标并保留原划分。启用 `--use-teacher` 使用选中的 NNUE。原始棋谱可用 `--valid 0.1` 设置验证集比例 |
 | 检查点 | `--save-every 500 --save-epochs 1 --keep-checkpoints 2` | 每 N 次更新或每 N 遍保存，设 0 关闭对应定时保存。训练正常完成也会写入。保留数包含最新文件，按整个任务跨轮计算 |
 
 每轮训练建立新的优化器和学习率计划。勾选沿用实验模型会继承上一轮训练出的网络权重。默认按正式晋级结果选择下一轮模型。中断恢复则继续原轮次的优化器、随机状态与采样位置。

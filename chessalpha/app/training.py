@@ -251,6 +251,7 @@ class Trainer:
                     raise ValueError("回放编号无效")
                 for category, key in (
                     ("model", options.get("candidate")),
+                    ("model", options.get("teacher_key")),
                     ("dataset", options.get("dataset")),
                     ("job", (options.get("replay") or "").split("-")[0]),
                 ):

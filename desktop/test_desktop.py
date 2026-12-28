@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from serpens.testing import InvokeError, desktop
 
@@ -123,7 +124,9 @@ def exercise(t):
     assert t.js("document.querySelector('[data-last=from]').getAttribute('transform')") != origin
     click("#flip")
     click("#undo")
-    wait("document.querySelector('.move.current')?.textContent==='b2e2'")
+    wait("document.querySelector('.move.current .notation')?.textContent==='b2e2'")
+    wait("document.querySelectorAll('.move .grade').length===2")
+    assert t.js("document.querySelector('.win-curve').innerText.includes('红方')")
     check_trace("b2e2")
     assert not t.js("!!document.querySelector('.arena .arrive')")
     click("#analyze")
@@ -150,6 +153,20 @@ def exercise(t):
             wait("document.querySelector('main').dataset.result==='0-1'")
         final = state()
         check_trace(final["last_move"])
+        wait("!!document.querySelector('.move.current .grade.best')")
+        if variant == "chess":
+            assert t.js("document.querySelector('.move .grade.blunder').textContent") == "臭棋"
+            assert t.js("document.querySelector('.win-curve strong').textContent") == "0.0%"
+            t.js("""(() => {
+              const plot = document.querySelector('.win-curve .plot')
+              const rect = plot.getBoundingClientRect()
+              plot.dispatchEvent(new MouseEvent('click', {clientX: rect.left + rect.width/2}))
+            })()""")
+            wait("document.querySelector('.move.current .notation')?.textContent==='e7e5'")
+            click("#last")
+            wait("document.querySelector('#last').disabled")
+        else:
+            assert t.js("document.querySelector('.win-curve strong').textContent") == "100.0%"
         click("#save")
         fill("#title", variant)
         click("#confirm-save")
@@ -186,9 +203,14 @@ def exercise(t):
     click("#first")
     wait("document.querySelector('#first').disabled")
     move("e2e4")
-    wait("document.querySelector('.move.current')?.textContent==='e2e4'")
+    wait("document.querySelector('.move.current .notation')?.textContent==='e2e4'")
     click("#undo")
     wait("document.querySelectorAll('.branches button').length===2")
+    wait("document.querySelectorAll('.move .grade').length===1")
+    click("#last")
+    wait("document.querySelector('.move.current .notation')?.textContent==='e2e4'")
+    click("#first")
+    wait("document.querySelector('#first').disabled")
     click("#library")
     click("#exchange")
     assert len(json.loads(t.js("document.querySelector('#json').value"))["moves"]) == 5
@@ -250,6 +272,42 @@ def exercise(t):
     else:
         wait("!!document.querySelector('#train-start:not(:disabled)')")
         assert t.js("!!document.querySelector('#model-file')")
+        # A tiny real job can finish between polls. Hold each progress snapshot until rendered.
+        trainer = t.app.state["studio"].trainer
+        dispatch = trainer.dispatch
+        snapshot = dict(
+            kind="nnue", state="running", phase="train", round=1, epoch=1, epochs=2,
+            seen=4, train_rows=8, valid_seen=0, valid_rows=2, steps=2, update_target=8,
+        )
+
+        def with_progress(action, params):
+            response = dispatch(action, params)
+            if action == "status":
+                response["job"] = snapshot.copy()
+                response["datasets"].append(dict(
+                    id="test-shard", name="仅胜负", games=2400, rows=200000,
+                    known=200000, shard=True, teacher_depth=0,
+                ))
+            return response
+
+        with patch.object(trainer, "dispatch", with_progress):
+            wait("document.querySelector('#train-job progress')?.position===0.2")
+            assert "20.0%" in t.js("document.querySelector('#nnue-progress').textContent")
+            snapshot.update(phase="validate", seen=8, valid_seen=1, steps=4)
+            wait("document.querySelector('#train-job progress')?.position===0.45")
+            assert "本遍验证" in t.js("document.querySelector('#nnue-progress').textContent")
+            snapshot.update(phase="train", seen=0, valid_seen=0, epoch=2)
+            wait("document.querySelector('#train-job progress')?.position===0.5")
+            old_source = t.js("document.querySelector('#train-source').value")
+            fill("#train-source", "test-shard", "change")
+            wait("document.querySelector('.dataset')?.textContent.includes('无教师评分')")
+            assert not t.js("!!document.querySelector('#param-beta')")
+            click("#relabel")
+            wait("document.querySelector('#label-depth')?.value==='4'")
+            assert t.js("document.querySelector('#label-beta').value") == "0.85"
+            fill("#label-games", "0")
+            fill("#train-source", old_source, "change")
+        wait("!document.querySelector('#nnue-progress')")
         source = t.js("document.querySelector('#train-source').value")
         assert not t.js("!!document.querySelector('#dataset-drop')")
         click("#add-dataset")
@@ -459,6 +517,7 @@ def exercise(t):
             and report["model_id"] == ids[selected["nnue"]]
         )
         assert report["mode"] == "hybrid"
+        assert report["nnue_backend"].startswith("int8-")
         click("#settings")
         fill("#engine", "ab", "change")
         wait("!!document.querySelector('#search-nnue')")
@@ -470,12 +529,15 @@ def exercise(t):
         click("#settings")
         wait("document.querySelector('#search-nnue').options.length>=2")
         fill("#search-nnue", selected["nnue"], "change")
+        click("#search-advanced")
+        click("#search-nnue_int8")
         click("#apply-settings")
         wait("!document.querySelector('.modal')")
         assert state()["model_id"] == ids[selected["nnue"]]
         click("#analyze")
         wait("!!document.querySelector('#analyze') && !document.querySelector('#tree-stats')")
         assert state()["analysis"]["model_id"] == ids[selected["nnue"]]
+        assert state()["analysis"]["nnue_backend"] == "fp32"
         click("#training")
         assert not t.js("!!document.querySelector('#train-rollback')")
         click(".version[data-kind='nnue'] .unselect-model")
@@ -526,6 +588,48 @@ def exercise(t):
         )
         assert t.js("document.querySelector('.dataset').textContent.includes('128')")
         print("Data selection, import range, file picker and drop OK", flush=True)
+        click("#data-manager")
+        click("#manage-dataset")
+        click("#data-play")
+        wait("document.querySelector('#data-teacher').options.length===2")
+        fill("#data-teacher", selected["nnue"], "change")
+        fill("#data-games", "4")
+        fill("#data-plies", "6")
+        fill("#data-depth", "1")
+        fill("#data-threads", "2")
+        click("#data-start")
+        wait("document.querySelector('#data-job')?.dataset.state==='done'")
+        wait("document.querySelector('.manager .entry')?.textContent.includes('NNUE 自博弈')")
+        play_job = t.app.state["studio"].trainer.folder
+        play_status = json.loads((play_job / "status.json").read_text(encoding="utf8"))
+        assert play_status["teacher"] == ids[selected["nnue"]]
+        click(".manager .entry")
+        click("#detail-label")
+        wait("document.querySelector('#label-source')?.value===" + json.dumps(play_status["uid"]))
+        assert not t.js("!!document.querySelector('#data-valid')")
+        fill("#data-teacher", selected["nnue"], "change")
+        fill("#data-depth", "2")
+        fill("#data-limit", "2")
+        click("#data-start")
+        wait("document.querySelector('#data-job')?.textContent.includes('生成教师评分') && document.querySelector('#data-job').dataset.state==='done'")
+        job = t.app.state["studio"].trainer.folder
+        labeled = json.loads((job / "status.json").read_text(encoding="utf8"))
+        assert labeled["teacher"] == ids[selected["nnue"]]
+        assert labeled["games"] == 2 and labeled["teacher_depth"] == 2
+        click("#data-train")
+        wait("document.querySelector('#train-source')?.value===" + json.dumps(labeled["uid"]))
+        click("#relabel")
+        fill("#train-teacher", selected["nnue"], "change")
+        assert t.js("document.querySelector('#train-teacher').value") == selected["nnue"]
+        click("#relabel")
+        click("#nnue-play")
+        wait("document.querySelector('#data-teacher')?.value===" + json.dumps(selected["nnue"]))
+        click("#manage-dataset")
+        click("#data-label")
+        fill("#label-source", play_status["uid"], "change")
+        assert t.js("document.querySelector('#data-teacher').value") == ""
+        click("#return-training")
+        print("NNUE self-play, custom teacher, separate labeling and training handoff OK", flush=True)
         print(
             "Training worker, stop, resume, reload, policy/NNUE export, select and unselect OK",
             flush=True,

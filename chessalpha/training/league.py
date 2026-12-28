@@ -24,7 +24,7 @@ from .registry import (
     write,
 )
 
-KINDS = ("generate", "policy", "rounds", "nnue", "import")
+KINDS = ("generate", "policy", "rounds", "nnue", "import", *settings.DATA_JOBS)
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -49,7 +49,7 @@ def create(home, kind, *, source=None, **options):
     if kind not in KINDS:
         raise ValueError("训练任务类型无效")
     cfg = settings.normalize(kind, options)
-    if kind in settings.PLAY and cfg["starts"] != ["startpos"]:
+    if (kind in settings.PLAY or kind == "nnue_play") and cfg["starts"] != ["startpos"]:
         from ..bindings import Runtime
 
         with Runtime() as rt:
@@ -58,8 +58,18 @@ def create(home, kind, *, source=None, **options):
                     if game.snapshot()["result"] != "*":
                         raise ValueError("自博弈起始局面不能是终局")
     baseline = current(home)["selected"]
-    if kind == "nnue" and cfg["use_teacher"] and not baseline["nnue"]:
-        raise ValueError("请先选用 NNUE 教师模型")
+    if kind in settings.DATA_JOBS and source:
+        raise ValueError("数据任务只接受数据集编号")
+    if kind in ("nnue", *settings.DATA_JOBS):
+        if cfg["use_teacher"] and not cfg["teacher_key"]:
+            cfg["teacher_key"] = baseline["nnue"]
+            if not cfg["teacher_key"]:
+                raise ValueError("请先选用 NNUE 教师模型")
+        if cfg["teacher_key"]:
+            verify(home, cfg["teacher_key"], "nnue")
+            cfg["use_teacher"] = True
+        if kind in settings.DATA_JOBS:
+            baseline = {"policy": None, "nnue": cfg["teacher_key"]}
     initial = cfg["candidate"] or baseline["policy"]
     if initial and kind in settings.TREE:
         info = verify(home, initial, "policy")
@@ -91,11 +101,11 @@ def create(home, kind, *, source=None, **options):
             raise ValueError("请先选择棋谱文件")
         cfg["source"] = str(Path(source).resolve())
     if cfg["dataset"]:
-        if kind not in ("nnue", "policy") or source or cfg["replay"]:
+        if kind not in ("nnue", "policy", "label") or source or cfg["replay"]:
             raise ValueError("只能选择一种训练数据")
         directory = corpus.locate(home, cfg["dataset"])
         if read(directory / "summary.json").get("shard"):
-            if kind != "nnue":
+            if kind not in ("nnue", "label"):
                 raise ValueError("已标注的 NNUE 数据集只能用于 NNUE 训练")
             source = directory / "samples.cashard"
         else:
@@ -105,8 +115,11 @@ def create(home, kind, *, source=None, **options):
         if not cfg["replay"]:
             raise ValueError("请先完成一轮自博弈")
         replay_dir(home, cfg["replay"])
-    if kind == "nnue":
+    if kind in ("nnue", "label"):
         cfg["source"] = str(Path(source or ROOT / "examples" / (home.name + ".jsonl")).resolve())
+        if kind == "nnue" and cfg["source"].lower().endswith(".cashard") and not cfg["relabel"]:
+            if cfg["label_games"] or cfg["use_teacher"]:
+                raise ValueError("请开启重新生成教师评分后设置标注参数")
     if kind not in settings.PLAY:
         cfg["rounds"] = 1
     uid = uuid4().hex
@@ -207,6 +220,63 @@ def statistics(manifest):
     }
 
 
+def prepare_nnue(home, cfg, output, progress, stop):
+    teacher = None
+    if cfg["use_teacher"]:
+        key = cfg.get("teacher_key") or cfg["baseline"]["nnue"]
+        teacher = models(home, {"nnue": key})["nnue"]
+    playing = cfg["kind"] == "nnue_play"
+    if playing:
+        from . import nnue_play
+
+        source = job_dir(home, cfg["uid"]) / "games.jsonl"
+        nnue_play.generate(source, cfg, teacher, progress, stop)
+    else:
+        source = cfg["source"]
+    progress(phase="pack" if playing else "annotate", processed=0, target=None, cached=0,
+             teacher_depth=cfg["depth"])
+    return prepare(
+        source, output, home.name, depth=cfg["depth"], valid=cfg["valid"], teacher=teacher,
+        seed=cfg["seed"] if cfg.get("parameters") == 2 else 42,
+        search_options={k: cfg[k] for k in settings.AB_KEYS},
+        threads=cfg["threads"],
+        cache=home / "labels" / ((cfg.get("dataset") or cfg["uid"]) + ".sqlite3")
+        if cfg["depth"] and not playing else None,
+        label_games=0 if playing else cfg["label_games"],
+        stop=stop, progress=progress, from_selfplay=playing,
+    )
+
+
+def build_dataset(home, cfg, progress, stop):
+    uid = cfg["uid"]
+    folder = home / "datasets" / uid
+    if (folder / "summary.json").exists():
+        return corpus.verify(folder)
+    playing = cfg["kind"] == "nnue_play"
+    if playing:
+        name = "NNUE 自博弈" if cfg["teacher_key"] else "基础评估自博弈"
+    else:
+        source = corpus.verify(corpus.locate(home, cfg["dataset"]))
+        name = source.get("base_name", source["name"])[:48]
+        progress(dataset_name=name)
+    header = prepare_nnue(home, cfg, folder / "samples.cashard", progress, stop)
+    if stop():
+        raise InterruptedError
+    count = len(header["games"])
+    model = cfg["teacher_key"]
+    version = f'{model[:6]}-{model.split("-")[1]}' if model else ""
+    teacher = f"NNUE {version}" if model else "基础评估"
+    title = name + (f" · {version}" if version else "") if playing else f"{name} · 教师评分 · {teacher}"
+    return corpus.publish_shard(
+        home, uid, f'{title} · 深度 {cfg["depth"]}', header,
+        base_name=name,
+        origin=cfg["kind"], source_dataset=cfg["dataset"], teacher_key=cfg["teacher_key"],
+        train_rows=header["rows"]["train"], valid_rows=header["rows"]["valid"],
+        duplicates=cfg["games"] - count if playing else 0,
+        total=cfg["games"] if playing else count,
+    )
+
+
 def fit(home, folder, key, selection, replays, cfg, progress, stop):
     kind = "nnue" if cfg["kind"] == "nnue" else "policy"
     out = version_dir(home, key)
@@ -225,27 +295,11 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
 
         shard = (
             Path(cfg["source"])
-            if cfg["source"].lower().endswith(".cashard")
+            if cfg["source"].lower().endswith(".cashard") and not cfg["relabel"]
             else folder / "samples.bin"
         )
         if not shard.exists():
-            progress(phase="annotate")
-            teacher = None
-            if cfg["use_teacher"]:
-                teacher = models(home, selection)["nnue"]
-            prepare(
-                cfg["source"],
-                shard,
-                home.name,
-                depth=cfg["depth"],
-                valid=cfg["valid"],
-                teacher=teacher,
-                seed=cfg["seed"] if cfg.get("parameters") == 2 else 42,
-                search_options={k: cfg[k] for k in settings.AB_KEYS},
-                threads=cfg["threads"],
-                stop=stop,
-                progress=progress,
-            )
+            prepare_nnue(home, cfg, shard, progress, stop)
         progress(phase="train")
         net, metrics = nnue.train(
             shard,
@@ -255,6 +309,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             resume=checkpoint.exists(),
             architecture=settings.nnue_architecture(cfg),
             beta=cfg["beta"],
+            batch_progress=progress,
             progress=lambda m: progress(**m, loss=m["train_loss"]),
             stop=stop,
         )
@@ -373,6 +428,13 @@ def execute(home, uid):
         replays = []
         window = ReplayWindow(cfg)
         try:
+            if cfg["kind"] in settings.DATA_JOBS:
+                info = build_dataset(home, cfg, progress, stop)
+                progress(state="done", phase="complete", dataset=uid, dataset_name=info["name"],
+                         games=info["games"], rows=info["rows"], duplicates=info["duplicates"],
+                         train_rows=info["train_rows"], valid_rows=info["valid_rows"],
+                         teacher_depth=info["teacher_depth"], teacher=info["teacher"])
+                return status
             if cfg["kind"] == "import":
                 info = corpus.ingest(
                     home, cfg["source"], key=uid, limit=cfg["limit"], progress=progress, stop=stop
@@ -540,6 +602,7 @@ def main():
         default=argparse.SUPPRESS,
         help="repeat for additional selfplay FENs",
     )
+    parser.add_argument("--teacher-key")
     for k in ("source", "candidate", "replay", "dataset"):
         parser.add_argument("--" + k)
     opts = vars(parser.parse_args())

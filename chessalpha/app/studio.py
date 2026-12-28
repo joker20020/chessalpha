@@ -8,6 +8,7 @@ from ..bindings import Runtime
 from ..training import registry
 from . import matches, search
 from .records import Records
+from .review import Review
 from .training import Trainer
 
 
@@ -22,6 +23,7 @@ def path(tree, cursor):
 class Studio:
     def __init__(self, db, emit=lambda data: None, *, project_runs=False):
         self.lock = RLock()
+        self.review = Review(self.lock)
         self.trainer = Trainer(db, project_runs=project_runs)
         self.match = None
         self.default_models = {
@@ -121,6 +123,7 @@ class Studio:
             self.config.setdefault("simulations", 256)
         self.start = game.snapshot()["fen"]
         self.tree = [{"parent": None, "move": "", "analysis": None}]
+        self.review.reset()
         self.cursor = 0
         self.record_id = None
         self.title = ""
@@ -147,6 +150,8 @@ class Studio:
         )
         self._invalidate()
         self.game.close()
+        if tree is not self.tree:
+            self.review.reset()
         self.game, self.cursor, self.tree = game, cursor, tree
         self.start, self.record_id, self.title = data["start"], data["id"], data["title"]
         self.config = data["config"]
@@ -220,6 +225,7 @@ class Studio:
             versions=self.versions,
             version=self.version,
             seq=self.seq,
+            review_id=self.review.id,
             record_id=self.record_id,
             title=self.title,
             cursor=self.cursor,
@@ -305,6 +311,17 @@ class Studio:
                     return snap
             if action == "snapshot":
                 return self._snapshot()
+            if action == "review":
+                leaf = params["leaf"]
+                if (
+                    params["review_id"] != self.review.id
+                    or type(leaf) is not int
+                    or not 0 <= leaf < len(self.tree)
+                ):
+                    raise ValueError("棋谱分支已变化")
+                return self.review.request(
+                    leaf, path(self.tree, leaf), self.game, self.start, self.tree, params.get("offset", 0)
+                )
             if action == "list":
                 return self.records.list(trash=params.get("trash") is True)
             if params.get("version") != self.version:
@@ -365,8 +382,10 @@ class Studio:
             if self.closed:
                 return
             self.closed = True
+            self.review.reset()
             self._invalidate()
             workers = list(self.watchers)
+        self.review.close()
         for worker in workers:
             worker.join()
         if self.match:

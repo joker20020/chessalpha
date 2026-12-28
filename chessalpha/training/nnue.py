@@ -4,6 +4,7 @@ import hashlib
 import math
 import random
 import struct
+import time
 import zlib
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from torch import nn
 from ..bindings import Runtime
 from . import optimizer as controls
 from . import settings
-from .data import atomic_output
+from .data import atomic_output, shard_info
 
 FEATURES = {"chess": 12288, "xiangqi": 11340}
 SCALE = {"chess": 400, "xiangqi": 600}
@@ -173,6 +174,7 @@ def train(
     adam_eps=1e-8,
     threads=2,
     progress=None,
+    batch_progress=None,
     stop=lambda: False,
 ):
     if (
@@ -264,10 +266,33 @@ def train(
         pred = model(indices[:n].to(device))
         return (torch.tanh(pred / SCALE[variant]) - targets[:n].to(device)).square().mean()
 
+    # Keep the public epoch callback and checkpoint metrics independent of UI polling.
+    last_report = 0.0
+
+    def report(phase, *, force=False):
+        nonlocal last_report
+        if batch_progress is None:
+            return
+        now = time.monotonic()
+        if not force and now - last_report < 0.5:
+            return
+        last_report = now
+        batch_progress(
+            **source_info,
+            phase=phase, device=device, epoch=completed + 1, epochs=epochs,
+            seen=seen, train_rows=rows["train"], valid_seen=valid, valid_rows=rows["valid"],
+            steps=steps, update_target=epochs * ((rows["train"] + batch - 1) // batch),
+            lr=optimizer.param_groups[0]["lr"], loss=total / seen if seen else metrics.get("train_loss"),
+        )
+
     with Runtime() as runtime:
         with runtime.dataset(shard, variant) as initial:
             shard_id = initial.cursor()["id"]
+        if batch_progress is not None:
+            source_info, rows = shard_info(shard)
         while completed < epochs:
+            valid = 0
+            report("train", force=True)
             epoch_seed = (seed + completed) & 0xFFFFFFFF
             with runtime.dataset(shard, variant, beta=beta, seed=epoch_seed, cursor=cursor) as data:
                 if data.cursor()["id"] != shard_id:
@@ -287,7 +312,10 @@ def train(
                     steps += 1
                     seen += n
                     total += n * value
-                    if stop():
+                    halt = stop()
+                    if batch_progress is not None:
+                        report("train", force=halt or steps == 1 or seen == rows["train"])
+                    if halt:
                         save(data.cursor())
                         raise InterruptedError
                     if save_every and steps % save_every == 0:
@@ -296,17 +324,21 @@ def train(
             if not seen:
                 raise ValueError("empty training split")
             model.eval()
-            valid = 0
             valid_total = 0.0
+            if batch_progress is not None and rows["valid"]:
+                report("validate", force=True)
             with runtime.dataset(shard, variant, split="valid", beta=beta) as data, torch.no_grad():
                 if data.cursor()["id"] != shard_id:
                     raise ValueError("validation shard changed during training")
                 while n := data.read_into(indices, targets):
                     if stop():
+                        report("validate", force=True)
                         save(train_cursor)
                         raise InterruptedError
                     valid_total += n * loss(n).item()
                     valid += n
+                    if batch_progress is not None:
+                        report("validate", force=valid == rows["valid"])
             if not math.isfinite(valid_total):
                 raise ValueError("non-finite validation loss")
             completed += 1

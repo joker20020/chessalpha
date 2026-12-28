@@ -5,7 +5,7 @@ import re
 import shutil
 from itertools import islice
 
-from ..training import corpus, league, registry, settings
+from ..training import corpus, data as training_data, league, registry, settings
 from ..training.registry import read, write
 
 KINDS = {
@@ -19,6 +19,8 @@ TITLES = {
     "generate": "生成棋谱",
     "rounds": "自博弈训练",
     "import": "导入棋谱",
+    "nnue_play": "NNUE 自博弈",
+    "label": "生成教师评分",
 }
 
 
@@ -112,6 +114,8 @@ def inventory(home, active):
             rows=d["rows"],
             shared=not (home / "datasets" / d["id"] / "summary.json").is_file(),
             shard=d.get("shard", False),
+            teacher_depth=d.get("teacher_depth"),
+            teacher=d.get("teacher"),
         )
     for v in catalog["versions"]:
         key = v["key"]
@@ -139,7 +143,7 @@ def detail(home, category, key):
     # Only return public controls, never the source file path or worker environment.
     options = {
         k: config[k]
-        for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay")
+        for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key")
         if k in config
     }
     rounds = []
@@ -169,13 +173,18 @@ def detail(home, category, key):
 def preview(home, key, index):
     folder = locate(home, "dataset", key)
     info = read(folder / "summary.json")
-    if info.get("shard") or type(index) is not int or not 1 <= index <= info["games"]:
+    if type(index) is not int or not 1 <= index <= info["games"]:
         raise ValueError("请选择有效的实战棋谱编号")
-    with (folder / "games.jsonl").open("rb") as f:
-        raw = next(islice(f, index - 1, index), None)
-    if not raw:
+    if info.get("shard"):
+        record = next(training_data.shard_records(
+            folder / "samples.cashard", home.name, 0, index=index - 1
+        ), None)
+    else:
+        with (folder / "games.jsonl").open("rb") as f:
+            raw = next(islice(f, index - 1, index), None)
+        record = json.loads(raw) if raw else None
+    if not record:
         raise ValueError("棋谱文件不完整")
-    record = json.loads(raw)
     moves = record["moves"]
     return {
         "schema": 1,
@@ -197,12 +206,13 @@ def job_dependency(home, category, key):
         if (
             (
                 category == "dataset"
-                and (key == cfg.get("dataset") or (key == uid and cfg["kind"] == "import"))
+                and (key == cfg.get("dataset") or (key == uid and cfg["kind"] in ("import", *settings.DATA_JOBS)))
             )
             or (
                 category == "model"
                 and (
                     key == cfg.get("candidate")
+                    or key == cfg.get("teacher_key")
                     or key in cfg["baseline"].values()
                     or key.startswith(uid + "-")
                 )

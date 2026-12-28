@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue"
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
 import { invoke } from "@serpens-app/api/core"
 import { listen } from "@serpens-app/api/event"
 import {
@@ -33,7 +33,8 @@ import Matches from "./Matches.vue"
 import Training from "./Training.vue"
 import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
-import type { Snapshot, Config, RecordItem, Variant } from "./model"
+import WinCurve from "./WinCurve.vue"
+import type { Snapshot, Config, RecordItem, Variant, MoveReview } from "./model"
 
 const game = ref<Snapshot>()
 const practice = ref<Ending>()
@@ -126,13 +127,55 @@ const choices = computed(
       .map(([parent, move], id) => ({ id, parent, move }))
       .filter((n) => n.parent === game.value?.cursor) ?? [],
 )
-const timeline = computed(() => {
-  const g = game.value
-  if (!g) return []
+const timeline = ref<number[]>([])
+const reviews = ref<MoveReview[]>([])
+const reviewFailed = ref(false)
+const grades = {best: "最佳", good: "好棋", normal: "一般", mistake: "失误", blunder: "臭棋"}
+const reviewed = computed(() => new Map(reviews.value.map((row, i) => [timeline.value[i], row])))
+function reviewTitle(id: number) {
+  const row = reviewed.value.get(id)
+  if (!row) return reviewFailed.value ? "暂时无法评估" : "正在评估"
+  return `${sides.value[0]}估算胜率 ${row.win.toFixed(1)}% · 深度 ${row.depth}\n` +
+    `推荐 ${row.best} · 行棋方比最佳着法少 ${row.loss.toFixed(1)} 个百分点`
+}
+function updateLine(g: Snapshot, reset: boolean) {
+  // Moving back along a variation must preserve its continuation.
+  if (!reset && (!g.cursor || timeline.value.includes(g.cursor))) return
   const list = [...g.line]
-  let n = g.cursor
-  while ((n = g.tree.findIndex(([p]) => p === n)) >= 0) list.push(n)
-  return list
+  const first = new Map<number, number>()
+  g.tree.forEach(([parent], id) => {
+    if (parent !== null && !first.has(parent)) first.set(parent, id)
+  })
+  let n = first.get(g.cursor)
+  while (n !== undefined) {
+    list.push(n)
+    n = first.get(n)
+  }
+  let common = 0
+  while (!reset && common < list.length && timeline.value[common] === list[common]) common++
+  reviews.value = reviews.value.slice(0, common)
+  timeline.value = list
+}
+watch(timeline, (line, _, cleanup) => {
+  reviewFailed.value = false
+  const leaf = line.at(-1)
+  if (!leaf) return
+  const review_id = game.value!.review_id
+  let stale = false, timer: number
+  cleanup(() => { stale = true; clearTimeout(timer) })
+  async function refresh() {
+    try {
+      const offset = reviews.value.length
+      const rows = await rpc<MoveReview[]>("review", { review_id, leaf, offset })
+      if (stale) return
+      reviews.value.push(...rows)
+      if (reviews.value.length < line.length)
+        timer = window.setTimeout(refresh, rows.length ? 120 : 60)
+    } catch {
+      if (!stale) reviewFailed.value = true
+    }
+  }
+  void refresh()
 })
 let timer: number, unlisten: (() => Promise<void>) | undefined
 function notify(text: string) {
@@ -142,7 +185,9 @@ function notify(text: string) {
 }
 function accept(g: Snapshot) {
   if (game.value && g.seq <= game.value.seq) return
-  const changed = g.cursor !== game.value?.cursor
+  const reset = g.review_id !== game.value?.review_id
+  const changed = reset || g.cursor !== game.value?.cursor
+  if (changed) updateLine(g, reset)
   game.value = g
   if (changed) hint.value=""
   if (changed)
@@ -521,6 +566,9 @@ onUnmounted(() => {
           </h3>
           <button id="save" class="icon" @click="openSave"><Save />保存</button>
         </div>
+        <WinCurve v-if="timeline.length" :rows="reviews" :length="timeline.length"
+          :side="sides[0]!" :cursor="game.line.length" :failed="reviewFailed"
+          @jump="ply => navigate(ply ? timeline[ply - 1]! : 0)" />
         <div class="sheet">
           <div class="table-head">
             <span>回合</span><span>{{ sides[startsBlack ? 1 : 0] }}</span
@@ -533,10 +581,15 @@ onUnmounted(() => {
               v-for="id in timeline.slice((i - 1) * 2, i * 2)"
               :key="id"
               class="move"
+              :title="reviewTitle(id)"
               :class="{ current: id === game.cursor }"
               @click="navigate(id)"
             >
-              {{ game.tree[id]![1] }}
+              <span class="notation">{{ game.tree[id]![1] }}</span>
+              <span v-if="reviewed.has(id)" class="grade" :class="reviewed.get(id)!.grade">{{
+                grades[reviewed.get(id)!.grade]
+              }}</span>
+              <span v-else class="waiting">{{ reviewFailed ? "—" : "…" }}</span>
             </button>
           </div>
         </div>
@@ -550,7 +603,7 @@ onUnmounted(() => {
           <button :disabled="!game.cursor" title="上一步" @click="navigate(game.tree[game.cursor]![0]!)">
             <ChevronLeft />
           </button>
-          <button :disabled="!choices.length" title="下一步" @click="navigate(choices[0]!.id)">
+          <button :disabled="!choices.length" title="下一步" @click="navigate(timeline[game.line.length]!)">
             <ChevronRight />
           </button>
           <button :disabled="!choices.length" title="末局" id="last" @click="navigate(timeline.at(-1)!)">

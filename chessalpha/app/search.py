@@ -22,6 +22,10 @@ FIELDS["root_verify"] = {
 }
 include(("verify_top", "verify_reserve", "verify_margin"), "hybrid")
 include(settings.AB_KEYS, "ab", "hybrid")
+FIELDS["nnue_int8"] = {
+    "group": "Alpha-Beta 搜索", "modes": ("ab", "hybrid", "puct"),
+    "label": "NNUE 隐藏层 INT8 加速", "default": True,
+}
 BASIC = {"depth", "time_ms", "threads", "mode", "simulations", "bootstrap"}
 
 
@@ -59,6 +63,7 @@ def options(config, has_policy):
     opts = {k: config[k] for k in ("threads", "time_ms", "depth")}
     opts["mode"] = mode
     values = {key: config.get(key, spec["default"]) for key, spec in FIELDS.items()}
+    opts["nnue_int8"] = values["nnue_int8"]
     if mode == "ab":
         opts.update({k: values[k] for k in (*settings.AB_KEYS, "nodes")})
         return opts

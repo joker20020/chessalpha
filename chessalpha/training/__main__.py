@@ -15,7 +15,7 @@ def report(data):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
-    data = commands.add_parser("prepare", help="annotate JSON, JSONL or desktop SQLite games")
+    data = commands.add_parser("prepare", help="annotate JSON, JSONL, SQLite or CA-DATA shards")
     fit = commands.add_parser("train", help="fit a network and save a checkpoint")
     out = commands.add_parser("export", help="export and verify CA-NNUE v1/v2")
     for p in (data, fit):
@@ -26,6 +26,8 @@ def main():
     data.add_argument("output", type=Path)
     data.add_argument("--depth", type=int, default=3, help="0 uses results only")
     data.add_argument("--teacher", type=Path)
+    data.add_argument("--cache", type=Path, help="reuse completed games from this SQLite file")
+    data.add_argument("--label-games", type=int, default=0, help="limit labelled games, 0 for all")
     data.add_argument("--valid", type=float, default=0.1, help="validation game fraction")
     fit.add_argument("shard", type=Path)
     fit.add_argument("checkpoint", type=Path)

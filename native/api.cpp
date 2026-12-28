@@ -239,6 +239,8 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
             Json data={{"indices",ca::nnue::indices(p)},{"model_id",p.model_id()}};
             if (p.has_network()) {
                 data["score"]=p.neural_score();
+                data["int8_score"]=p.quantized_score();
+                data["int8_backend"]=ca::nnue::Dense8::name();
                 data["full"]=p.neural_score(true);
                 data["acc_error"]=p.acc_error();
                 auto [width,hidden,second]=p.network_dimensions();
@@ -353,9 +355,9 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
             return;
         }
         require(g->parent==r,"invalid game owner");
-        auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads",
+        auto j=parse(raw,{"kind","mode","request_id","depth","time_ms","nodes","threads","root_scores",
                           "tt","ordering","pvs","lmr","quiescence","moves","tt_entries","q_depth",
-                          "lmr_depth","lmr_after","lmr_reduction","profile","bootstrap",
+                          "lmr_depth","lmr_after","lmr_reduction","nnue_int8","profile","bootstrap",
                           "simulations","limits","ab_nodes","tree_mb","parallel","virtual_loss",
                           "fusion","exploration","seed","cpuct","temperature","temperature_plies","alpha","noise"});
         bool annotate=j.at("kind")=="annotate";
@@ -370,6 +372,9 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
                             "virtual_loss","fusion","exploration","seed","cpuct","temperature","temperature_plies","alpha","noise"})
                 require(!j.contains(name),"unexpected MCTS option for AB");
         } else require(!j.contains("nodes"),"use ab_nodes for hybrid");
+        if (!annotate && !j.contains("nnue_int8") && j.value("profile","play")=="play" &&
+            std::visit([](const auto& p){return p.has_network();},g->board))
+            j["nnue_int8"]=true;
         auto opt=ca::mcts::alpha_beta(j);
         int max=r->scheduler.capacity();
         opt.threads=limit(j,"threads",max,1,max);
@@ -383,6 +388,10 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
             task->progress=std::make_unique<ca::mcts::Progress>(plan,plan.bootstrap?nullptr:policy);
         }
         task->annotate=annotate;
+        if (j.contains("root_scores")) {
+            require(ab && !annotate && j.at("root_scores").is_boolean(),"root_scores requires AB search");
+            task->root_scores=j.at("root_scores").get<bool>();
+        }
         if (annotate) task->moves=j.at("moves").get<std::vector<std::string>>();
         auto job=std::make_unique<ca_job>(r,task);
         r->scheduler.submit(task);
@@ -405,6 +414,8 @@ int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t s
                     {"nodes",b.nodes.load()},{"qnodes",b.quiet_nodes.load()},
                     {"tt_hits",b.hits.load()},{"reductions",b.reductions.load()},
                     {"threads",b.opt.threads},{"stop_reason",v.reason}};
+        if (t.evaluator!="classical-v1")
+            report["nnue_backend"]=b.opt.nnue_int8?ca::nnue::Dense8::name():"fp32";
         if (t.progress) {
             report.update(t.progress->snapshot());
             report.update(t.detail);
@@ -416,6 +427,7 @@ int32_t CA_CALL ca_job_poll(const ca_job* j,uint32_t* state,char* dst,uint64_t s
             }
         }
         if (j->generator.joinable()) report.update(t.detail);
+        if (t.root_scores && t.state==CA_DONE) report.update(t.detail);
         if (t.annotate && t.state==CA_DONE) {
             report["scores"]=t.scores;
             report["inputs"]=t.inputs;

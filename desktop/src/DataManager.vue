@@ -2,6 +2,7 @@
 import { computed, ref, onMounted, watch } from "vue"
 import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload } from "lucide-vue-next"
 import ModelExport from "./ModelExport.vue"
+import DatasetBuilder from "./DatasetBuilder.vue"
 import type { Variant } from "./model"
 
 const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站" }
@@ -18,6 +19,8 @@ type Item = {
   selected?: boolean
   shared?: boolean
   shard?: boolean
+  teacher_depth?: number
+  teacher?: string
   loss?: number
   round?: number
   rounds?: number
@@ -48,6 +51,9 @@ type Info = {
     valid_rate?: number
     model_id?: string
     known?: number
+    teacher?: string
+    train_rows?: number
+    valid_rows?: number
     duplicates?: number
     invalid?: number
     id?: string
@@ -61,6 +67,14 @@ const props = defineProps<{
   modelBusy: boolean
   upload: number | null
   uploadError: string
+  job?: {
+    kind: string; uid: string; state: string; phase: string; error?: string; target?: number
+    games?: number; processed?: number; dataset_name?: string; rows?: number; duplicates?: number
+    truncated?: number; cached?: number
+  }
+  stopping?: boolean
+  modelOnly: boolean
+  openPlay?: boolean
   rpc: <T>(action: string, p: object) => Promise<T>
 }>()
 const emit = defineEmits<{
@@ -72,9 +86,31 @@ const emit = defineEmits<{
   resume: [string]
   use: [string, string]
   reuse: [string, Record<string, unknown>]
+  startData: [string, object]
+  stop: []
 }>()
+const builder = ref<"play" | "label">()
+const source = ref("")
+const dataJob = computed(() => props.job && ["nnue_play", "label"].includes(props.job.kind) ? props.job : undefined)
+const datasets = computed(() => items.value.filter(i => i.category === "dataset" && !i.trash))
+function build(mode: "play" | "label", key = "") {
+  back()
+  source.value = key
+  builder.value = mode
+}
+watch(() => [dataJob.value?.uid, dataJob.value?.state].join("/"), async () => {
+  if (!dataJob.value) return
+  if (["queued", "running", "done"].includes(dataJob.value.state)) builder.value = undefined
+  if (dataJob.value.state === "done") {
+    if (tab.value === "dataset") {
+      query.value = ""
+      page.value = 0
+    }
+    await run(refresh)
+  }
+})
 const items = ref<Item[]>([]),
-  tab = ref<Category>("job"),
+  tab = ref<Category>(props.openPlay ? "dataset" : "job"),
   item = ref<Item>(),
   detail = ref<Info>()
 const itemLocked = computed(() => item.value?.category === "model" ? props.modelBusy : props.locked)
@@ -93,6 +129,8 @@ const kinds: Record<string, string> = {
   policy: "策略与价值",
   rounds: "自博弈训练",
   generate: "生成棋谱",
+  nnue_play: "NNUE 自博弈",
+  label: "生成教师评分",
   import: "棋谱导入",
 }
 const states: Record<string, string> = {
@@ -107,6 +145,7 @@ function desc(i: Item) {
     i.kind ? kinds[i.kind] : tabs[i.category],
     i.state && states[i.state],
     i.shared && "共享",
+    i.teacher_depth && !i.name.includes("深度 ") ? (i.teacher === "classical-v1" ? "基础评估" : "NNUE") + " · 深度 " + i.teacher_depth : "",
     i.selected && "已选用",
     i.round && "第 " + i.round + " / " + i.rounds + " 轮",
     i.games && i.games + " 局",
@@ -129,6 +168,7 @@ const rows = computed(() =>
 )
 watch([query, tab, filter], () => (page.value = 0))
 function back() {
+  builder.value = undefined
   item.value = detail.value = undefined
   confirm.value = editing.value = false
   error.value = ""
@@ -193,7 +233,10 @@ function preview() {
 function size(n: number) {
   return n >= 1048576 ? (n / 1048576).toFixed(1) + " MiB" : Math.ceil(n / 1024) + " KiB"
 }
-onMounted(() => run(refresh))
+onMounted(() => run(async () => {
+  await refresh()
+  if (props.openPlay) build("play")
+}))
 </script>
 
 <template>
@@ -226,7 +269,11 @@ onMounted(() => run(refresh))
       </button>
     </div>
     <small v-if="error" class="error">{{ error }}</small>
-    <template v-if="!item">
+    <small v-if="tab === 'dataset' && uploadError" class="error">{{ uploadError }}</small>
+    <DatasetBuilder v-if="builder" :playing="builder === 'play'" :source="source"
+      :models="items.filter(i => i.category === 'model' && !i.trash)" :datasets="datasets"
+      :locked="locked || busy" @back="back" @start="(kind, options) => emit('startData', kind, options)" />
+    <template v-else-if="!item">
       <div class="line">
         <input
           type="search"
@@ -236,10 +283,32 @@ onMounted(() => run(refresh))
         />
         <button v-if="tab === 'model'" id="manage-import-model" :disabled="busy || modelBusy"
           @click="emit('importModel')"><Upload />导入模型</button>
+        <template v-if="tab === 'dataset'">
+          <button id="data-play" :disabled="locked || busy" @click="build('play')">NNUE 自博弈</button>
+          <button id="data-label" class="on" :disabled="locked || busy || !datasets.length"
+            @click="build('label')">生成教师评分</button>
+        </template>
         <select v-if="tab === 'job'" v-model="filter" aria-label="任务状态">
           <option value="">全部状态</option>
           <option v-for="(text, k) in states" :key="k" :value="k">{{ text }}</option>
         </select>
+      </div>
+      <small v-if="tab === 'dataset' && modelOnly">请在训练页安装训练组件后生成数据。</small>
+      <div v-if="tab === 'dataset' && dataJob" id="data-job" :data-state="dataJob.state" class="info8">
+        <div class="row">
+          <strong>{{ kinds[dataJob.kind] }} · {{ dataJob.phase === 'pack' && dataJob.state === 'running' ? '整理局面' : states[dataJob.state] }}</strong>
+          <button v-if="['running','queued'].includes(dataJob.state)" :disabled="stopping" @click="emit('stop')">{{ stopping ? '正在停止' : '停止' }}</button>
+          <button v-else-if="['failed','cancelled'].includes(dataJob.state)" :disabled="locked" @click="emit('resume', dataJob.uid)">恢复任务</button>
+          <button v-else-if="datasets.some(d => d.key === dataJob?.uid)" id="data-train" :disabled="locked" @click="emit('use', 'nnue', dataJob.uid)">训练 NNUE</button>
+        </div>
+        <template v-if="dataJob.state === 'running' && dataJob.target">
+          <progress :max="dataJob.target" :value="(dataJob.phase === 'generate' ? dataJob.games : dataJob.processed) ?? 0" />
+          <small>{{ (dataJob.phase === 'generate' ? dataJob.games : dataJob.processed) ?? 0 }} / {{ dataJob.target }} 局 · 复用 {{ dataJob.cached ?? 0 }} 局</small>
+        </template>
+        <small v-if="dataJob.state === 'done'">{{ dataJob.dataset_name }} · {{ dataJob.games }} 局 · {{ dataJob.rows?.toLocaleString() }} 个局面
+          <template v-if="dataJob.kind === 'nnue_play'"> · 截断 {{ dataJob.truncated }} 局 · 去重 {{ dataJob.duplicates }} 局</template>
+        </small>
+        <small v-if="dataJob.error" class="error">{{ dataJob.error }}</small>
       </div>
       <small v-if="upload != null">正在导入模型 {{ upload }}%</small>
       <small v-else-if="tab === 'model' && uploadError" class="error">{{ uploadError }}</small>
@@ -290,7 +359,11 @@ onMounted(() => run(refresh))
             · 有效价值标签 {{ (detail.data.valid_rate * 100).toFixed(1) }}%</template
           ></small
         >
-        <small v-if="item.category === 'dataset'"
+        <small v-if="item.shard">
+          {{ detail.data.teacher ? '教师模型 ' + detail.data.teacher : '仅胜负和' }}
+          <template v-if="detail.data.train_rows"> · 训练 {{ detail.data.train_rows }} · 验证 {{ detail.data.valid_rows }}</template>
+        </small>
+        <small v-else-if="item.category === 'dataset'"
           >有结果的样本 {{ detail.data.known }} · 重复 {{ detail.data.duplicates }} 局 · 跳过
           {{ detail.data.invalid }} 局</small
         >
@@ -360,12 +433,14 @@ onMounted(() => run(refresh))
           恢复任务
         </button>
         <button
-          v-if="detail.options && item.kind !== 'import'"
+          v-if="detail.options && !['import','nnue_play','label'].includes(item.kind!)"
           :disabled="locked"
           @click="emit('reuse', item.kind!, detail.options)"
         >
           复用参数
         </button>
+        <button v-if="item.category === 'dataset'" id="detail-label"
+          :disabled="locked" @click="build('label', item.key)">生成教师评分</button>
         <button
           v-if="item.category === 'dataset'"
           :disabled="locked"
@@ -390,7 +465,7 @@ onMounted(() => run(refresh))
         <ModelExport v-if="item.category === 'model'" :key="item.key"
           :variant="variant" :model-key="item.key" :rpc="rpc" />
       </div>
-      <div class="line" v-if="item.category === 'dataset' && !item.shard && !item.trash">
+      <div class="line" v-if="item.category === 'dataset' && !item.trash">
         第<input class="index" type="number" v-model.number="index" min="1" :max="item.games" />局
         <button id="open-sample" :disabled="busy" @click="preview">打开复盘</button
         ><small>会替换当前棋盘，请先保存。</small>
@@ -516,6 +591,7 @@ onMounted(() => run(refresh))
   background: #f1f6f3;
   padding: 14px;
 }
+.info8 progress { width: 100%; accent-color: var(--green) }
 .wrap8 {
   max-height: 310px;
   overflow: auto;

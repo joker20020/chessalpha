@@ -82,7 +82,37 @@ void compare_search(Pos p) {
     for (auto m:pv) p.play(Pos::text(m));
 }
 
+void quantized_layers() {
+    using ca::nnue::Dense8;
+    std::mt19937 rng(53);
+    for (unsigned width:{1u,31u,32u,73u,512u,2048u}) {
+        constexpr unsigned rows=9;
+        std::vector<float> w((width+1)*rows);
+        for (auto& v:w) v=float(int(rng()%255)-127);
+        std::fill_n(w.begin(),width,127.f);
+        std::fill_n(w.begin()+width,width,-127.f);
+        std::fill_n(w.begin()+2*width,width,0.f);
+        Dense8 layer;
+        layer.pack(w.data(),width,rows);
+        std::vector<uint8_t> input(layer.pitch,255);
+        std::array<float,rows> expected,actual;
+        for (int i=0;i<8;++i) {
+            Dense8::scalar(layer,input.data(),expected.data());
+            Dense8::select()(layer,input.data(),actual.data());
+            REQUIRE(actual==expected);
+#ifdef CA_AVX2_DISPATCH
+            if (__builtin_cpu_supports("avx2")) {
+                Dense8::avx2(layer,input.data(),actual.data());
+                REQUIRE(actual==expected);
+            }
+#endif
+            for (auto& v:input) v=uint8_t(rng());
+        }
+    }
+}
+
 int main() try {
+    quantized_layers();
     perft<ca::Chess>({1,20,400,8902,197281});
     perft<ca::Xiangqi>({1,44,1920,79666,3290240});
     roundtrip<ca::Chess>();
