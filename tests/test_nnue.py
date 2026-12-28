@@ -209,6 +209,97 @@ class TestNNUE(Files):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_pikafish_train_export_and_search(self):
+        for variant in ("xiangqi", "chess"):
+            prepare(ROOT / "examples" / (variant + ".jsonl"), self.shard, variant, depth=1)
+            shape = dict(nnue_pikafish=True, nnue_width=32, nnue_hidden=13,
+                         nnue_hidden2=7, nnue_heads=5, nnue_qat=True)
+            net, metrics = train(self.shard, variant, self.ckpt, architecture=shape,
+                                 epochs=1, device="cpu")
+            self.assertTrue(math.isfinite(metrics["train_loss"]))
+            with self.assertRaisesRegex(ValueError, "architecture"):
+                train(self.shard, variant, self.ckpt, architecture={"nnue_heads": 2},
+                      epochs=2, resume=True, device="cpu")
+            net, _ = train(self.shard, variant, self.ckpt, epochs=2, resume=True, device="cpu")
+            result = export_checkpoint(self.ckpt, self.weights)
+            self.assertIn("-v3-", result["model_id"])
+            self.assertLess(result["int8_max_error"], .1)
+            self.assertLess(result["max_error"], .1)
+            with Runtime(models={variant: self.weights}) as rt, rt.game(variant) as game:
+                data = game.evaluate()
+                self.assertEqual(data["architecture"], net.architecture)
+                self.assertEqual(data["indices"][0][-1], 4)
+                self.assertGreaterEqual(data["indices"][0][32], 0)
+                self.assertLess(abs(data["score"] - data["int8_score"]), 8)
+                with game.search(mode="ab", depth=2, quiescence=False, nnue_int8=True) as job:
+                    job.wait()
+                    self.assertIn(job.poll()["bestmove"], game.snapshot()["legal_moves"])
+            bad = bytearray(self.weights.read_bytes())
+            struct.pack_into("<I", bad, 56, 17)
+            struct.pack_into("<I", bad, 64, zlib.crc32(bad[68:], zlib.crc32(bad[8:64])))
+            self.weights.write_bytes(bad)
+            with self.assertRaises(ModelError):
+                Runtime(models={variant: self.weights})
+
+    def test_pikafish_cursor_and_dataset_shape(self):
+        prepare(ROOT / "examples/xiangqi.jsonl", self.shard, "xiangqi", depth=1)
+        shape = dict(nnue_pikafish=True, nnue_width=12, nnue_qat=True, nnue_heads=3)
+        opts = dict(architecture=shape, epochs=1, batch=2, device="cpu")
+        expected, _ = train(self.shard, "xiangqi", self.ckpt, **opts)
+        with self.assertRaises(InterruptedError):
+            train(self.shard, "xiangqi", self.ckpt, stop=lambda: True, **opts)
+        resumed, _ = train(self.shard, "xiangqi", self.ckpt, resume=True, **opts)
+        for a, b in zip(expected.parameters(), resumed.parameters()):
+            self.assertTrue(torch.equal(a, b))
+        with Runtime() as rt, rt.dataset(self.shard, "xiangqi", pika=expected.pika) as data:
+            with self.assertRaises(ValueError):
+                batch(data)
+            ids = torch.empty((1, 2, expected.slots), dtype=torch.int32)
+            self.assertEqual(data.read_into(ids, torch.empty(1)), 1)
+            with self.assertRaises(ValueError):
+                rt.dataset(self.shard, "xiangqi", cursor=data.cursor())
+
+    def test_pikafish_options_and_mirror(self):
+        for options in (dict(nnue_width=31), dict(nnue_hidden=1), dict(nnue_heads=17)):
+            with self.assertRaises(ValueError):
+                NNUE("xiangqi", nnue_pikafish=True, **options)
+        net = NNUE("xiangqi", nnue_pikafish=True, nnue_width=31, nnue_hidden=1,
+                   nnue_hidden2=0, nnue_heads=1, nnue_pairwise=False, nnue_material=False,
+                   nnue_threats=False, nnue_psqt=False, nnue_dual=False, nnue_skip=False)
+        export(net, self.weights)
+        with Runtime(models={"xiangqi": self.weights}) as rt:
+            def view(king, rook):
+                fen = f"4k4/9/9/9/9/9/9/9/{rook}/{king} w - - 0 1"
+                with rt.game("xiangqi", start=fen) as game:
+                    return game.evaluate()["indices"]
+            left = view("3K5", "R8")
+            right = view("5K3", "8R")
+            self.assertEqual(left, right)
+            self.assertEqual(len(left[0]), 33)
+            self.assertEqual(left[0][-1], 0)
+
+    def test_pikafish_relations_and_routing(self):
+        net = NNUE("xiangqi", nnue_pikafish=True, nnue_width=8, nnue_hidden2=1, nnue_heads=16)
+        with torch.no_grad():
+            for index, head in enumerate(net.heads):
+                for param in head.parameters():
+                    param.zero_()
+                head.output.bias.fill_(index / 100)
+        export(net, self.weights)
+        with Runtime(models={"xiangqi": self.weights}) as rt:
+            def view(rank):
+                fen = f"4k4/9/9/9/4p4/9/9/9/{rank}/4K4 w - - 0 1"
+                with rt.game("xiangqi", start=fen) as game:
+                    data = game.evaluate()
+                    row = data["indices"][0]
+                    self.assertAlmostEqual(data["score"], 6 * row[-1], places=4)
+                    return row, sum(i >= 0 for i in row[32:-1])
+            self.assertEqual(view("C2p5")[1], 0)
+            self.assertEqual(view("CP1p5")[1], 1)  # cannon over a screen
+            self.assertEqual(view("CP1p1p3")[1], 1)
+            self.assertEqual(view("CP1p5"), view("5p1PC"))
+            self.assertNotEqual(view("R8")[0][-1], view("RRNN5")[0][-1])
+
     def test_custom_architecture_roundtrip(self):
         for variant, width, hidden, second in (("chess", 73, 21, 0), ("xiangqi", 384, 48, 16)):
             shape = dict(nnue_width=width, nnue_hidden=hidden, nnue_hidden2=second)

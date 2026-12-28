@@ -259,7 +259,7 @@ class Runtime(_Resource):
             cfg["cursor"] = cursor
         return Dataset(self, cfg)
 
-    def dataset(self, path, variant, *, split="train", seed=0, beta=0.7, cursor=None):
+    def dataset(self, path, variant, *, split="train", seed=0, beta=0.7, cursor=None, pika=None):
         cfg = {
             "schema": 1,
             "path": os.fspath(path),
@@ -268,6 +268,8 @@ class Runtime(_Resource):
             "seed": seed,
             "beta": beta,
         }
+        if pika is not None:
+            cfg["pika"] = pika
         if cursor is not None:
             cfg["cursor"] = cursor
         return Dataset(self, cfg)

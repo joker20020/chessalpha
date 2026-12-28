@@ -8,7 +8,8 @@
 namespace ca {
 class Dataset {
     using Json=nlohmann::json;
-    struct Sample { nnue::Indices features; float target; };
+    struct Sample { std::vector<int32_t> features; float target; };
+    unsigned flags=0,heads=0,slots=32;
     std::ifstream file;
     Json header;
     std::vector<size_t> games;
@@ -70,7 +71,15 @@ class Dataset {
                     float value=std::tanh(cp/(xq?600.f:400.f));
                     t=result=="*" ? value : beta*value+(1-beta)*z;
                 }
-                samples.push_back({nnue::indices(p),t});
+                Sample sample{{},t};
+                sample.features.reserve(2*slots);
+                auto append=[&](const auto& rows) {
+                    for (auto& view:rows)
+                        sample.features.insert(sample.features.end(),view.begin(),view.begin()+slots);
+                };
+                if (heads) append(nnue::pika::encode(p,flags,heads));
+                else append(nnue::indices(p));
+                samples.push_back(std::move(sample));
             }
             if (i==moves.size()) break;
             p.play(moves.at(i).get<std::string>());
@@ -101,6 +110,14 @@ public:
     explicit Dataset(Json cfg):file(nnue::utf8_path(cfg.at("path").get<std::string>()),
                                   std::ios::binary),rng(cfg.at("seed").get<uint32_t>()),config(cfg),
                                   xq(cfg.at("variant")=="xiangqi"),beta(cfg.at("beta").get<float>()) {
+        if (cfg.contains("pika")) {
+            const auto& options=cfg.at("pika");
+            check(options.at("flags").is_number_unsigned() && options.at("flags")<=nnue::pika::All &&
+                  options.at("heads").is_number_unsigned() && options.at("heads")>=1 && options.at("heads")<=16);
+            flags=options.at("flags");
+            heads=options.at("heads");
+            slots=nnue::pika::slots(flags);
+        }
         char magic[8];
         check(file.read(magic,8) && !std::memcmp(magic,"CADATA1\0",8));
         auto size=u32();
@@ -143,8 +160,10 @@ public:
         }
     }
     Json cursor() const {
-        return {{"schema",1},{"id",header.at("id")},{"split",config.at("split")},
+        Json result={{"schema",1},{"id",header.at("id")},{"split",config.at("split")},
                 {"seed",config.at("seed")},{"beta",beta},{"rows",consumed}};
+        if (heads) result["pika"]=config.at("pika");
+        return result;
     }
     uint32_t next(ca_tensor* buffers,uint32_t count) {
         if (!buffers || count!=2) throw std::invalid_argument("expected indices and targets");
@@ -153,19 +172,19 @@ public:
             auto& b=buffers[i];
             if (!n || !b.data || uintptr_t(b.data)%4 || b.dtype!=(i?CA_F32:CA_I32) ||
                 b.rank!=(i?1u:3u) || b.shape[0]!=n || b.shape[1]!=(i?1u:2u) ||
-                b.shape[2]!=(i?1u:32u) || b.shape[3]!=1 ||
-                b.byte_capacity<uint64_t(n)*(i?4:256))
+                b.shape[2]!=(i?1u:slots) || b.shape[3]!=1 ||
+                b.byte_capacity<uint64_t(n)*(i?4:8*slots))
                 throw std::invalid_argument("invalid NNUE batch buffer");
         }
         auto a=uintptr_t(buffers[0].data), b=uintptr_t(buffers[1].data);
-        if ((a<=b && b-a<uint64_t(n)*256) || (a>b && a-b<uint64_t(n)*4))
+        if ((a<=b && b-a<uint64_t(n)*8*slots) || (a>b && a-b<uint64_t(n)*4))
             throw std::invalid_argument("overlapping NNUE buffers");
         auto indices=static_cast<int32_t*>(buffers[0].data);
         auto targets=static_cast<float*>(buffers[1].data);
         uint32_t written=0;
         while (written<n && available()) {
             const auto& s=samples[row++];
-            for (auto& view:s.features) indices=std::copy(view.begin(),view.end(),indices);
+            indices=std::copy(s.features.begin(),s.features.end(),indices);
             targets[written++]=s.target;
             ++consumed;
         }

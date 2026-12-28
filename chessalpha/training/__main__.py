@@ -17,7 +17,7 @@ def main():
     commands = cli.add_subparsers(dest="command", required=True)
     data = commands.add_parser("prepare", help="annotate JSON, JSONL, SQLite or CA-DATA shards")
     fit = commands.add_parser("train", help="fit a network and save a checkpoint")
-    out = commands.add_parser("export", help="export and verify CA-NNUE v1/v2")
+    out = commands.add_parser("export", help="export and verify CA-NNUE v1/v2/v3")
     for p in (data, fit):
         p.add_argument("variant", choices=["chess", "xiangqi"])
         p.add_argument("--threads", type=int, default=2)
@@ -38,7 +38,9 @@ def main():
     fit.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     fit.add_argument("--resume", action="store_true")
     for key in settings.NNUE_KEYS:
-        fit.add_argument("--" + key.replace("_", "-"), type=int, help=settings.FIELDS[key]["label"])
+        spec = settings.FIELDS[key]
+        arg = {"type": int} if "min" in spec else {"action": argparse.BooleanOptionalAction}
+        fit.add_argument("--" + key.replace("_", "-"), **arg, help=spec["label"])
     fit.add_argument("--save-every", type=int, default=0, help="also save every N optimizer steps")
     fit.add_argument(
         "--save-epochs", type=int, default=1, help="save every N epochs and at completion"

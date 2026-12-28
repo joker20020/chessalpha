@@ -47,12 +47,23 @@ group(
     ("nnue_width", "每视角累加器宽度", 256, 1, 1024),
     ("nnue_hidden", "第一隐藏层宽度", 32, 1, 256),
     ("nnue_hidden2", "第二隐藏层宽度 · 0 关闭", 0, 0, 256),
+    ("nnue_pikafish", "Pikafish 风格网络", False),
+    ("nnue_heads", "按子力分配的输出头数", 8, 1, 16),
+    ("nnue_material", "按进攻子力拆分输入桶", True),
+    ("nnue_threats", "攻防关系特征", True),
+    ("nnue_pairwise", "累加器成对相乘", True),
+    ("nnue_dual", "截断与平方双激活", True),
+    ("nnue_skip", "第一层分差跳连", True),
+    ("nnue_psqt", "子力位置分支 PSQT", True),
+    ("nnue_qat", "隐藏层 INT8 量化感知训练", False),
 )
 NNUE_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "NNUE 网络结构")
 
 
 def nnue_architecture(config):
-    return {k: config.get(k, FIELDS[k]["default"]) for k in NNUE_KEYS}
+    # Keep pre-v3 checkpoints and registry entries byte-for-byte compatible.
+    keys = NNUE_KEYS if config.get("nnue_pikafish") else ("nnue_width", "nnue_hidden", "nnue_hidden2")
+    return {k: config.get(k, FIELDS[k]["default"]) for k in keys}
 
 
 group(
@@ -284,6 +295,15 @@ def normalize(kind, options):
             or not math.isfinite(val)
         ):
             raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
+    if kind == "nnue" and cfg["nnue_pikafish"]:
+        if "nnue_width" not in options:
+            cfg["nnue_width"] = 512
+        if "nnue_hidden2" not in options:
+            cfg["nnue_hidden2"] = 32
+        if cfg["nnue_pairwise"] and cfg["nnue_width"] % 2:
+            raise ValueError("启用成对相乘时，累加器宽度必须为偶数")
+        if cfg["nnue_skip"] and cfg["nnue_hidden"] < 2:
+            raise ValueError("启用分差跳连时，第一隐藏层至少需要 2 个单元")
     if cfg["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("设备无效")
     if cfg["teacher_key"] is not None and (

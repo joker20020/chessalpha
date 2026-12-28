@@ -24,7 +24,7 @@ type Model = {
   id: string
   validation?: { max_error: number }
   imported?: boolean
-  architecture?: Record<string, number>
+  architecture?: Form
   created: number
 }
 type Data = {
@@ -202,16 +202,47 @@ function toggleRelabel() {
   fields.value.use_teacher = false
   teacherKey.value = ""
 }
+const pikaSizes = [
+  { width: 256, heads: 4, name: "轻量" },
+  { width: 512, heads: 8, name: "均衡" },
+  { width: 1024, heads: 16, name: "大型" },
+]
+function applyPikaSize(width: number, heads: number) {
+  Object.assign(fields.value, { nnue_width: width, nnue_hidden: 32, nnue_hidden2: 32, nnue_heads: heads })
+}
+// Remember the three shared dimensions separately while comparing architectures.
+const otherNNUE = new Map<string, Form>()
+function setPika(enabled: boolean) {
+  const f = fields.value
+  if (enabled === f.nnue_pikafish) return
+  const previous = otherNNUE.get(formKey.value)
+  const { nnue_width, nnue_hidden, nnue_hidden2 } = f
+  otherNNUE.set(formKey.value, { nnue_width, nnue_hidden, nnue_hidden2 })
+  f.nnue_pikafish = enabled
+  if (previous) Object.assign(f, previous)
+  else if (enabled) applyPikaSize(512, 8)
+  else Object.assign(f, { nnue_width: 256, nnue_hidden: 32, nnue_hidden2: 0 })
+}
 function nnueShape(shape: Form) {
   const w = Number(shape.nnue_width), h = Number(shape.nnue_hidden), h2 = Number(shape.nnue_hidden2)
   if (!w || !h || shape.nnue_hidden2 === "") return "请补全网络参数"
-  return [2 * w, h, ...(h2 ? [h2] : []), 1].join(" → ")
+  const pika = shape.nnue_pikafish
+  const dims = [pika && shape.nnue_pairwise ? w : 2 * w, h, ...(h2 ? [h2] : []), 1].join(" → ")
+  return pika ? `Pikafish 风格 · ${dims} · ${shape.nnue_heads} 头` : dims
 }
 const nnueSize = computed(() => {
   const f = fields.value
   const w = Number(f.nnue_width), h = Number(f.nnue_hidden), h2 = Number(f.nnue_hidden2)
-  const features = variant.value === "chess" ? 12288 : 11340
-  const count = (features + 1) * w + (2 * w + 1) * h + (h + 1) * h2 + (h2 || h) + 1
+  const chess = variant.value === "chess"
+  const features = chess ? 12288 : 11340
+  let count = (features + 1) * w + (2 * w + 1) * h + (h + 1) * h2 + (h2 || h) + 1
+  if (f.nnue_pikafish) {
+    const slots = (chess ? 736 * 8 : 846 * 6) * (f.nnue_material ? 4 : 1)
+      + (f.nnue_threats ? (chess ? 86808 : 66562) : 0)
+    const heads = Number(f.nnue_heads), factor = f.nnue_dual ? 2 : 1
+    const perHead = ((f.nnue_pairwise ? w : 2 * w) + 1) * h + (factor * h + 1) * h2 + factor * (h + h2) + 1
+    count = slots * (w + (f.nnue_psqt ? heads : 0)) + w + heads * perHead
+  }
   return (count * 4 / 1048576).toFixed(1)
 })
 const initialPolicy = computed(() =>
@@ -225,7 +256,7 @@ const updates = computed(() => (trainsPolicy.value ? Number(fields.value.updates
 const starts = ref<Record<string, string>>({})
 const notes: Record<string, string> = {
   "NNUE 网络结构":
-    "双方视角拼接后送入第一隐藏层。加宽网络会增加每次局面评估的计算量。第二隐藏层填 0 可保留单层结构。自定义结构需用支持 CA-NNUE v2 的桌面端。",
+    "双方视角拼接后送入第一隐藏层。第二隐藏层填 0 可保留单层结构。",
   策略网络结构:
     "续训自动沿用原网络结构。勾选从头训练后可修改结构，初始模型仍可生成棋谱，后续轮次可继续使用新候选。",
   更新与回放:
@@ -274,6 +305,7 @@ function editNNUE() {
   }
 }
 function applyPreset(data: { fields: Form; device: string; starts?: string }) {
+  otherNNUE.delete(formKey.value)
   forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
   device.value = data.device
   starts.value[formKey.value] = data.starts ?? ""
@@ -281,6 +313,7 @@ function applyPreset(data: { fields: Form; device: string; starts?: string }) {
 }
 function resetForm(quick = false) {
   if (!schema.value) return
+  otherNNUE.delete(formKey.value)
   forms.value[formKey.value] = { ...(quick ? schema.value.quick : schema.value.defaults)[kind.value] }
   device.value = "auto"
   candidate.value = ""
@@ -294,6 +327,8 @@ const applicable = computed(() =>
       !(fields.value.skip_eval && ["评测与晋级", "D 根节点复核"].includes(spec.group)) &&
       !(inherit.value && spec.group === "策略网络结构" && key !== "fresh_policy") &&
       !(kind.value === "nnue" && (
+        (spec.group === "NNUE 网络结构" && !fields.value.nnue_pikafish &&
+          !["nnue_pikafish", "nnue_width", "nnue_hidden", "nnue_hidden2"].includes(key)) ||
         (key === "relabel" && !selected.value?.shard) ||
         (key === "valid" && selected.value?.shard) ||
         (key === "beta" && !(reuseShard.value ? selected.value?.teacher_depth : fields.value.depth)) ||
@@ -305,7 +340,7 @@ const applicable = computed(() =>
 const groups = computed(() => {
   const sections: Record<string, Record<string, Field>> = {}
   for (const [key, spec] of applicable.value) {
-    if (spec.group === "基本参数") continue
+    if (spec.group === "基本参数" || key === "nnue_pikafish") continue
     if (selected.value?.shard && fields.value.relabel && ["depth", "label_games", "beta"].includes(key)) continue
     ;(sections[spec.group] ??= {})[key] = spec
   }
@@ -331,6 +366,10 @@ const problem = computed(() => {
       (s.integer && !Number.isInteger(n))
     )
       return s.label + " 需填写 " + s.min + " 至 " + s.max + (s.integer ? " 的整数" : " 的数值")
+  }
+  if (kind.value === "nnue" && f.nnue_pikafish) {
+    if (f.nnue_pairwise && +f.nnue_width % 2) return "启用成对相乘时，累加器宽度必须为偶数。"
+    if (f.nnue_skip && +f.nnue_hidden < 2) return "启用分差跳连时，第一隐藏层至少需要 2 个单元。"
   }
   if (generating.value) {
     if (+f.active > Math.min(+f.games, +f.threads))
@@ -834,12 +873,16 @@ onUnmounted(() => {
           <SlidersHorizontal />高级设置与预设
         </button>
       </div>
-      <div v-if="kind === 'nnue' && schema" class="row nnue-preview">
-        <div>
-          <strong id="nnue-summary">NNUE · {{ nnueShape(fields) }}</strong>
-          <small v-if="!problem">双视角各 {{ fields.nnue_width }} 维 · 权重约 {{ nnueSize }} MiB</small>
+      <div v-if="kind === 'nnue' && schema" class="nnue-preview">
+        <div class="row">
+          <div class="nnue-choice" role="group" aria-label="NNUE 架构">
+            <button id="nnue-basic" :aria-pressed="!fields.nnue_pikafish" @click="setPika(false)">基础 NNUE</button>
+            <button id="nnue-pika" :aria-pressed="!!fields.nnue_pikafish" @click="setPika(true)">Pikafish 风格</button>
+          </div>
+          <button id="edit-nnue" @click="editNNUE"><SlidersHorizontal />修改结构</button>
         </div>
-        <button id="edit-nnue" @click="editNNUE"><SlidersHorizontal />修改结构</button>
+        <strong id="nnue-summary">{{ nnueShape(fields) }}</strong>
+        <small v-if="!problem">双视角各 {{ fields.nnue_width }} 维 · 权重约 {{ nnueSize }} MiB{{ fields.nnue_pikafish ? " · CA-NNUE v3" : "" }}</small>
       </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
@@ -881,11 +924,20 @@ onUnmounted(() => {
           <summary>
             {{ name }} <small>{{ Object.keys(group).length }} 项</small>
           </summary>
-          <p>{{ notes[name] }}</p>
+          <template v-if="name === 'NNUE 网络结构' && fields.nnue_pikafish">
+            <p>按双方剩余子力选择一个输出头。三档预设均使用两层 32 维隐藏层，可继续调整。</p>
+            <div class="pika-sizes">
+              <button v-for="size in pikaSizes" :id="'pika-' + size.width" :key="size.width"
+                @click="applyPikaSize(size.width, size.heads)">
+                {{ size.name }} · {{ size.width }} 维 / {{ size.heads }} 头
+              </button>
+            </div>
+          </template>
+          <p v-else>{{ notes[name] }}</p>
           <p v-if="name === '更新与回放' && variant === 'chess'">
             左右镜像仅用于双方均已失去王车易位权的局面，升变和吃过路兵会同步翻转。
           </p>
-          <div class="fields">
+          <div class="fields" :class="{ 'pika-fields': name === 'NNUE 网络结构' && fields.nnue_pikafish }">
             <template v-for="(spec, key) in group" :key="key">
               <label v-if="spec.min != null" :title="key + ' · ' + spec.min + ' – ' + spec.max">
                 {{ spec.label }}
@@ -910,6 +962,9 @@ onUnmounted(() => {
               >
             </template>
           </div>
+          <small v-if="name === 'NNUE 网络结构' && fields.nnue_pikafish" class="pika-note">
+            成对相乘将每个视角的宽度减半，双激活会拼接截断值及其平方。量化感知训练模拟对弈时的 INT8 隐藏层，搜索加速需在对弈设置中开启。
+          </small>
         </details>
         <label v-if="kind !== 'nnue'"
           >初始策略<select v-model="candidate">
@@ -1182,7 +1237,13 @@ h4 b {
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
+.nnue-preview strong, .pika-note { display: block; margin-top: 10px; }
 .nnue-preview small { display: block; margin-top: 3px; }
+.nnue-choice, .pika-sizes { display: flex; flex-wrap: wrap; gap: 6px; }
+.nnue-choice button, .pika-sizes button { padding: 7px 10px; font-size: 13px; }
+.nnue-choice button[aria-pressed="true"] { color: white; background: var(--green); }
+.pika-sizes { margin: 0 0 12px; }
+.pika-sizes button { flex: 1; color: var(--green); }
 .source-panel,
 .import-panel {
   display: grid;
@@ -1273,6 +1334,9 @@ summary {
 }
 .lab .section .fields {
   grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
+}
+.lab .section .pika-fields {
+  grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
 }
 .lab textarea {
   display: block;

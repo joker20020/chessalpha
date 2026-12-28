@@ -1,4 +1,4 @@
-"""PyTorch NNUE with native sparse inputs and checked CA-NNUE v1/v2 export."""
+"""PyTorch NNUE with native sparse inputs and checked CA-NNUE v1/v2/v3 export."""
 
 import hashlib
 import math
@@ -13,7 +13,7 @@ from torch import nn
 
 from ..bindings import Runtime
 from . import optimizer as controls
-from . import settings
+from . import pikafish, settings
 from .data import atomic_output, shard_info
 
 FEATURES = {"chess": 12288, "xiangqi": 11340}
@@ -41,6 +41,22 @@ class NNUE(nn.Module):
         width = self.architecture["nnue_width"]
         hidden = self.architecture["nnue_hidden"]
         second = self.architecture["nnue_hidden2"]
+        self.pika = None
+        self.slots = 32
+        self.count = FEATURES[variant]
+        if self.architecture.get("nnue_pikafish"):
+            self.count, self.pika = pikafish.layout(variant, self.architecture)
+            self.slots = 289 if self.architecture["nnue_threats"] else 33
+            self.embedding = pikafish.embedding(self.count, width)
+            nn.init.normal_(self.embedding.weight[:-1], std=0.015)
+            self.bias = nn.Parameter(torch.full((width,), 0.3))
+            heads = self.pika["heads"]
+            self.psqt = None
+            if self.architecture["nnue_psqt"]:
+                self.psqt = pikafish.embedding(self.count, heads)
+                nn.init.zeros_(self.psqt.weight)
+            self.heads = nn.ModuleList(pikafish.Head(self.architecture) for _ in range(heads))
+            return
         self.embedding = nn.Embedding(FEATURES[variant], width)
         nn.init.normal_(self.embedding.weight, std=0.02)
         self.bias = nn.Parameter(torch.full((width,), 0.15))
@@ -48,7 +64,24 @@ class NNUE(nn.Module):
         self.hidden2 = nn.Linear(hidden, second) if second else None
         self.output = nn.Linear(second or hidden, 1)
 
-    def forward(self, indices):
+    def forward(self, indices, *, quantized=None):
+        if self.pika:
+            if quantized is None:
+                quantized = self.architecture["nnue_qat"]
+            ids = indices[:, :, :-1].flatten(0, 1)
+            ids = ids.masked_fill(ids < 0, self.count)
+            stack = indices[:, 0, -1:].long()
+            sums = (self.embedding(ids) + self.bias).clamp(0, 1)
+            if self.architecture["nnue_pairwise"]:
+                a, b = sums.chunk(2, dim=1)
+                sums = a * b
+            x = sums.reshape(len(indices), -1)
+            values = torch.cat([head(x, quantized) for head in self.heads], dim=1)
+            if self.psqt is not None:
+                scores = self.psqt(ids).reshape(len(indices), 2, -1)
+                values = values + 0.5 * (scores[:, 0] - scores[:, 1])
+            return values.gather(1, stack).squeeze(1) * SCALE[self.variant]
+
         active = (indices >= 0).unsqueeze(-1)
         sums = (self.embedding(indices.clamp_min(0)) * active).sum(dim=2) + self.bias
         x = self.hidden(sums.clamp(0, 1).flatten(1)).clamp(0, 1)
@@ -78,7 +111,7 @@ def verify(model, path, plies=64):
                     game.undo()
                     positions.append(game.evaluate())
     inputs = torch.tensor([p["indices"] for p in positions], device=model.bias.device)
-    reference = model(inputs).cpu().tolist()
+    reference = (model(inputs, quantized=False) if model.pika else model(inputs)).cpu().tolist()
     if not all(math.isfinite(x) for x in reference):
         raise ValueError("non-finite PyTorch prediction")
     diff = max(abs(p[k] - x) for p, x in zip(positions, reference) for k in ("full", "score"))
@@ -86,55 +119,79 @@ def verify(model, path, plies=64):
     accum = max(p["acc_error"] for p in positions)
     if max(diff, incremental) > 0.1 or accum > 0.001:
         raise ValueError(f"NNUE mismatch {diff=}, {incremental=}, {accum=}")
-    return {
+    report = {
         "model_id": positions[0]["model_id"],
         "positions": len(positions),
         "max_error": diff,
         "incremental_error": incremental,
         "accumulator_error": accum,
     }
+    if model.pika:
+        # Crossing a rounding boundary can produce a discrete jump even if
+        # FP32 sums match to 1e-6. Report it independently of the FP32 gate.
+        quant = model(inputs, quantized=True).cpu().tolist()
+        if not all(math.isfinite(x) for x in quant):
+            raise ValueError("non-finite quantized prediction")
+        report["int8_max_error"] = max(
+            abs(p["int8_score"] - x) for p, x in zip(positions, quant)
+        )
+    return report
 
 
 @torch.no_grad()
 def export(model, path):
     variant = model.variant
     scale = SCALE[variant]
-    tensors = (
-        model.embedding.weight,
-        model.bias,
-        model.hidden.weight,
-        model.hidden.bias,
-        *((model.hidden2.weight, model.hidden2.bias) if model.hidden2 is not None else ()),
-        model.output.weight * scale,
-        model.output.bias * scale,
-    )
-    payload = b"".join(t.cpu().numpy().astype("<f4", copy=False).tobytes() for t in tensors)
+    if model.pika:
+        tensors = [model.embedding.weight[:-1], model.bias]
+        if model.psqt is not None:
+            tensors.append(model.psqt.weight[:-1])
+        for head in model.heads:
+            tensors.extend(head.tensors(scale))
+    else:
+        tensors = [
+            model.embedding.weight, model.bias, model.hidden.weight, model.hidden.bias,
+            *((model.hidden2.weight, model.hidden2.bias) if model.hidden2 is not None else ()),
+            model.output.weight * scale, model.output.bias * scale,
+        ]
+    length = sum(t.numel() * 4 for t in tensors)
     legacy = model.architecture == settings.nnue_architecture({})
     header = struct.pack(
         "<11I",
-        1 if legacy else 2,
+        3 if model.pika else 1 if legacy else 2,
         0x01020304,
         1 if variant == "chess" else 2,
-        1,
-        FEATURES[variant],
+        2 if model.pika else 1,
+        model.count,
         model.embedding.embedding_dim,
-        model.hidden.out_features,
+        model.architecture["nnue_hidden"],
         1,
         1,
         100,
-        len(payload),
+        length,
     )
     if not legacy:
         header += struct.pack("<I", model.architecture["nnue_hidden2"])
-    checksum = zlib.crc32(payload, zlib.crc32(header))
+    if model.pika:
+        header += struct.pack("<II", model.pika["heads"], model.pika["flags"])
+    checksum = zlib.crc32(header)
     with atomic_output(path) as tmp:
-        tmp.write_bytes(b"CA-NNUE\0" + header + struct.pack("<I", checksum) + payload)
+        with tmp.open("wb") as f:
+            f.write(b"CA-NNUE\0" + header + bytes(4))
+            for tensor in tensors:
+                buf = tensor.cpu().numpy().astype("<f4", copy=False)
+                checksum = zlib.crc32(buf, checksum)
+                f.write(buf)
+            f.seek(8 + len(header))
+            f.write(struct.pack("<I", checksum))
+        del buf
         return verify(model, tmp)
 
 
 def read_checkpoint(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["schema"] != 1 or state["encoding"] != 1:
+    modern = state["config"].get("architecture", {}).get("nnue_pikafish")
+    if state["schema"] != 1 or state["encoding"] != (2 if modern else 1):
         raise ValueError("incompatible checkpoint")
     state["config"].setdefault("architecture", settings.nnue_architecture({}))
     return state
@@ -244,7 +301,7 @@ def train(
         writer.save(
             {
                 "schema": 1,
-                "encoding": 1,
+                "encoding": 2 if model.pika else 1,
                 "config": config,
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -259,7 +316,7 @@ def train(
             }
         )
 
-    indices = torch.empty((batch, 2, 32), dtype=torch.int32, pin_memory=device == "cuda")
+    indices = torch.empty((batch, 2, model.slots), dtype=torch.int32, pin_memory=device == "cuda")
     targets = torch.empty(batch, dtype=torch.float32, pin_memory=device == "cuda")
 
     def loss(n):
@@ -294,7 +351,9 @@ def train(
             valid = 0
             report("train", force=True)
             epoch_seed = (seed + completed) & 0xFFFFFFFF
-            with runtime.dataset(shard, variant, beta=beta, seed=epoch_seed, cursor=cursor) as data:
+            with runtime.dataset(
+                shard, variant, beta=beta, seed=epoch_seed, cursor=cursor, pika=model.pika
+            ) as data:
                 if data.cursor()["id"] != shard_id:
                     raise ValueError("training shard changed during training")
                 model.train()
@@ -327,7 +386,10 @@ def train(
             valid_total = 0.0
             if batch_progress is not None and rows["valid"]:
                 report("validate", force=True)
-            with runtime.dataset(shard, variant, split="valid", beta=beta) as data, torch.no_grad():
+            with (
+                runtime.dataset(shard, variant, split="valid", beta=beta, pika=model.pika) as data,
+                torch.no_grad(),
+            ):
                 if data.cursor()["id"] != shard_id:
                     raise ValueError("validation shard changed during training")
                 while n := data.read_into(indices, targets):

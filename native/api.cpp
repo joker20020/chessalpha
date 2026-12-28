@@ -243,8 +243,23 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
                 data["int8_backend"]=ca::nnue::Dense8::name();
                 data["full"]=p.neural_score(true);
                 data["acc_error"]=p.acc_error();
-                auto [width,hidden,second]=p.network_dimensions();
+                auto [width,hidden,second]=p.network().dimensions();
                 data["architecture"]={{"nnue_width",width},{"nnue_hidden",hidden},{"nnue_hidden2",second}};
+                if (p.network().is_pika()) {
+                    auto flags=p.network().options(),heads=p.network().head_count();
+                    auto& arch=data["architecture"];
+                    arch["nnue_pikafish"]=true;
+                    arch["nnue_heads"]=heads;
+                    unsigned bit=1;
+                    for (auto name:{"nnue_material","nnue_threats","nnue_pairwise","nnue_dual",
+                                    "nnue_skip","nnue_psqt","nnue_qat"}) {
+                        arch[name]=bool(flags&bit);
+                        bit<<=1;
+                    }
+                    auto rows=ca::nnue::pika::encode(p,flags,heads);
+                    for (int b=0;b<2;++b)
+                        data["indices"][b]=std::span(rows[b]).first(ca::nnue::pika::slots(flags));
+                }
             }
             write_json(data,dst,size,needed);
         },g->board);
@@ -293,10 +308,10 @@ int32_t CA_CALL ca_dataset_open(ca_runtime* r,const char* raw,ca_dataset** out) 
         require(out,"null dataset output");
         *out=nullptr;
         require(r,"null runtime");
-        auto j=parse(raw,{"path","variant","split","seed","beta","cursor","paths","capacity","shuffle_rows"});
+        auto j=parse(raw,{"path","variant","split","seed","beta","cursor","paths","capacity","shuffle_rows","pika"});
         require(j.at("seed").is_number_unsigned() && j.at("seed")<=UINT32_MAX,"invalid seed");
         if (j.contains("paths")) {
-            require(!j.contains("path") && !j.contains("split") && !j.contains("beta"),"mixed dataset options");
+            require(!j.contains("path") && !j.contains("split") && !j.contains("beta") && !j.contains("pika"),"mixed dataset options");
             *out=new ca_dataset{r,ca::replay::Reader(j)};
         }
         else {

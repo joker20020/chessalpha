@@ -1,5 +1,6 @@
 #pragma once
 #include "int8.hpp"
+#include "pika_features.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -94,7 +95,51 @@ class Network {
     std::vector<float> weights;
     unsigned width,hidden,second;
     size_t bias;
-    Dense8 first8,second8;
+    float scale;
+    bool modern=false;
+    unsigned heads=1,flags=0,psqt=0;
+    size_t matrices=0,head_size=0;
+    struct Stack { Dense8 first,second; };
+    std::vector<Stack> stacks;
+    unsigned inputs() const { return flags&pika::Pairwise ? width : width*2; }
+    unsigned expanded(unsigned size) const { return flags&pika::Dual ? 2*size : size; }
+    unsigned outputs() const { return expanded(modern ? hidden+second : (second?second:hidden)); }
+    unsigned view_size() const { return width+psqt+(modern?pika::slots(flags):0); }
+
+    // Retain sorted IDs after each view's sums, exactly representable in FP32.
+    // Recompute relations on the child, touching weights only for changed IDs.
+    template<class P>
+    void transform(const P& p,std::span<float> acc,bool reset) const {
+        auto rows=pika::encode(p,flags,heads);
+        for (int b=0;b<2;++b) {
+            auto& row=rows[b^p.state().black];
+            float* sum=acc.data()+b*view_size();
+            float* old=sum+width+psqt;
+            if (reset) {
+                std::copy_n(weights.data()+bias,width,sum);
+                std::fill_n(sum+width,psqt,0.f);
+                std::fill_n(old,pika::slots(flags),-1.f);
+            }
+            auto change=[&](int id,float sign) {
+                add(sum,id,sign);
+                const auto* w=weights.data()+bias+width+size_t(id)*psqt;
+                for (unsigned h=0;h<psqt;++h) sum[width+h]+=sign*w[h];
+            };
+            unsigned end=pika::slots(flags)-1;
+            for (unsigned start : {0u,32u}) {
+                unsigned i=start,j=start,limit=start?end:32;
+                while (true) {
+                    int a=i<limit ? int(old[i]) : -1;
+                    int c=j<limit ? row[j] : -1;
+                    if (a<0 && c<0) break;
+                    if (a==c) { ++i; ++j; }
+                    else if (c<0 || (a>=0 && a<c)) { change(a,-1); ++i; }
+                    else { change(c,1); ++j; }
+                }
+            }
+            std::copy_n(row.begin(),end+1,old);
+        }
+    }
     Dense8::Kernel kernel=Dense8::select();
     std::string identity;
 
@@ -113,47 +158,67 @@ public:
     explicit Network(const std::string& path,bool xq) {
         if (path.find('\0')!=std::string::npos) throw ModelError("invalid model path");
         std::ifstream file(utf8_path(path),std::ios::binary);
+        scale=xq?600.f:400.f;
         char magic[8];
         // v2 appends the optional second hidden width just before the CRC.
-        std::array<uint32_t,13> h{};
+        std::array<uint32_t,15> h{};
         if (!file.read(magic,8) || std::memcmp(magic,"CA-NNUE\0",8) ||
             !file.read(reinterpret_cast<char*>(h.data()),12*sizeof(uint32_t)))
             throw ModelError("missing or invalid CA-NNUE header");
         const bool legacy=h[0]==1;
-        if (!legacy && (h[0]!=2 || !file.read(reinterpret_cast<char*>(&h[12]),sizeof(uint32_t))))
+        modern=h[0]==3;
+        const unsigned crc=legacy?11:modern?14:12;
+        if ((!legacy && !modern && h[0]!=2) ||
+            !file.read(reinterpret_cast<char*>(&h[12]),(crc-11)*sizeof(uint32_t)))
             throw ModelError("unsupported or truncated CA-NNUE header");
-        const unsigned count=xq ? 11340 : 12288;
         width=h[5];
         hidden=h[6];
         second=legacy?0:h[11];
-        if (h[1]!=0x01020304 || h[2]!=(xq?2u:1u) || h[3]!=Encoding ||
+        if (modern) {
+            heads=h[12];
+            flags=h[13];
+            if (!heads || heads>16 || flags>pika::All ||
+                ((flags&pika::Pairwise) && width%2) || ((flags&pika::Skip) && hidden<2))
+                throw ModelError("invalid CA-NNUE v3 options");
+            psqt=flags&pika::Psqt ? heads : 0;
+        }
+        const unsigned count=modern ? pika::features(xq,flags) : (xq ? 11340 : 12288);
+        if (h[1]!=0x01020304 || h[2]!=(xq?2u:1u) || h[3]!=(modern?2:Encoding) ||
             h[4]!=count || h[7]!=1 || h[8]!=1 || h[9]!=100 ||
             (legacy && (width!=256 || hidden!=32)) ||
             !width || width>MaxWidth || !hidden || hidden>MaxHidden || second>MaxHidden)
             throw ModelError("model variant, format, dimensions or feature version mismatch");
         bias=count*width;
-        const size_t n=bias+width+(2*width+1)*hidden+(hidden+1)*second+(second?second:hidden)+1;
+        matrices=bias+width+count*psqt;
+        head_size=(inputs()+1)*hidden+(expanded(hidden)+1)*second+outputs()+1;
+        const size_t n=matrices+heads*head_size;
         if (h[10]!=n*sizeof(float)) throw ModelError("CA-NNUE payload length mismatch");
-        const unsigned crc=legacy?11:12;
         weights.resize(n);
         if (!file.read(reinterpret_cast<char*>(weights.data()),h[10]) || file.peek()!=EOF ||
             crc32(weights.data(),h[10],crc32(h.data(),crc*sizeof(uint32_t)))!=h[crc])
             throw ModelError("CA-NNUE size or checksum mismatch");
         for (float v:weights) if (!std::isfinite(v) || std::abs(v)>20000)
             throw ModelError("invalid CA-NNUE weight");
-        const auto* matrix=weights.data()+bias+width;
-        first8.pack(matrix,stride(),hidden);
-        if (second) second8.pack(matrix+(stride()+1)*hidden,hidden,second);
+        stacks.resize(heads);
+        for (unsigned i=0;i<heads;++i) {
+            const auto* matrix=weights.data()+matrices+i*head_size;
+            stacks[i].first.pack(matrix,inputs(),hidden);
+            if (second) stacks[i].second.pack(matrix+(inputs()+1)*hidden,expanded(hidden),second);
+        }
         identity=std::string(xq?"xiangqi":"chess")+"-v"+std::to_string(h[0])+"-"+std::to_string(h[crc]);
     }
-    unsigned stride() const { return 2*width; }
+    unsigned stride() const { return 2*view_size(); }
+    bool is_pika() const { return modern; }
+    unsigned options() const { return flags; }
+    unsigned head_count() const { return heads; }
     std::array<unsigned,3> dimensions() const { return {width,hidden,second}; }
     const std::string& id() const { return identity; }
 
     template<class P>
     std::vector<float> full(const P& p) const {
         std::vector<float> acc(stride());
-        for (int b=0;b<2;++b) refresh(p,b,acc.data()+b*width);
+        if (modern) transform(p,acc,true);
+        else for (int b=0;b<2;++b) refresh(p,b,acc.data()+b*width);
         return acc;
     }
 
@@ -161,6 +226,7 @@ public:
     // removed pieces and the old king buckets, including all special moves.
     template<class P,class Undo>
     void update(std::span<float> acc,const P& p,const Undo& undo) const {
+        if (modern) return transform(p,acc,false);
         auto m=undo.move;
         for (int b=0;b<2;++b) {
             int group=bucket<P>(p.state().king[b],b);
@@ -181,52 +247,59 @@ public:
         }
     }
 
-    // Keep incremental sums and the small output projection in FP32. Quantize
-    // only the expensive dense layers; the original on-disk weights stay intact.
-    float fast_score(std::span<const float> acc,bool black) const {
-        std::array<uint8_t,MaxWidth*2> input;
-        for (unsigned side=0;side<2;++side)
-            activate8(acc.data()+(side^black)*width,input.data()+side*width,width);
-        std::fill(input.data()+stride(),input.data()+first8.pitch,0);
-        std::array<float,MaxHidden> h;
-        kernel(first8,input.data(),h.data());
-        if (second) {
-            activate8(h.data(),input.data(),hidden);
-            std::fill(input.data()+hidden,input.data()+second8.pitch,0);
-            kernel(second8,input.data(),h.data());
-        }
-        const unsigned n=second?second:hidden;
-        const auto* output=weights.data()+weights.size()-n-1;
-        float result=output[n];
-        for (unsigned j=0;j<n;++j) result+=output[j]*std::clamp(h[j],0.f,1.f);
-        return result;
-    }
-
-    float score(std::span<const float> acc,bool black) const {
+    // INT8 affects the hidden projections only. Both paths use identical
+    // routing, clipped products, skip connection and final projection.
+    template<bool Fast>
+    float evaluate(std::span<const float> acc,bool black) const {
         std::array<float,MaxWidth*2> input;
-        for (int side=0;side<2;++side)
-            for (unsigned i=0;i<width;++i)
-                input[side*width+i]=std::clamp(acc[(side^black)*width+i],0.f,1.f);
-        const float* matrix=weights.data()+bias+width;
-        auto layer=[&](const float* in,unsigned cols,float* out,unsigned rows) {
+        unsigned half=inputs()/2;
+        for (unsigned side=0;side<2;++side) {
+            auto sum=acc.data()+(side^black)*view_size();
+            for (unsigned i=0;i<half;++i) {
+                float x=std::clamp(sum[i],0.f,1.f);
+                if (flags&pika::Pairwise) x*=std::clamp(sum[i+half],0.f,1.f);
+                input[side*half+i]=x;
+            }
+        }
+        unsigned head=modern ? unsigned(acc[(black+1)*view_size()-1]) : 0;
+        const float* matrix=weights.data()+matrices+head*head_size;
+        auto layer=[&](const float* in,float* out,const Dense8& dense,bool skip) {
+            unsigned cols=dense.cols,rows=dense.rows;
             const float* offsets=matrix+cols*rows;
-            for (unsigned j=0;j<rows;++j) {
-                float value=offsets[j];
-                for (unsigned i=0;i<cols;++i) value+=in[i]*matrix[j*cols+i];
-                out[j]=std::clamp(value,0.f,1.f);
+            if constexpr (Fast) {
+                std::array<uint8_t,MaxWidth*2> bytes;
+                activate8(in,bytes.data(),cols);
+                std::fill(bytes.data()+cols,bytes.data()+dense.pitch,0);
+                kernel(dense,bytes.data(),out);
+            } else {
+                for (unsigned j=0;j<rows;++j) {
+                    float value=offsets[j];
+                    for (unsigned i=0;i<cols;++i) value+=in[i]*matrix[j*cols+i];
+                    out[j]=value;
+                }
             }
             matrix=offsets+rows;
+            float difference=skip ? out[rows-2]-out[rows-1] : 0;
+            for (unsigned j=0;j<rows;++j) {
+                out[j]=std::clamp(out[j],0.f,1.f);
+                if (flags&pika::Dual) out[rows+j]=out[j]*out[j];
+            }
+            return difference;
         };
-        std::array<float,MaxHidden> first;
-        layer(input.data(),stride(),first.data(),hidden);
-        // The concatenated input is no longer needed after the first layer.
-        if (second) layer(first.data(),hidden,input.data(),second);
-        const float* last=second?input.data():first.data();
-        unsigned size=second?second:hidden;
-        float result=matrix[size];
-        for (unsigned j=0;j<size;++j) result+=matrix[j]*last[j];
-        return result;
+        std::array<float,4*MaxHidden> hidden_out;
+        auto* first=hidden_out.data();
+        float shortcut=layer(input.data(),first,stacks[head].first,flags&pika::Skip);
+        auto* next=first+expanded(hidden);
+        if (second) layer(first,next,stacks[head].second,false);
+        const auto* last=modern || !second ? first : next;
+        float result=matrix[outputs()];
+        for (unsigned j=0;j<outputs();++j) result+=matrix[j]*last[j];
+        if (psqt) shortcut+=0.5f*(acc[black*view_size()+width+head]-
+                                  acc[(!black)*view_size()+width+head]);
+        return result+shortcut*scale;
     }
+    float fast_score(std::span<const float> acc,bool black) const { return evaluate<true>(acc,black); }
+    float score(std::span<const float> acc,bool black) const { return evaluate<false>(acc,black); }
 };
 using Model=std::shared_ptr<const Network>;
 } // namespace ca::nnue
