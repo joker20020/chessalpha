@@ -191,6 +191,8 @@ class Trainer:
         if action == "parameters":
             return {
                 "fields": settings.FIELDS,
+                "px0": presets.PX0,
+                "px0_stages": presets.px0_stages(),
                 "defaults": {k: settings.defaults(k) for k in settings.ALL},
                 "quick": {k: settings.quick(k) for k in settings.ALL},
             }
@@ -258,6 +260,7 @@ class Trainer:
                 for category, key in (
                     ("model", options.get("candidate")),
                     ("model", options.get("teacher_key")),
+                    ("model", options.get("selfplay_eval")),
                     ("dataset", options.get("dataset")),
                     ("job", (options.get("replay") or "").split("-")[0]),
                 ):

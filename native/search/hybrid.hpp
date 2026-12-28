@@ -36,7 +36,7 @@ struct LeafEvaluator {
     }
     double blend(P& p,const Line& moves,double value) {
         ++progress.evaluated;
-        if (!cfg.tactical) return value;
+        if (!cfg.tactical || !cfg.ab) return value;
         int why=trigger(p,moves,value);
         if (why<0) return value;
         ++progress.causes[why];
@@ -64,7 +64,7 @@ struct LeafEvaluator {
         return (1-cfg.mix)*value+cfg.mix*normalized<P>(score);
     }
     double expand(P& p,const Line& moves,uint64_t token,std::vector<Edge>& edges,
-                  std::mt19937* root_rng=nullptr) {
+                  double& draw,std::mt19937* root_rng=nullptr) {
         tree.reserve_edges(moves.size());
         std::vector<double> priors(moves.size(),1./moves.size());
         double v;
@@ -82,9 +82,14 @@ struct LeafEvaluator {
             for (auto m:moves) ids.push_back(pv::action<P>(m,p.state().black));
             priors=pv::softmax(result.result.logits,ids);
             v=result.result.value;
+            draw=result.result.draw;
         } else v=normalized<P>(evaluate(p,probe.opt.nnue_int8));
         if (root_rng) RootPrior::apply(priors,cfg,*root_rng);
-        else v=blend(p,moves,v);
+        else {
+            auto mixed=blend(p,moves,v);
+            if (mixed!=v) draw=-1; // AB returns a scalar, not a draw probability.
+            v=mixed;
+        }
         edges.reserve(moves.size());
         for (size_t i=0;i<moves.size();++i) edges.emplace_back(moves[i],priors[i]);
         return v;
@@ -93,7 +98,7 @@ struct LeafEvaluator {
 
 inline bool valid_sample(const Json& report) {
     if (report.at("phase")!="done" || report.at("profile")!="selfplay" ||
-        report.at("mode")!="hybrid" || report.at("stop_reason")=="cancelled" ||
+        (report.at("mode")!="hybrid" && report.at("mode")!="puct") || report.at("stop_reason")=="cancelled" ||
         report.at("simulations")<=0 ||
         report.at("in_flight")!=0 || report.at("tokens")!=0 || report.at("committing")!=0 ||
         report.at("d_nodes")!=0 || report.at("plan").at("fusion").at("final").at("strategy")!="visit_sample")
@@ -129,7 +134,7 @@ class SearchCoordinator {
                 if (node->edges.empty()) {
                     auto v=node->value;
                     lock.unlock();
-                    path.commit(v);
+                    path.commit(v,node->draw);
                     return;
                 }
                 auto& edge=path.reserve(*node);
@@ -154,10 +159,11 @@ class SearchCoordinator {
             auto moves=p.legal();
             auto outcome=p.adjudicate(moves);
             std::vector<Edge> edges;
+            double draw=outcome.over()?(outcome.score=="1/2-1/2"?1.:0.):-1.;
             double v=outcome.over()?terminal_score(outcome,p.state().black,0)/double(MATE):
-                                    evaluator.expand(p,moves,token,edges);
-            path.publish(std::move(edges),v);
-            path.commit(v);
+                                    evaluator.expand(p,moves,token,edges,draw);
+            path.publish(std::move(edges),v,draw);
+            path.commit(v,draw);
             return;
         }
     }
@@ -256,6 +262,14 @@ class SearchCoordinator {
         std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return edges[a].n>edges[b].n;});
         output["visits"]=std::move(visits);
         if (state.aborted || order.empty()) return;
+        // Root mean over real, committed visits, independent of temperature sampling.
+        double sum=0,draws=0;
+        for (auto& e:edges) {
+            sum+=e.w;
+            if (draws>=0) draws=e.draw_sum<0?-1:draws+e.draw_sum;
+        }
+        output["root_q"]=std::clamp(sum/state.completed.load(),-1.,1.);
+        output["root_draw"]=draws<0?-1.:std::min(1.,draws/state.completed.load());
         auto choice=order.front();
         output["champion"]=P::text(edges[choice].move);
         if (cfg.self) choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
@@ -289,7 +303,7 @@ public:
             try {
                 LeafEvaluator<P> eval(tree,budget);
                 auto& root=tree.root;
-                root.value=eval.expand(position,moves,++tree.serial,root.edges,&rng);
+                root.value=eval.expand(position,moves,++tree.serial,root.edges,root.draw,&rng);
                 output["network_value"]=root.value;
                 root.expanded=true;
                 dispatch(cfg.threads,[&](int){ explore(); });

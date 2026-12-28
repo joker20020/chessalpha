@@ -1,6 +1,6 @@
 # 训练参数与三轮示例
 
-先按 [README](../README.md) 编译 ABI 7 并安装训练依赖。桌面端在「训练与模型」选棋种和任务，再展开「高级设置与预设」。鼠标悬停在数字标签上可查看参数名和范围。每个棋种和任务可分别保存多份命名预设，包含起始局面和设备。填写名称点「另存为新预设」，选中已有条目后可载入、重命名、覆盖或删除。覆盖和删除都要确认。旧版单槽预设会在首次访问对应任务时迁移。载入时请另选数据集及初始模型。恢复已创建的任务会使用原配置，调整参数后请新建任务。
+先按 [README](../README.md) 编译 ABI 7 并安装训练依赖。桌面端在「训练与模型」选棋种和任务，再展开「高级设置与预设」。鼠标悬停在数字标签上可查看参数名和范围。每个棋种和任务可分别保存多份命名预设，包含起始局面和设备。填写名称点「另存为新预设」，选中已有条目后可载入、重命名、覆盖或删除。覆盖和删除都要确认。旧版单槽预设会在首次访问对应任务时迁移。载入时请另选数据集。新保存的自博弈预设会恢复初始策略与评估器，旧预设中未记录的选择保持不变。恢复已创建的任务会使用原配置，调整参数后请新建任务。
 
 ## 选择训练规模
 
@@ -83,6 +83,51 @@ python -m chessalpha.training.league --variant xiangqi --kind label --dataset DA
 python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.cashard --depth 4 --threads 8 --label-games 1300 --cache runs/labels.sqlite3
 ```
 
+## 切换残差块类型
+
+在「训练与模型 → 策略与价值」或「自博弈训练」的主面板，找到「残差块类型」。**ResNet** 使用普通残差块。**SE-ResNet** 会在每个残差块内加入通道注意力，首次切换时压缩比为 8，可填 1–64 的整数。要调整残差块数，展开「高级设置与预设 → 策略网络结构」。块数为 0 时两种类型都不生效。
+
+续训时会显示并锁定初始模型的类型。要切换，请勾选「不继承初始权重，从头训练新网络」，原模型仍会保留。命令行沿用 `--se-ratio 0` 表示 ResNet，正整数表示 SE-ResNet。
+
+## Px0 风格配置
+
+中国象棋和国际象棋均可使用。这里使用项目自有的平面编码、动作表和 ONNX 接口，不直接加载官方 Px0 权重。
+
+1. 在「训练与模型 → 自博弈训练」或「只生成棋谱」选择**初始策略**。选「从零开始」可忽略全局策略。已有策略可用来产生第一批数据，勾选「下轮使用上一轮实验模型」后会使用新候选继续自博弈。
+2. 选择**自博弈评估**。默认跟随当前选用，在创建任务时锁定实际版本。也可强制使用基础评估或指定 NNUE，供无策略时的静态评估和融合搜索的战术叶节点使用。纯 PUCT 关闭 AB 探测和复核，未指定策略时以固定种子创建随机网络。恢复任务仍使用原配置。选择特定版本后保存预设会记录版本号，模型不可用时需重新选择。
+3. 在「自博弈训练」或「策略与价值」点**应用 Px0 风格配置**。这会开启从头训练新网络，不继承初始策略权重，保留数据来源、自博弈评估、设备、局数和评测开关。要续训已有 Px0 风格模型，选择该模型并取消「不继承初始权重」。更换网络结构需要新建训练任务。
+4. 需要检查棋力时，在「AI 对局」让两个候选均使用纯 PUCT，统一模拟预算和每步限时，使用多种开局并交换先后手。跳过评测不会自动选用新模型。
+
+| 选项 | 风格配置 | 说明 |
+|---|---|---|
+| 主干 | `--model-channels 128 --model-blocks 10 --se-ratio 8` | 每个残差块进行通道重标定，压缩比 0 关闭 |
+| 策略头 | `--compact-policy --policy-channels 32` | 按起点、终点特征的缩放点积打分，国际象棋另有 88 个升变输出 |
+| 价值头 | `--wdl --value-channels 8 --value-hidden 128 --q-ratio 0.25` | 胜和负三分类，混合终局与搜索监督 |
+| 剩余步数 | `--moves-left --moves-weight 0.1` | 辅助训练，截断局不计入 |
+| 权重与学习率 | `--ema-decay 0.99 --final-lr-ratio 0.1` | 每轮内做指数滑动平均，跨轮按余弦降低目标学习率。独立策略训练仅用 EMA |
+| 搜索 | `--cpuct-factor 1.5 --cpuct-base 19652 --fpu-reduction 0.2` | 动态探索和首次访问估值。增量系数和折减设为 0 可分别关闭 |
+| 增强 | `--mirror` | 沿用棋种对应的镜像规则 |
+
+### GPU 0 三阶段预设
+
+在「自博弈训练 → 高级设置与预设」选择 Px0 128×10 的阶段并点「载入」。三档均使用上面的网络和搜索选项，预设同时设置对局规模、设备和学习率。载入后无需再点「应用 Px0 风格配置」，该按钮会开启从头训练。
+
+| 阶段 | 轮数 × 每轮局数 | 每步模拟 | 并发局数 × 每树线程 | 目标学习率从首轮到末轮 |
+|---|---:|---:|---:|---:|
+| 1 起步 | 32 × 128 | 128 | 32 × 1 | 0.0005 → 0.0003 |
+| 2 强化 | 96 × 128 | 192 | 16 × 2 | 0.0003 → 0.00015 |
+| 3 精调 | 128 × 128 | 256 | 16 × 2 | 0.00015 → 0.00002 |
+
+- 三档默认使用纯 PUCT、CUDA 训练、GPU 0 推理、混合精度、镜像增强、训练批 256、每轮 1 遍、Q 占比 0.25 和 EMA 0.99。可在载入后改用基础评估或指定 NNUE，并另存个人预设。
+- 起步从随机网络开始。强化和精调分别新建任务，载入预设后，在「初始策略」指定上一阶段导出的同结构候选。界面会核对结构。三档默认跳过评测，任务内每轮沿用新候选，任务间不会自动晋级或切换对战模型。
+- 每个新任务独立预热 65,536 个局面，回放最多保留最近 8 轮、20 万个局面用于训练。磁盘上的历史回放可在存储清理页另行管理。
+
+以下命令用独立目录试跑两轮。短步限仅用于验证流程。替换为 `--selfplay-eval classical`、`--selfplay-eval current` 或同一训练目录下的 NNUE 版本编号即可使用融合模式。使用已训练策略可将 `--candidate scratch` 换成策略版本编号。
+
+```bash
+python -m chessalpha.training.league --root runs/px0-test --variant xiangqi --kind rounds --candidate scratch --selfplay-eval pure --rounds 2 --games 4 --plies 16 --simulations 16 --epochs 1 --batch 16 --model-channels 128 --model-blocks 10 --se-ratio 8 --compact-policy --policy-channels 32 --wdl --value-channels 8 --value-hidden 128 --q-ratio 0.25 --moves-left --moves-weight 0.1 --ema-decay 0.99 --final-lr-ratio 0.1 --cpuct-factor 1.5 --cpuct-base 19652 --fpu-reduction 0.2 --mirror --skip-eval
+```
+
 ## 跑通一次自博弈
 
 1. 选择「自博弈训练」，设 3 轮、每轮 2 局、每步 6 次模拟、每局最多 4 个半回合。在「并行与批推理」把并发局数设为 2。勾选「无权重时允许从零启动」和「下轮使用上一轮实验模型」。
@@ -100,7 +145,7 @@ uv run --locked --group train python -m chessalpha.training.league --variant che
 
 在 Linux 或 Windows x86-64 上用 `uv sync --locked --group cuda` 安装含 CUDA 的 ONNX Runtime，再用 `uv run --locked --group cuda python -m chessalpha.build` 编译原生引擎。不要在同一个环境中混装 `onnxruntime` 和 `onnxruntime-gpu`。
 
-在「并行与批推理」设置推理 GPU 编号。默认 `-1` 使用 CPU，`0` 选择第一张可见显卡。编号按 `CUDA_VISIBLE_DEVICES` 过滤后的顺序计算。显式选择的 GPU 不可用时，加载策略模型会报错。自博弈与配对评测共用此选项，首次无权重引导仍由 CPU 搜索。训练设备由 `--device` 单独控制。生成、训练和评测按顺序运行。
+在「并行与批推理」设置推理 GPU 编号。默认 `-1` 使用 CPU，`0` 选择第一张可见显卡。编号按 `CUDA_VISIBLE_DEVICES` 过滤后的顺序计算。显式选择的 GPU 不可用时，加载策略模型会报错。自博弈与配对评测共用此选项，融合模式下首次无权重引导仍由 CPU 搜索，纯 PUCT 的随机初始网络使用指定推理设备。训练设备由 `--device` 单独控制。生成、训练和评测按顺序运行。
 
 CUDA 推理用零填充未满的批次，保持输入形状固定，只返回实际请求的结果。导入的策略模型应对各局面独立预测。建议从每树 1 线程、并发 16 局、批上限 8 或 16 开始测试。批上限过大会增加填充开销。
 
@@ -135,11 +180,11 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 
 在「自博弈训练」或「策略与价值」中勾选「跳过评测」，或在上例中追加 `--skip-eval`。这会跳过战术测试和配对对局，关闭自动晋级。每轮仍保存并校验候选模型，训练记录会显示「跳过评测」。多轮训练建议保持「下轮使用上一轮实验模型」开启，否则会沿用原基准。保留默认设置或使用 `--no-skip-eval` 可正常评测。`--no-auto-promote` 单独使用时仍会评测。
 
-- **并行和推理**　`--threads 8 --active 2 --workers-per-tree 0`。每树线程为 0 时按搜索线程总数除以并发局数向下取整。并发局数不能超过每轮局数，总分配不能超过搜索线程数。`--write-queue 4` 按局计。`--inference-batch 4 --batch-us 0 --queue-size 64` 控制 ONNX 推理批上限、等待微秒和请求队列。手动设批上限为 0 时启用自动模式，批大小为线程数与 8 中的较小值，评测还限制在单方评测线程数以内。无权重引导阶段不使用策略网络推理。
+- **并行和推理**　`--threads 8 --active 2 --workers-per-tree 0`。每树线程为 0 时按搜索线程总数除以并发局数向下取整。并发局数不能超过每轮局数，总分配不能超过搜索线程数。`--write-queue 4` 按局计。`--inference-batch 4 --batch-us 0 --queue-size 64` 控制 ONNX 推理批上限、等待微秒和请求队列。手动设批上限为 0 时启用自动模式，批大小为线程数与 8 中的较小值，评测还限制在单方评测线程数以内。融合模式下的无权重引导阶段不使用策略网络推理。
 - **MCTS**　`--cpuct 1.5 --tree-mb 128 --virtual-visits --virtual-loss 1`。内存按树计。自博弈探索使用 `--noise 0.25 --alpha 0.3 --temperature 1 --temperature-plies 20`。评测不加噪声。`--seed 42` 是基础种子，任务 ID、轮次、局号及并行调度也会影响结果。
 - **B 战术叶搜索**　`--ab-nodes 100000 --leaf-nodes 512 --leaf-depth 2 --leaf-mix 0.35 --disagreement 0.35`。可分别关闭被将、吃子或升变、将军机会和估值分歧触发器，使用 `--no-on-check`、`--no-on-capture`、`--no-on-threat`、`--no-on-disagreement`。
 - **Alpha-Beta**　默认开启置换表、排序、PVS、静态搜索和 LMR。用 `--no-tt`、`--no-ordering`、`--no-pvs`、`--no-quiescence`、`--no-lmr` 单独关闭。可调 `--tt-entries 65536 --q-depth 8 --lmr-depth 3 --lmr-after 3 --lmr-reduction 1`。置换表条目按搜索线程计。教师、叶搜索和复核共用这些选项。
-- **D 根节点复核**　自博弈固定使用 B。评测双方默认使用 B，可通过 `--eval-verify` 同时开启 D。细项为 `--verify-depth 4 --verify-top 3 --verify-reserve 0.25 --verify-margin 0.25`。
+- **D 根节点复核**　自博弈支持 B 和纯 PUCT，均不做 D 复核。融合模式评测双方默认使用 B，可通过 `--eval-verify` 同时开启 D。细项为 `--verify-depth 4 --verify-top 3 --verify-reserve 0.25 --verify-margin 0.25`。
 - **评测与晋级**　`--pairs 1 --eval-ms 150 --eval-plies 512 --eval-threads 1 --eval-simulations 64 --tactical-simulations 96`。前两项分别为开局对数和每步毫秒。正式晋级要求无截断、战术成绩无退步、至少 `--min-pairs 100` 对且置信下界超过 `--min-score 0.5`。可提高门槛或通过 `--no-auto-promote` 关闭自动晋级。
 
 ## 核对与恢复

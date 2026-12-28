@@ -12,9 +12,11 @@ TACTICS = {
 }
 
 
-def engine(home, selection, threads=1, config=None):
+def engine(home, selection, threads=1, config=None, *, initial=None):
     config = config or settings.defaults("policy")
     paths = models(home, selection)
+    if initial is not None:
+        paths["policy"] = initial
     return Runtime(
         threads=threads,
         models={home.name: paths["nnue"]} if "nnue" in paths else {},
@@ -55,7 +57,7 @@ def choose(game, ids, ms, stop, config):
     if stop():
         raise InterruptedError
     with game.search(
-        mode="hybrid",
+        mode="puct" if config.get("selfplay_eval") == "pure" else "hybrid",
         profile="eval",
         bootstrap=ids["policy"] == "bootstrap",
         time_ms=ms,

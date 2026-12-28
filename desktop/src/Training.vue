@@ -62,6 +62,9 @@ type Job = {
   valid_rate?: number
   truncated_rate?: number
   policy_id?: string
+  selfplay_eval?: string
+  model_id?: string
+  q_rows?: number
   device?: string
   pairs_done?: number
   dataset?: string
@@ -173,7 +176,17 @@ type Field = {
   max?: number
   integer?: boolean
 }
+type PresetData = {
+  fields: Form
+  device: string
+  starts?: string
+  candidate?: string
+  selfplay_eval?: string
+  stage?: number
+}
 type Schema = {
+  px0: Form
+  px0_stages: (PresetData & { id: string; name: string })[]
   quick: Record<string, Form>
   fields: Record<string, Field>
   defaults: Record<string, Form>
@@ -184,6 +197,26 @@ const formKey = computed(() => variant.value + "/" + kind.value)
 const fields = computed(() => forms.value[formKey.value] ?? {})
 const reuseShard = computed(() => selected.value?.shard && !fields.value.relabel)
 const teacherKey = ref("")
+const evaluators = ref<Record<string, string>>({})
+const evaluator = computed({
+  get: () => evaluators.value[formKey.value] ?? "current",
+  set: (value: string) => { evaluators.value[formKey.value] = value },
+})
+const pure = computed(() => generating.value && evaluator.value === "pure")
+const nnues = computed(() => info.value?.versions.filter(m => m.kind === "nnue") ?? [])
+const currentEvaluator = computed(() => {
+  const key = info.value?.selected.nnue
+  return key ? "NNUE " + key.slice(0, 6) + "-" + key.split("-")[1] : "基础评估"
+})
+const stages = ref<Record<string, number>>({})
+function px0Preset() {
+  stages.value[formKey.value] = 0
+  Object.assign(fields.value, schema.value!.px0)
+}
+function policyHeads(shape: Form) {
+  return [shape.compact_policy ? "着法注意力" : "全连接策略头",
+    shape.wdl ? "胜和负 WDL" : "标量价值", shape.moves_left ? "剩余步数" : ""].filter(Boolean).join(" · ")
+}
 const scoring = computed(() => kind.value === "nnue" && !reuseShard.value && !!fields.value.depth)
 function labelDefaults() {
   if (kind.value !== "nnue" || !schema.value) return
@@ -249,9 +282,34 @@ const initialPolicy = computed(() =>
   info.value?.versions.find((m) => m.key === (candidate.value || info.value?.selected.policy)),
 )
 const inherit = computed(() => trainsPolicy.value && !!initialPolicy.value && !fields.value.fresh_policy)
+// Older weights omit disabled features. Restore their defaults before displaying
+// or saving the inherited shape so a previous form's SE settings cannot leak in.
+const inheritedShape = computed(() => {
+  const shape: Form = {}
+  for (const [key, spec] of Object.entries(schema.value?.fields ?? {})) {
+    if (spec.group === "策略网络结构" && key !== "fresh_policy")
+      shape[key] = initialPolicy.value?.architecture?.[key] ?? schema.value!.defaults.policy[key]
+  }
+  return shape
+})
 const network = computed(() =>
-  inherit.value ? initialPolicy.value?.architecture ?? schema.value?.defaults.policy : fields.value,
+  inherit.value ? inheritedShape.value : fields.value,
 )
+const previousSE = new Map<string, number>()
+const seEnabled = computed(() => (network.value.se_ratio ?? 0) !== 0)
+const seRatio = computed({
+  get: () => fields.value.se_ratio,
+  set: (value: number | string) => {
+    // Only the type selector can disable SE. Keep an invalid edit visible.
+    fields.value.se_ratio = value === 0 ? "" : value
+  },
+})
+function setResidual(se: boolean) {
+  if (inherit.value || se === seEnabled.value) return
+  const ratio = Number(fields.value.se_ratio)
+  if (Number.isInteger(ratio) && ratio > 0 && ratio <= 64) previousSE.set(formKey.value, ratio)
+  fields.value.se_ratio = se ? previousSE.get(formKey.value) ?? 8 : 0
+}
 const updates = computed(() => (trainsPolicy.value ? Number(fields.value.updates_per_round) : 0))
 const starts = ref<Record<string, string>>({})
 const notes: Record<string, string> = {
@@ -281,6 +339,9 @@ watch(manager, (value) => {
   if (!value) openPlay.value = false
   emit("view", value)
 })
+watch(generating, enabled => {
+  if (!enabled && candidate.value === "scratch") candidate.value = ""
+})
 watch([kind, variant, manager], () => { importOpen.value = false })
 function showImport() {
   importLimit.value = 0
@@ -304,7 +365,13 @@ function editNNUE() {
     input?.focus({ preventScroll: true })
   }
 }
-function applyPreset(data: { fields: Form; device: string; starts?: string }) {
+function applyPreset(data: PresetData) {
+  previousSE.delete(formKey.value)
+  stages.value[formKey.value] = data.stage ?? 0
+  if (generating.value) {
+    if (data.selfplay_eval !== undefined) evaluator.value = data.selfplay_eval
+    if (data.candidate !== undefined) candidate.value = data.candidate
+  }
   otherNNUE.delete(formKey.value)
   forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
   device.value = data.device
@@ -312,11 +379,14 @@ function applyPreset(data: { fields: Form; device: string; starts?: string }) {
   teacherKey.value = data.fields.use_teacher ? info.value?.selected.nnue ?? "" : ""
 }
 function resetForm(quick = false) {
+  previousSE.delete(formKey.value)
+  stages.value[formKey.value] = 0
   if (!schema.value) return
   otherNNUE.delete(formKey.value)
   forms.value[formKey.value] = { ...(quick ? schema.value.quick : schema.value.defaults)[kind.value] }
   device.value = "auto"
   candidate.value = ""
+  evaluator.value = "current"
   labelDefaults()
   starts.value[formKey.value] = ""
 }
@@ -324,6 +394,8 @@ const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
+      !(pure.value && ["B 战术融合", "Alpha-Beta 搜索", "D 根节点复核"].includes(spec.group)) &&
+      !(key === "moves_weight" && !network.value?.moves_left) &&
       !(fields.value.skip_eval && ["评测与晋级", "D 根节点复核"].includes(spec.group)) &&
       !(inherit.value && spec.group === "策略网络结构" && key !== "fresh_policy") &&
       !(kind.value === "nnue" && (
@@ -340,7 +412,7 @@ const applicable = computed(() =>
 const groups = computed(() => {
   const sections: Record<string, Record<string, Field>> = {}
   for (const [key, spec] of applicable.value) {
-    if (spec.group === "基本参数" || key === "nnue_pikafish") continue
+    if (spec.group === "基本参数" || ["nnue_pikafish", "se_ratio", "fresh_policy"].includes(key)) continue
     if (selected.value?.shard && fields.value.relabel && ["depth", "label_games", "beta"].includes(key)) continue
     ;(sections[spec.group] ??= {})[key] = spec
   }
@@ -354,7 +426,10 @@ const problem = computed(() => {
   if (kind.value === "nnue" && selected.value?.shard && fields.value.relabel && !fields.value.depth)
     return "重新生成评分时，教师深度至少为 1。"
   if (inherit.value && initialPolicy.value?.imported)
-    return "外部 ONNX 仅支持推理。请在「高级设置与预设 → 策略网络结构」勾选从头训练，或切换初始策略。"
+    return "外部 ONNX 仅支持推理。请勾选「不继承初始权重，从头训练新网络」，或切换初始策略。"
+  if (trainsPolicy.value && !inherit.value && seEnabled.value &&
+      (!Number.isInteger(f.se_ratio) || +f.se_ratio < 1 || +f.se_ratio > 64))
+    return "SE 压缩比需填写 1 至 64 的整数。"
   for (const [k, s] of applicable.value) {
     if (s.min == null) continue
     const n = f[k]
@@ -372,11 +447,21 @@ const problem = computed(() => {
     if (f.nnue_skip && +f.nnue_hidden < 2) return "启用分差跳连时，第一隐藏层至少需要 2 个单元。"
   }
   if (generating.value) {
+    if (candidate.value && candidate.value !== "scratch" && !initialPolicy.value)
+      return "预设中的初始策略不可用，请重新选择。"
+    if (!["current", "classical", "pure"].includes(evaluator.value) && !nnues.value.some(m => m.key === evaluator.value))
+      return "自博弈评估模型不可用，请重新选择。"
     if (+f.active > Math.min(+f.games, +f.threads))
       return "请在「并行与批推理」中调低并发局数，不能超过每轮局数或搜索线程数。"
     if (+f.active * +f.workers_per_tree > +f.threads) return "并发局数 × 每树线程超过搜索线程总数。"
   }
   if (kind.value === "rounds") {
+    if (stages.value[formKey.value] > 1 && !f.fresh_policy) {
+      const shape = initialPolicy.value?.architecture
+      const matches = shape && Object.entries(schema.value.fields).every(([key, spec]) =>
+        spec.group !== "策略网络结构" || key === "fresh_policy" || shape[key] === f[key])
+      if (!matches) return "强化和精调需要上一阶段的 Px0 128×10 策略模型。请在「初始策略」选择对应候选。"
+    }
     const max = +f.games * +f.plies * Math.min(+f.rounds, +f.replay_rounds || +f.rounds)
     if (+f.warmup_samples > Math.min(max, +f.replay_capacity || max))
       return "回放预热数量超过回放容量或计划能生成的最多局面数。"
@@ -504,7 +589,7 @@ async function refreshManager(clearedReplay = false) {
     if (source.value === "history") source.value = ""
   }
   await request()
-  if (candidate.value && !info.value?.versions.some((m) => m.key === candidate.value))
+  if (candidate.value && candidate.value !== "scratch" && !info.value?.versions.some((m) => m.key === candidate.value))
     candidate.value = ""
   if (!generating.value && !ready.value) recommend()
 }
@@ -534,7 +619,7 @@ async function reuse(type: string, options: Record<string, unknown>) {
     source.value = options.dataset
   if (
     typeof options.candidate === "string" &&
-    info.value?.versions.some((m) => m.key === options.candidate)
+    ((generating.value && options.candidate === "scratch") || info.value?.versions.some((m) => m.key === options.candidate))
   )
     candidate.value = options.candidate
   else candidate.value = ""
@@ -549,6 +634,7 @@ async function reuse(type: string, options: Record<string, unknown>) {
     device: String(options.device ?? "auto"),
     starts: Array.isArray(options.starts) ? options.starts.join("\n") : "",
   })
+  if (generating.value) evaluator.value = String(options.selfplay_eval ?? "current")
   if (type === "nnue" && typeof options.teacher_key === "string") teacherKey.value = options.teacher_key
   if (advanced.value) advanced.value.open = true
   error.value = ""
@@ -573,6 +659,7 @@ function start() {
       dataset,
       replay: kind.value === "policy" && source.value === "history" ? replayKey.value : null,
       device: device.value,
+      ...(generating.value ? { selfplay_eval: evaluator.value } : {}),
       candidate: kind.value === "nnue" ? null : candidate.value || null,
       ...(kind.value === "nnue" ? { teacher_key: scoring.value ? teacherKey.value || null : null, use_teacher: false } : {}),
       amp: trainsPolicy.value && device.value !== "cpu" && !!fields.value.amp,
@@ -827,11 +914,36 @@ onUnmounted(() => {
           >每局半回合上限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
         /></label>
       </div>
-      <small v-if="generating"
-        >常规参数适合持续训练，可能耗时数小时。初次试跑可在「高级设置与预设」选择快速测试。</small
-      >
+      <div class="player-select" v-if="kind !== 'nnue'">
+        <label>初始策略<select id="initial-policy" v-model="candidate">
+            <option value="">当前版本{{ info?.selected.policy ? "" : "（暂无策略权重）" }}</option>
+            <option v-if="generating" value="scratch">从零开始 · 不用已有策略</option>
+            <option
+              v-for="m in info?.versions.filter((m) => m.kind === 'policy')"
+              :key="m.key"
+              :value="m.key"
+            >
+              {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}{{ m.imported ? "（仅推理）" : "" }}
+            </option>
+          </select>
+        </label>
+        <label v-if="generating">自博弈评估
+          <select id="selfplay-eval" v-model="evaluator">
+            <option value="current">跟随当前选用 · {{ currentEvaluator }}</option>
+            <option value="classical">基础评估 · 无需 NNUE</option>
+            <option value="pure">纯 PUCT · 仅策略价值网络</option>
+            <option v-for="m in nnues" :key="m.key" :value="m.key">
+              NNUE · {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}
+            </option>
+          </select>
+        </label>
+      </div>
+      <small v-if="generating">
+        <template v-if="pure">关闭 Alpha-Beta 和 NNUE。没有初始策略时，用随机初始化的网络启动自博弈。</template>
+        <template v-else>所选评估用于无权重引导和战术叶节点搜索，任务启动时锁定，不改变对战设置。{{ !fields.ab_nodes ? "当前 AB 节点预算为 0，已关闭战术搜索。" : "" }}</template>
+      </small>
       <div class="flags" v-if="generating || trainsPolicy">
-        <label v-if="generating"
+        <label v-if="generating && !initialPolicy && candidate !== 'scratch'"
           ><input
             id="train-bootstrap"
             type="checkbox"
@@ -884,6 +996,38 @@ onUnmounted(() => {
         <strong id="nnue-summary">{{ nnueShape(fields) }}</strong>
         <small v-if="!problem">双视角各 {{ fields.nnue_width }} 维 · 权重约 {{ nnueSize }} MiB{{ fields.nnue_pikafish ? " · CA-NNUE v3" : "" }}</small>
       </div>
+      <div v-if="trainsPolicy && schema" class="nnue-preview">
+        <div class="row">
+          <b v-if="inherit && initialPolicy?.imported">初始策略为外部模型 · 仅推理</b>
+          <b v-else>{{ inherit ? "沿用初始网络" : "新网络" }} · {{ network.model_channels }} 通道 × {{ network.model_blocks }} 块</b>
+          <button id="px0-preset" @click="px0Preset">应用 Px0 风格配置</button>
+        </div>
+        <div v-if="initialPolicy || fields.fresh_policy" class="flags policy-init">
+          <label><input id="param-fresh_policy" v-model="fields.fresh_policy" type="checkbox" />
+            不继承初始权重，从头训练新网络</label>
+        </div>
+        <template v-if="!(inherit && initialPolicy?.imported)">
+          <div class="residual-controls">
+            <span id="residual-label">残差块类型</span>
+            <div class="nnue-choice" role="group" aria-labelledby="residual-label">
+              <button id="resnet-basic" :disabled="inherit" :aria-pressed="!seEnabled"
+                @click="setResidual(false)">ResNet</button>
+              <button id="resnet-se" :disabled="inherit" :aria-pressed="seEnabled"
+                @click="setResidual(true)">SE-ResNet</button>
+            </div>
+            <label v-if="seEnabled" class="inline">SE 压缩比
+              <input v-if="!inherit" id="param-se_ratio" v-model.number="seRatio"
+                type="number" min="1" max="64" step="1" required />
+              <b v-else>{{ network.se_ratio }}</b>
+            </label>
+          </div>
+          <small v-if="inherit">续训沿用初始模型结构。勾选上方「从头训练新网络」即可切换类型。</small>
+          <small v-else-if="!network.model_blocks">残差块数为 0。请在「高级设置与预设 → 策略网络结构」将块数设为正数。</small>
+          <small v-else>{{ seEnabled ? "每个残差块使用 SE 通道注意力。" : "使用普通残差块。" }}
+            {{ policyHeads(network) }}</small>
+        </template>
+        <small>应用 Px0 配置会从头训练 128 通道、10 块的 SE-ResNet，保留自博弈评估选择。</small>
+      </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
         <small v-if="trainsPolicy && network && !(inherit && initialPolicy?.imported)" id="network-summary">
@@ -898,10 +1042,12 @@ onUnmounted(() => {
           :variant="variant"
           :rpc="rpc"
           :invalid="!!problem"
+          :stages="kind === 'rounds' ? schema.px0_stages : undefined"
           :data="{
-            fields: inherit ? { ...fields, ...initialPolicy?.architecture } : fields,
+            fields: inherit ? { ...fields, ...inheritedShape } : fields,
             device,
             starts: starts[formKey],
+            ...(generating ? { selfplay_eval: evaluator, candidate } : {}),
           }"
           @apply="applyPreset"
           @reset="resetForm"
@@ -934,6 +1080,9 @@ onUnmounted(() => {
             </div>
           </template>
           <p v-else>{{ notes[name] }}</p>
+          <p v-if="name === '优化器' && trainsPolicy">
+            Q 占比控制搜索与终局的混合。旧回放和棋谱只用已知结果，有 Q 的截断局可单独学习搜索价值。EMA 平滑每轮导出的权重。
+          </p>
           <p v-if="name === '更新与回放' && variant === 'chess'">
             左右镜像仅用于双方均已失去王车易位权的局面，升变和吃过路兵会同步翻转。
           </p>
@@ -966,18 +1115,6 @@ onUnmounted(() => {
             成对相乘将每个视角的宽度减半，双激活会拼接截断值及其平方。量化感知训练模拟对弈时的 INT8 隐藏层，搜索加速需在对弈设置中开启。
           </small>
         </details>
-        <label v-if="kind !== 'nnue'"
-          >初始策略<select v-model="candidate">
-            <option value="">当前版本{{ info?.selected.policy ? "" : "（暂无策略权重）" }}</option>
-            <option
-              v-for="m in info?.versions.filter((m) => m.kind === 'policy')"
-              :key="m.key"
-              :value="m.key"
-            >
-              {{ m.name || m.id }}{{ m.imported ? "（仅推理）" : "" }}
-            </option>
-          </select></label
-        >
         <div class="flags" v-if="trainsPolicy && device !== 'cpu'">
           <label><input type="checkbox" v-model="fields.amp" />CUDA 混合精度</label>
         </div>
@@ -1090,7 +1227,7 @@ onUnmounted(() => {
         </template>
         <template v-else>
           <span
-            >价值有效率<b>{{ percent(job.valid_rate) }}</b></span
+            >已知结果占比<b>{{ percent(job.valid_rate) }}</b></span
           >
           <span v-if="job.truncated_rate != null"
             >截断率<b>{{ percent(job.truncated_rate) }}</b></span
@@ -1100,7 +1237,11 @@ onUnmounted(() => {
           >
         </template>
       </div>
-      <small v-if="job.policy_id">生成模型 {{ job.policy_id }}</small>
+      <small v-if="job.policy_id">生成策略 {{ job.policy_id }}
+        <template v-if="job.selfplay_eval === 'pure'"> · 纯 PUCT</template>
+        <template v-else-if="job.model_id"> · {{ job.model_id === "classical-v1" ? "基础评估" : "NNUE " + job.model_id }}</template>
+        <template v-if="job.q_rows"> · Q 标签 {{ job.q_rows.toLocaleString() }} 个</template>
+      </small>
       <p v-if="job.arena">
         评测 {{ job.arena.wins }} 胜 {{ job.arena.draws }} 和 {{ job.arena.losses }} 负 ·
         {{ job.arena.truncated }} 截断　95% 区间 {{ job.arena.ci.map(percent).join(" – ") }} ·
@@ -1131,7 +1272,7 @@ onUnmounted(() => {
             · {{ m.architecture ? nnueShape(m.architecture) : "512 → 32 → 1" }}
           </template>
           <template v-else-if="m.architecture">
-            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块
+            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块 · {{ !m.architecture.model_blocks ? "无残差块" : m.architecture.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ policyHeads(m.architecture) }}
           </template>
           <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
         </small>
@@ -1229,6 +1370,22 @@ h4 b {
   padding: 5px 8px;
   font-size: 13px;
   color: var(--green);
+}
+.player-select {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+  gap: 12px;
+}
+.player-select label { display: grid; gap: 5px; min-width: 0; }
+.player-select select { min-width: 0; width: 100%; text-overflow: ellipsis; }
+#px0-preset { color: var(--green); padding: 6px 10px; font-size: 13px; }
+.policy-init { margin-top: 8px; }
+.residual-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 10px 0 5px;
 }
 .nnue-preview {
   background: #eff6f1;

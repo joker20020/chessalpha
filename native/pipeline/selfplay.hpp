@@ -73,8 +73,8 @@ struct Generation {
         if (!parallel.contains("workers_per_tree") && !j.contains("threads"))
             parallel["workers_per_tree"]=workers/active;
         j["parallel"]=parallel;
-        require(j.value("mode","hybrid")=="hybrid" && j.value("profile","selfplay")=="selfplay","selfplay profile");
-        j["mode"]="hybrid";
+        require(j.value("profile","selfplay")=="selfplay","selfplay profile");
+        if (!j.contains("mode")) j["mode"]="hybrid";
         j["profile"]="selfplay";
         cfg=Config::parse(j,workers,bool(network));
         require(active*cfg.threads<=workers,"combined worker quota");
@@ -171,6 +171,7 @@ class Producer {
                     steps.push_back({{"move",best},{"action",pv::action<P>(m,p.state().black)},
                         {"black",p.state().black},{"seed",seed},{"visits",std::move(visits)},
                         {"simulations",report.at("simulations")},{"root",report.at("network_value")},
+                        {"q",report.at("root_q")},{"draw",report.at("root_draw")},
                         {"b_triggers",report.at("b_triggers")},{"d_nodes",report.at("d_nodes")},
                         {"in_flight",report.at("in_flight")}});
                     p.make(m);

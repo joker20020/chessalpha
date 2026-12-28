@@ -1,5 +1,6 @@
 """Policy/value optimizer over checked, game-disjoint native replay shards."""
 
+import copy
 import math
 from pathlib import Path
 
@@ -11,18 +12,18 @@ from .policy import SHAPES, PolicyValue, loss
 from .registry import digest
 
 
-def buffers(variant, n, pin=False):
+def buffers(variant, n, pin=False, *, extra=False):
     c, h, w, a = SHAPES[variant]
-    return tuple(
-        torch.empty(shape, dtype=dtype, pin_memory=pin)
-        for shape, dtype in (
-            ((n, c, h, w), torch.float32),
-            ((n, a), torch.uint8),
-            ((n, a), torch.float32),
-            ((n,), torch.float32),
-            ((n,), torch.uint8),
-        )
-    )
+    specs = [
+        ((n, c, h, w), torch.float32),
+        ((n, a), torch.uint8),
+        ((n, a), torch.float32),
+        ((n,), torch.float32),
+        ((n,), torch.uint8),
+    ]
+    if extra:
+        specs.append(((n, 3), torch.float32))
+    return tuple(torch.empty(shape, dtype=dtype, pin_memory=pin) for shape, dtype in specs)
 
 
 def mirror_positions(variant, x, mask, pi, selected):
@@ -77,6 +78,9 @@ def train(
     adam_eps=1e-8,
     policy_weight=1.0,
     value_weight=1.0,
+    q_ratio=0.0,
+    moves_weight=0.1,
+    ema_decay=0.0,
     lr_decay=0.96,
     progress=lambda **e: None,
     stop=lambda: False,
@@ -92,6 +96,9 @@ def train(
         or not math.isfinite(lr)
         or lr <= 0
         or not 0 < lr_decay <= 1
+        or not 0 <= q_ratio <= 1
+        or not 0 <= moves_weight <= 100
+        or not 0 <= ema_decay < 1
         or min(policy_weight, value_weight) < 0
         or not 0 < policy_weight + value_weight <= 200
     ):
@@ -109,6 +116,9 @@ def train(
         "shuffle_rows": shuffle_rows,
         "policy_weight": policy_weight,
         "value_weight": value_weight,
+        "q_ratio": q_ratio,
+        "moves_weight": moves_weight,
+        "ema_decay": ema_decay,
         "lr_decay": lr_decay,
         "variant": variant,
         "architecture": net.architecture,
@@ -124,10 +134,11 @@ def train(
     if initial and not checkpoint.exists():
         net.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
     net.to(device)
+    ema = copy.deepcopy(net).requires_grad_(False) if ema_decay else None
     optim = optimizer.adam(net, config)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, lr_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=mixed)
-    epoch = steps = seen = valid = 0
+    epoch = steps = seen = valid = q_rows = 0
     running = 0.0
     cursor = None
     metrics = {}
@@ -145,11 +156,17 @@ def train(
                 "shuffle_rows": 512,
                 "policy_weight": 1.0,
                 "value_weight": 1.0,
+                "q_ratio": 0.0,
+                "moves_weight": 0.1,
+                "ema_decay": 0.0,
                 "lr_decay": 0.96,
             },
         ):
             raise ValueError("policy checkpoint configuration or sample set changed")
         net.load_state_dict(state["model"])
+        if ema is not None:
+            ema.load_state_dict(state["ema"])
+        q_rows = state.get("q_rows", 0)
         optim.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         scaler.load_state_dict(state["scaler"])
@@ -179,6 +196,8 @@ def train(
                 "schema": 1,
                 "config": config,
                 "model": net.state_dict(),
+                "ema": ema.state_dict() if ema is not None else None,
+                "q_rows": q_rows,
                 "optimizer": optim.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "scaler": scaler.state_dict(),
@@ -194,7 +213,8 @@ def train(
             }
         )
 
-    tensors = buffers(variant, batch, device == "cuda")
+    needs_extra = bool(q_ratio or net.remaining is not None)
+    tensors = buffers(variant, batch, device == "cuda", extra=needs_extra)
     with Runtime() as runtime:
         while steps < updates_per_round if updates_per_round else epoch < epochs:
             if stop():
@@ -213,8 +233,10 @@ def train(
             ) as source:
                 net.train()
                 while n := source.read_into(*tensors):
-                    x, mask, pi, z, known = (t[:n].to(device) for t in tensors)
-                    if policy_weight == 0 and not known.any():
+                    x, mask, pi, z, known, *extras = (t[:n].to(device) for t in tensors)
+                    extra = extras[0] if extras else None
+                    searched = int((tensors[5][:n, 0].abs() <= 1).sum()) if q_ratio else 0
+                    if policy_weight == 0 and not searched and not known.any():
                         if stop():
                             save(source.cursor())
                             raise InterruptedError
@@ -226,15 +248,18 @@ def train(
                     rate = optimizer.learning_rate(optim, config, steps)
                     optim.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device, enabled=mixed):
-                        logits, pred = net(x)
+                        outputs = net(x)
                     error = loss(
-                        (logits.float(), pred.float()),
+                        tuple(t.float() for t in outputs),
                         mask,
                         pi,
                         z,
                         known,
                         policy_weight=policy_weight,
                         value_weight=value_weight,
+                        extra=extra,
+                        q_ratio=q_ratio,
+                        moves_weight=moves_weight,
                     )
                     number = error.item()
                     if not math.isfinite(number):
@@ -253,8 +278,18 @@ def train(
                             raise InterruptedError
                         continue
                     steps += 1
+                    if ema is not None:
+                        # Limit the influence of initial random weights on short rounds.
+                        decay = min(ema_decay, (1 + steps) / (10 + steps))
+                        with torch.no_grad():
+                            for avg, live in zip(ema.state_dict().values(), net.state_dict().values()):
+                                if avg.is_floating_point():
+                                    avg.lerp_(live, 1 - decay)
+                                else:
+                                    avg.copy_(live)
+                    q_rows += searched
                     seen += n
-                    valid += int(known.sum().item())
+                    valid += int(tensors[4][:n].sum())
                     running += n * number
                     metrics = {
                         "epoch": epoch + 1,
@@ -264,6 +299,7 @@ def train(
                         "update_target": updates_per_round,
                         "seen": seen,
                         "value_rows": valid,
+                        "q_rows": q_rows,
                         "device": device,
                         "amp": mixed,
                     }
@@ -275,7 +311,7 @@ def train(
                     if halt:
                         raise InterruptedError
                     if complete:
-                        return net.cpu().eval(), metrics
+                        return (ema if ema is not None else net).cpu().eval(), metrics
             if not seen:
                 if policy_weight == 0:
                     raise ValueError("仅训练价值时需要有胜负或和棋标签的局面")
@@ -283,11 +319,11 @@ def train(
             if steps >= warmup_steps:
                 scheduler.step()
             epoch += 1
-            seen = valid = 0
+            seen = valid = q_rows = 0
             running = 0.0
             cursor = None
             if (not updates_per_round and epoch == epochs) or (
                 save_epochs and epoch % save_epochs == 0
             ):
                 save(None)
-    return net.cpu().eval(), metrics
+    return (ema if ema is not None else net).cpu().eval(), metrics

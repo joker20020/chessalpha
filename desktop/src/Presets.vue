@@ -2,7 +2,14 @@
 import { computed, onMounted, ref } from "vue"
 import { Save, Trash2, Pencil, RotateCcw } from "lucide-vue-next"
 import type { Variant } from "./model"
-type Options = { fields: Record<string, string | boolean | number>; device: string; starts?: string }
+type Options = {
+  fields: Record<string, string | boolean | number>
+  device: string
+  starts?: string
+  candidate?: string
+  selfplay_eval?: string
+  stage?: number
+}
 type Preset = Options & { id: string; name: string }
 const props = defineProps<{
   variant: Variant
@@ -10,6 +17,7 @@ const props = defineProps<{
   rpc: <T>(action: string, p: object) => Promise<T>
   invalid: boolean
   data: Options
+  stages?: Preset[]
 }>()
 const emit = defineEmits<{ apply: [data: Options]; reset: [quick: boolean] }>()
 const items = ref<Preset[]>([]),
@@ -19,7 +27,11 @@ const items = ref<Preset[]>([]),
   error = ref(""),
   busy = ref(false),
   confirm = ref("")
-const current = computed(() => items.value.find((i) => i.id === selected.value))
+const builtins = computed(() => (props.stages ?? []).filter(
+  stage => !items.value.some(item => item.name === stage.name),
+))
+const personal = computed(() => items.value.find(i => i.id === selected.value))
+const current = computed(() => personal.value ?? builtins.value.find(i => i.id === selected.value))
 async function update(op: string, data = props.data) {
   if (busy.value) return
   busy.value = true
@@ -58,7 +70,10 @@ function load() {
   if (!current.value) return
   emit("apply", current.value)
   confirm.value = error.value = ""
-  notice.value = "已载入「" + current.value.name + "」。数据集和模型需单独选择。"
+  const hint = current.value.stage === 1 ? "从零开始，使用 GPU 0。"
+    : current.value.stage ? "请确认初始策略为上一阶段的候选模型。"
+    : current.value.selfplay_eval ? "已恢复自博弈模型选项。" : "数据集和模型需单独选择。"
+  notice.value = "已载入「" + current.value.name + "」。" + hint
 }
 function reset(quick: boolean) {
   confirm.value = error.value = ""
@@ -92,18 +107,21 @@ onMounted(async () => {
       <select
         id="preset-list"
         aria-label="选择预设"
-        :disabled="busy || !items.length"
+        :disabled="busy || (!items.length && !builtins.length)"
         v-model="selected"
         @change="confirm = notice = error = ''"
       >
-        <option v-if="!items.length" value="">暂无预设</option>
+        <option v-if="!selected" value="">{{ items.length || builtins.length ? "选择训练预设" : "暂无预设" }}</option>
+        <optgroup v-if="builtins.length" label="Px0 · CUDA GPU 0">
+          <option v-for="p in builtins" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </optgroup>
         <option v-for="p in items" :value="p.id" :key="p.id">{{ p.name }}</option>
       </select>
       <button id="load-preset" :disabled="busy || !current" @click="load">载入</button>
-      <button id="replace-preset" :disabled="busy || !current || invalid" @click="confirm = 'replace'">
+      <button id="replace-preset" :disabled="busy || !personal || invalid" @click="confirm = 'replace'">
         覆盖
       </button>
-      <button id="delete-preset" :disabled="busy || !current" @click="confirm = 'remove'">
+      <button id="delete-preset" :disabled="busy || !personal" @click="confirm = 'remove'">
         <Trash2 />删除
       </button>
     </div>
@@ -118,7 +136,7 @@ onMounted(async () => {
       <button id="save-preset" :disabled="busy || invalid || !name.trim()" @click="update('add')">
         <Save />另存为新预设
       </button>
-      <button id="rename-preset" :disabled="busy || !current || !name.trim()" @click="update('rename')">
+      <button id="rename-preset" :disabled="busy || !personal || !name.trim()" @click="update('rename')">
         <Pencil />重命名
       </button>
     </div>

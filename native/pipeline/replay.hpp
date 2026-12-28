@@ -47,7 +47,7 @@ struct Row {
     pv::Input input;
     std::vector<int> legal;
     std::vector<std::pair<int,float>> policy;
-    float value;
+    float value,q=2,draw=-1,remaining=0;
     uint8_t valid;
 };
 
@@ -60,10 +60,11 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
     auto result=game.at("result").get<std::string>();
     check(game.at("meta")==meta && meta.at("schema")==1 && meta.at("encoding")==1 &&
           meta.at("rules")==P::rules && meta.at("variant")==P::variant &&
-          meta.at("plan").at("profile")=="selfplay" && meta.at("plan").at("mode")=="hybrid" &&
+          meta.at("plan").at("profile")=="selfplay" && (meta.at("plan").at("mode")=="hybrid" ||
+           (meta.at("plan").at("mode")=="puct" && meta.at("plan").at("bootstrap")==false)) &&
           meta.at("plan").at("exploration")==true && meta.at("generator")=="ca-selfplay-v1" &&
           meta.at("plan").at("fusion").at("final").at("strategy")=="visit_sample" &&
-          meta.at("plan").at("fusion").at("leaf").at("strategy")=="tactical_leaf" &&
+          meta.at("plan").at("fusion").at("leaf").at("strategy")==(meta.at("plan").at("mode")=="hybrid"?"tactical_leaf":"network") &&
           index>=0 && index<meta.at("games").get<int>() &&
           game.at("id")==meta.at("run").get<std::string>()+"-"+std::to_string(index) &&
           game.at("seed")==seed_for(meta,index,0) && steps.is_array() && !steps.empty() &&
@@ -84,6 +85,13 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
         row.valid=result!="*";
         row.value=(result=="1-0"?1.f:result=="0-1"?-1.f:0.f)*(black?-1.f:1.f);
         check(step.at("z")==row.value);
+        if (row.valid) row.remaining=float(steps.size()-i);
+        if (step.contains("q") || step.contains("draw")) {
+            row.q=step.at("q").get<float>();
+            row.draw=step.at("draw").get<float>();
+            check(std::abs(row.q)<=1 && (row.draw==-1 || (row.draw>=0 &&
+                  row.draw<=1 && std::abs(row.q)+row.draw<=1.00001f)));
+        }
         for (auto m:legal) row.legal.push_back(pv::action<P>(m,black));
         std::unordered_set<int> unique;
         uint64_t sum=0;
@@ -132,6 +140,7 @@ void supervised(const File& file,const Json& info,std::vector<Row>& rows) {
           (result=="*" || result=="1-0" || result=="0-1" || result=="1/2-1/2"));
     P p(game.at("start").get<std::string>());
     float score=result=="1-0"?1.f:result=="0-1"?-1.f:0.f;
+    size_t remaining=moves.size();
     for (auto& token:moves) {
         auto legal=p.legal();
         check(!p.adjudicate(legal).over());
@@ -143,6 +152,7 @@ void supervised(const File& file,const Json& info,std::vector<Row>& rows) {
         row.policy.emplace_back(pv::action<P>(move,black),1.f);
         row.valid=result!="*";
         row.value=black?-score:score;
+        if (row.valid) row.remaining=float(remaining--);
         rows.push_back(std::move(row));
         p.make(move);
     }
@@ -263,12 +273,12 @@ public:
         return result;
     }
     uint32_t next(ca_tensor* b,uint32_t count) {
-        check(b && count==5);
+        check(b && (count==5 || count==6));
         uint32_t n=b[0].shape[0],a=xq?8100:4184,c=xq?66:60,h=xq?10:8,w=xq?9:8;
-        uint32_t shapes[5][4]={{n,c,h,w},{n,a,1,1},{n,a,1,1},{n,1,1,1},{n,1,1,1}};
-        uint32_t ranks[]={4,2,2,1,1},types[]={CA_F32,CA_U8,CA_F32,CA_F32,CA_U8};
-        uintptr_t start[5],end[5];
-        for (int i=0;i<5;++i) {
+        uint32_t shapes[6][4]={{n,c,h,w},{n,a,1,1},{n,a,1,1},{n,1,1,1},{n,1,1,1},{n,3,1,1}};
+        uint32_t ranks[]={4,2,2,1,1,2},types[]={CA_F32,CA_U8,CA_F32,CA_F32,CA_U8,CA_F32};
+        uintptr_t start[6],end[6];
+        for (uint32_t i=0;i<count;++i) {
             auto unit=types[i]==CA_U8?1:4;
             uint64_t size=uint64_t(n)*shapes[i][1]*shapes[i][2]*shapes[i][3]*unit;
             start[i]=uintptr_t(b[i].data);
@@ -276,7 +286,7 @@ public:
             check(n && start[i] && start[i]%unit==0 && end[i]>start[i] &&
                   b[i].byte_capacity>=size && b[i].dtype==types[i] && b[i].rank==ranks[i] &&
                   std::equal(shapes[i],shapes[i]+4,b[i].shape));
-            for (int j=0;j<i;++j) check(end[j]<=start[i] || start[j]>=end[i]);
+            for (uint32_t j=0;j<i;++j) check(end[j]<=start[i] || start[j]>=end[i]);
         }
         auto* input=static_cast<float*>(b[0].data);
         auto* mask=static_cast<uint8_t*>(b[1].data);
@@ -291,6 +301,12 @@ public:
             for (auto [action,p]:row.policy) pi[action]=p;
             static_cast<float*>(b[3].data)[written]=row.value;
             static_cast<uint8_t*>(b[4].data)[written]=row.valid;
+            if (count==6) {
+                auto* extra=static_cast<float*>(b[5].data)+3*written;
+                extra[0]=row.q;
+                extra[1]=row.draw;
+                extra[2]=row.remaining;
+            }
             mask+=a;
             pi+=a;
             ++written;

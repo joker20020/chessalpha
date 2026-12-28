@@ -5,6 +5,60 @@ from uuid import uuid4
 from ..training import registry, settings
 
 
+# The one-click architecture and all three stages share one network signature.
+PX0 = dict(
+    fresh_policy=True, model_channels=128, model_blocks=10, se_ratio=8,
+    compact_policy=True, policy_channels=32, value_channels=8, value_hidden=128,
+    wdl=True, moves_left=True, q_ratio=0.25, moves_weight=0.1, mirror=True,
+    ema_decay=0.99, final_lr_ratio=0.1, cpuct_factor=1.5, cpuct_base=19652, fpu_reduction=0.2,
+)
+
+
+def px0_stages():
+    stages = []
+    for index, (name, rounds, simulations, lr, end_lr, workers) in enumerate((
+        ("起步", 32, 128, 0.0005, 0.0003, 1),
+        ("强化", 96, 192, 0.0003, 0.00015, 2),
+        ("精调", 128, 256, 0.00015, 0.00002, 2),
+    ), 1):
+        first = index == 1
+        fields = {
+            k: f["default"] for k, f in settings.FIELDS.items() if "rounds" in f["modes"]
+        }
+        fields.update(PX0)
+        fields.update(
+            rounds=rounds, games=128, simulations=simulations, temperature_plies=30,
+            bootstrap=first, fresh_policy=first, follow_candidate=True,
+            threads=32, active=32 // workers, workers_per_tree=workers,
+            inference_batch=16, inference_gpu=0, train_threads=4, amp=True,
+            replay_capacity=200000, replay_rounds=8, warmup_samples=65536, shuffle_rows=8192,
+            epochs=1, batch=256, lr=lr, lr_decay=1.0, final_lr_ratio=end_lr / lr,
+            warmup_steps=20, save_every=250, keep_checkpoints=3,
+            skip_eval=True, auto_promote=False,
+        )
+        stages.append({
+            "id": f"px0-{index}", "name": f"Px0 128×10 · {index} {name} · {simulations} 模拟",
+            "stage": index, "device": "cuda", "starts": "", "fields": fields,
+            "candidate": "scratch" if first else "", "selfplay_eval": "pure",
+        })
+    return stages
+
+
+def play_options(home, data):
+    result = {}
+    for key, modes in (("candidate", ("", "scratch")),
+                       ("selfplay_eval", ("current", "classical", "pure"))):
+        if key not in data:
+            continue
+        value = data[key]
+        if not isinstance(value, str):
+            raise ValueError("无效的自博弈模型选项")
+        if value not in modes:
+            registry.version_dir(home, value)  # Validate the key without pinning a model.
+        result[key] = value
+    return result
+
+
 def manage(home, p):
     kind = p.get("kind")
     if kind not in settings.ALL:
@@ -65,6 +119,10 @@ def manage(home, p):
                         or ["startpos"],
                     },
                 )
+                for key in ("candidate", "selfplay_eval", "stage"):
+                    target.pop(key, None)
+                if kind in settings.PLAY:
+                    target.update(play_options(home, data))
                 target.update(fields=fields, device=device, starts=raw)
         else:
             raise ValueError("未知预设操作")

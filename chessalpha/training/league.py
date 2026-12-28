@@ -2,6 +2,8 @@
 
 import argparse
 import gc
+import math
+import tempfile
 import re
 import time
 from collections import deque
@@ -70,14 +72,28 @@ def create(home, kind, *, source=None, **options):
             cfg["use_teacher"] = True
         if kind in settings.DATA_JOBS:
             baseline = {"policy": None, "nnue": cfg["teacher_key"]}
-    initial = cfg["candidate"] or baseline["policy"]
+    if kind in settings.PLAY:
+        choice = cfg["selfplay_eval"]
+        if choice == "current":
+            choice = baseline["nnue"] or "classical"
+        if choice not in ("pure", "classical"):
+            verify(home, choice, "nnue")
+        cfg["selfplay_eval"] = choice
+    if cfg["candidate"] == "scratch" and kind in settings.PLAY:
+        cfg["bootstrap"] = True
+        initial = None
+    else:
+        initial = cfg["candidate"] or baseline["policy"]
     if initial and kind in settings.TREE:
         info = verify(home, initial, "policy")
         if kind in settings.POLICY and not cfg["fresh_policy"]:
             if info.get("imported"):
                 raise ValueError("外部 ONNX 只能推理，请勾选从头训练新网络或选择可续训的策略模型")
             shape = settings.architecture(info.get("architecture", {}))
-            if any(k in options and options[k] != v for k, v in shape.items()):
+            if any(
+                k in options and options[k] != shape.get(k, settings.FIELDS[k]["default"])
+                for k in settings.MODEL_KEYS
+            ):
                 raise ValueError("初始模型的网络结构不同，请沿用原结构或勾选从头训练新网络")
             cfg.update(shape)
             # Without candidate following, later rounds can switch back to the baseline.
@@ -134,8 +150,17 @@ def create(home, kind, *, source=None, **options):
     return uid
 
 
+def play_selection(cfg, baseline, policy):
+    # The registry snapshot is still needed for atomic promotion. The self-play
+    # evaluator may deliberately differ from the user's active version.
+    choice = cfg.get("selfplay_eval", "current")
+    nnue = baseline["nnue"] if choice == "current" else choice
+    return {"policy": policy, "nnue": None if nnue in ("classical", "pure") else nnue}
+
+
 def generate(home, folder, selection, key, cfg, progress, stop):
     expected = arena.identity(home, selection)
+    pure = cfg.get("selfplay_eval") == "pure"
     active = cfg["active"]
     search = settings.search(cfg)
     search["parallel"].update(
@@ -154,8 +179,26 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             "seed": cfg["seed"],
             "parallel": {"active_games": active, "workers_per_tree": cfg["threads"] // active},
         }
+    initial = None
+    if pure:
+        search["mode"] = "puct"
+        if not selection["policy"]:
+            # Use the very same seeded initialization as fit_policy.train.
+            # Self-play never falls back to static evaluation in this mode.
+            import torch
+            from . import policy
+
+            torch.set_num_threads(cfg["train_threads"])
+            torch.manual_seed(cfg["seed"])
+            net = policy.PolicyValue(home.name, **settings.architecture(cfg))
+            with tempfile.TemporaryDirectory(dir=folder.parent.parent) as tmp:
+                path = Path(tmp) / "initial.onnx"
+                expected["policy"] = policy.export(net, path)["policy_id"]
+                initial = arena.engine(home, selection, cfg["threads"], cfg, initial=path)
+            del net
     progress(
         phase="generate",
+        selfplay_eval=cfg.get("selfplay_eval", "current"),
         policy_id=expected["policy"],
         model_id=expected["nnue"],
         target=cfg["games"],
@@ -163,14 +206,14 @@ def generate(home, folder, selection, key, cfg, progress, stop):
         rows=0,
     )
     with (
-        arena.engine(home, selection, cfg["threads"], cfg) as runtime,
+        (initial or arena.engine(home, selection, cfg["threads"], cfg)) as runtime,
         runtime.selfplay(
             home.name,
             folder,
             request_id=key,
             games=cfg["games"],
             max_plies=cfg["plies"],
-            bootstrap=not selection["policy"],
+            bootstrap=not pure and not selection["policy"],
             simulations=cfg["simulations"],
             **search,
         ) as job,
@@ -326,6 +369,10 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         if selection["policy"]:
             verify(home, selection["policy"], kind)
             initial = version_dir(home, selection["policy"]) / "weights.pt"
+        if cfg["kind"] == "rounds" and cfg["rounds"] > 1 and cfg["final_lr_ratio"] != 1:
+            fraction = (int(folder.name) - 1) / (cfg["rounds"] - 1)
+            low = cfg["final_lr_ratio"]
+            options["lr"] *= low + (1 - low) * (1 + math.cos(math.pi * fraction)) / 2
         net, metrics = fit_policy.train(
             replays,
             home.name,
@@ -341,6 +388,9 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             lr_decay=cfg["lr_decay"],
             policy_weight=cfg["policy_weight"],
             value_weight=cfg["value_weight"],
+            q_ratio=cfg["q_ratio"],
+            moves_weight=cfg["moves_weight"],
+            ema_decay=cfg["ema_decay"],
             progress=progress,
             stop=stop,
         )
@@ -424,7 +474,9 @@ def execute(home, uid):
 
         progress(state="running", phase="init", error=None, rounds=cfg["rounds"])
         baseline = cfg["baseline"]
-        selection = {**baseline, "policy": cfg["candidate"] or baseline["policy"]}
+        scratch = cfg["candidate"] == "scratch"
+        initial = None if scratch else cfg["candidate"] or baseline["policy"]
+        selection = play_selection(cfg, baseline, initial)
         replays = []
         window = ReplayWindow(cfg)
         try:
@@ -496,6 +548,7 @@ def execute(home, uid):
                         eval_skipped=False,
                         promoted=False,
                         steps=0,
+                        q_rows=0,
                         lr=None,
                         warming_up=False,
                         seen=0,
@@ -549,7 +602,8 @@ def execute(home, uid):
                         else:
                             progress(phase="arena")
                             score = arena.evaluate(
-                                home, baseline, key, folder / "arena.json", cfg, progress, stop
+                                home, play_selection(cfg, baseline, baseline["policy"]), key,
+                                folder / "arena.json", cfg, progress, stop
                             )
                             result["arena"] = score
                             if stop():
@@ -568,7 +622,8 @@ def execute(home, uid):
                 if result["promoted"]:
                     baseline = {**baseline, "policy": key}
                 if kind == "rounds":
-                    selection = {**baseline, "policy": key} if cfg["follow_candidate"] else baseline
+                    fallback = None if scratch else baseline["policy"]
+                    selection = play_selection(cfg, baseline, key if cfg["follow_candidate"] else fallback)
             progress(state="done", phase="warmup" if status.get("warming_up") else "complete")
         except (InterruptedError, KeyboardInterrupt):
             progress(state="cancelled")
@@ -603,6 +658,7 @@ def main():
         help="repeat for additional selfplay FENs",
     )
     parser.add_argument("--teacher-key")
+    parser.add_argument("--selfplay-eval", default="current", help="current、classical、pure 或 NNUE 版本编号")
     for k in ("source", "candidate", "replay", "dataset"):
         parser.add_argument("--" + k)
     opts = vars(parser.parse_args())

@@ -6,7 +6,7 @@ namespace ca::pv {
 using Input=std::vector<float>;
 struct Prediction {
     std::vector<float> logits;
-    float value=0;
+    float value=0,draw=-1; // Legacy scalar networks have no draw prediction.
 };
 
 template<class P>

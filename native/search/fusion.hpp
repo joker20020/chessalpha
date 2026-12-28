@@ -43,6 +43,7 @@ struct Config {
     bool on_check=true,on_capture=true,on_threat=true,on_disagreement=true;
     int threads=1,simulations=256,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
         depth=4,top=3,seed=42,tree_mb=128;
+    double cpuct_factor=0,cpuct_base=19652,fpu_reduction=0;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
     bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true;
     Json plan;
@@ -58,7 +59,7 @@ struct Config {
         require(profile=="play" || profile=="selfplay" || profile=="eval","profile");
         c.self=profile=="selfplay";
         c.tactical=j.at("mode")=="hybrid";
-        require(c.tactical || (j.at("mode")=="puct" && !c.self),"mode");
+        require(c.tactical || (j.at("mode")=="puct" && (!c.self || (network && !j.value("bootstrap",false)))),"mode");
         require(j.value("exploration",c.self)==c.self,"exploration");
         c.bootstrap=j.value("bootstrap",false);
         require(c.bootstrap || network,"policy weights missing (enable bootstrap explicitly)");
@@ -91,7 +92,12 @@ struct Config {
             auto part=f.value(slot,Json::object());
             if (std::string_view(slot)=="leaf" && c.tactical)
                 keys(part,"fusion.leaf",{"strategy","nodes","depth","mix","disagreement","on_check","on_capture","on_threat","on_disagreement"});
-            else keys(part,std::string("fusion.")+slot,{"strategy"});
+            else if (std::string_view(slot)=="tree") {
+                keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction"});
+                c.cpuct_factor=param(part,"cpuct_factor",0.,0.,100.);
+                c.cpuct_base=param(part,"cpuct_base",19652.,1.,1.e8);
+                c.fpu_reduction=param(part,"fpu_reduction",0.,0.,2.);
+            } else keys(part,std::string("fusion.")+slot,{"strategy"});
             auto name=part.value("strategy",id);
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
             f[slot]["strategy"]=name;
@@ -145,24 +151,34 @@ struct RootPrior {
 };
 struct Stats {
     int n=0,i=0;
-    double w=0;
+    double w=0,draw_sum=0;
     void release() noexcept { --i; }
-    void commit(double value) noexcept { release(); ++n; w+=value; }
+    void commit(double value,double draw=-1) noexcept {
+        release(); ++n; w+=value;
+        if (draw_sum>=0) draw_sum=draw<0?-1:draw_sum+draw;
+    }
 };
 struct TreePolicy {
     static double q(const Stats& s,double loss,int reserved) {
         return s.n+reserved ? (s.w-loss*reserved)/(s.n+reserved):0.;
     }
     template<class Edges>
-    static auto& select(Edges& edges,const Config& c) {
+    static auto& select(Edges& edges,const Config& c,double parent=0) {
         int total=0;
-        for (const auto& e:edges) total+=e.n+(c.virtual_visits?e.i:0);
-        auto u=c.cpuct*std::sqrt(1.+total);
+        double visited=0;
+        for (const auto& e:edges) {
+            total+=e.n+(c.virtual_visits?e.i:0);
+            if (e.n) visited+=e.prior;
+        }
+        auto factor=c.cpuct;
+        if (c.cpuct_factor) factor+=c.cpuct_factor*std::log1p((total+1.)/c.cpuct_base);
+        auto u=factor*std::sqrt(1.+total);
+        double fpu=c.fpu_reduction?parent-c.fpu_reduction*std::sqrt(visited):0.;
         auto* best=&edges.front();
         double high=-INFINITY;
         for (auto& e:edges) {
             int i=c.virtual_visits?e.i:0;
-            double score=q(e,c.loss,i)+u*e.prior/(1+e.n+i);
+            double score=(e.n+i?q(e,c.loss,i):fpu)+u*e.prior/(1+e.n+i);
             if (score>high) {high=score; best=&e;}
         }
         return *best;

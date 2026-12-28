@@ -64,7 +64,8 @@ class Onnx final:public Backend {
     int channels,height,width,actions;
     size_t cuda_batch;
     // The session belongs to one batch worker. Reuse its host buffers.
-    std::vector<float> input,policy,values;
+    std::vector<float> input,policy,values,draws;
+    bool wdl=false;
     std::string identity;
 
     void check(OrtStatus* status) const {
@@ -111,6 +112,10 @@ public:
         bool valid=tag && format==tag;
         if (tag) alloc->Free(alloc,tag);
         if (!valid) throw nnue::ModelError("wrong policy variant or encoding");
+        tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.value",&tag));
+        wdl=tag && std::string_view(tag)=="wdl";
+        if (tag) alloc->Free(alloc,tag);
         auto probe=run(Batch(2,Input(channels*height*width)));
         for (const auto& row:probe) {
             if (!std::isfinite(row.value) || std::abs(row.value)>1 ||
@@ -132,7 +137,7 @@ public:
         input.resize(n*channels*height*width,0.f);
         policy.resize(n*actions);
         values.resize(n);
-        Owned<OrtValue> x(api.ReleaseValue),pi(api.ReleaseValue),v(api.ReleaseValue);
+        Owned<OrtValue> x(api.ReleaseValue),pi(api.ReleaseValue),v(api.ReleaseValue),d(api.ReleaseValue);
         auto bind=[&](auto& t,auto& floats,std::initializer_list<int64_t> shape){
             check(api.CreateTensorWithDataAsOrtValue(memory.ptr,floats.data(),floats.size()*sizeof(float),
                 shape.begin(),shape.size(),ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&t.ptr));
@@ -141,15 +146,21 @@ public:
         bind(pi,policy,{n,actions});
         bind(v,values,{n,1});
         const char* in[]={"planes"};
-        const char* out[]={"logits","value"};
+        if (wdl) {
+            draws.resize(n);
+            bind(d,draws,{n,1});
+        }
+        const char* out[]={"logits","value","draw"};
         const OrtValue* inputs[]={x.ptr};
-        OrtValue* outputs[]={pi.ptr,v.ptr};
-        check(api.Run(session.ptr,nullptr,in,inputs,1,out,2,outputs));
+        OrtValue* outputs[]={pi.ptr,v.ptr,d.ptr};
+        check(api.Run(session.ptr,nullptr,in,inputs,1,out,wdl?3:2,outputs));
         Predictions result;
         result.reserve(batch.size());
         for (size_t i=0;i<batch.size();++i) {
             auto begin=policy.begin()+i*actions;
-            result.push_back({{begin,begin+actions},values[i]});
+            if (wdl && !(draws[i]>=0 && draws[i]+std::abs(values[i])<=1.00001f))
+                throw nnue::ModelError("invalid WDL probabilities");
+            result.push_back({{begin,begin+actions},values[i],wdl?draws[i]:-1.f});
         }
         return result;
     }

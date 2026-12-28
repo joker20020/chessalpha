@@ -31,6 +31,7 @@ group(
 group("基本参数", TRAIN, ("epochs", "训练遍数", 2, 1, 10000))
 group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
 group("基本参数", POLICY, ("skip_eval", "跳过评测", False))
+group("优化器", ("rounds",), ("final_lr_ratio", "末轮学习率倍率 · 余弦衰减", 1.0, 0.0001, 1.0))
 group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 group(
@@ -75,12 +76,21 @@ group(
     ("policy_channels", "策略头通道数", 8, 1, 32),
     ("value_channels", "价值头通道数", 2, 1, 32),
     ("value_hidden", "价值头隐藏层宽度", 128, 1, 1024),
+    ("se_ratio", "SE 通道压缩比 · 0 关闭", 0, 0, 64),
+    ("compact_policy", "起点与终点注意力策略头", False),
+    ("wdl", "胜和负三分类价值头", False),
+    ("moves_left", "预测剩余半回合数", False),
 )
-MODEL_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "策略网络结构" and "min" in f)
+MODEL_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "策略网络结构" and k != "fresh_policy")
 
 
 def architecture(config):
-    return {k: config.get(k, FIELDS[k]["default"]) for k in MODEL_KEYS}
+    # Omit disabled extensions to preserve the legacy checkpoint signature.
+    return {
+        k: config.get(k, FIELDS[k]["default"])
+        for k in MODEL_KEYS
+        if k not in ("se_ratio", "compact_policy", "wdl", "moves_left") or config.get(k)
+    }
 
 
 group(
@@ -114,6 +124,9 @@ group(
 group(
     "优化器",
     POLICY,
+    ("q_ratio", "搜索价值 Q 占比", 0.0, 0.0, 1.0),
+    ("moves_weight", "剩余步数损失权重", 0.1, 0.0, 100.0),
+    ("ema_decay", "EMA 衰减 · 0 关闭", 0.0, 0.0, 0.999999),
     ("lr_decay", "每遍学习率倍率", 0.96, 0.0001, 1.0),
     ("policy_weight", "策略损失权重", 1.0, 0.0, 100.0),
     ("value_weight", "价值损失权重", 1.0, 0.0, 100.0),
@@ -157,6 +170,9 @@ group(
 group(
     "MCTS 搜索",
     TREE,
+    ("cpuct_factor", "动态探索增量系数 · 0 关闭", 0.0, 0.0, 100.0),
+    ("cpuct_base", "动态探索基数", 19652, 1, 100000000),
+    ("fpu_reduction", "首次访问估值折减 · 0 关闭", 0.0, 0.0, 2.0),
     ("cpuct", "PUCT 探索系数", 1.5, 0.0, 100.0),
     ("tree_mb", "单树内存上限 · MiB", 128, 1, 4096),
     ("virtual_visits", "计入虚访问", True),
@@ -279,7 +295,7 @@ def quick(kind):
 
 def normalize(kind, options):
     cfg = defaults(kind)
-    cfg.update(device="auto", teacher_key=None, candidate=None, replay=None, dataset=None, starts=["startpos"])
+    cfg.update(device="auto", selfplay_eval="current", teacher_key=None, candidate=None, replay=None, dataset=None, starts=["startpos"])
     extra = options.keys() - cfg.keys()
     if extra:
         raise ValueError("未知参数 " + ", ".join(sorted(extra)))
@@ -320,6 +336,9 @@ def normalize(kind, options):
             raise ValueError("生成教师评分需选择一个数据集，自博弈无需输入数据集")
         if cfg["candidate"] is not None:
             raise ValueError("NNUE 模型编号无效")
+    choice = cfg["selfplay_eval"]
+    if not isinstance(choice, str) or not choice or (kind not in PLAY and choice != "current"):
+        raise ValueError("自博弈评估器无效")
     if kind in PLAY:
         if "active" not in options:
             cfg["active"] = min(
@@ -358,7 +377,12 @@ def search(cfg, *, evaluation=False):
     }
     leaf.update(depth=cfg["leaf_depth"], mix=cfg["leaf_mix"], nodes=cfg["leaf_nodes"])
     fusion = {"leaf": leaf}
-    if evaluation and cfg["eval_verify"]:
+    pure = cfg.get("selfplay_eval") == "pure"
+    if pure:
+        fusion = {}
+    if cfg["cpuct_factor"] or cfg["fpu_reduction"]:
+        fusion["tree"] = {k: cfg[k] for k in ("cpuct_factor", "cpuct_base", "fpu_reduction")}
+    if evaluation and cfg["eval_verify"] and not pure:
         fusion["final"] = {
             "strategy": "root_verify",
             "depth": cfg["verify_depth"],
@@ -368,6 +392,7 @@ def search(cfg, *, evaluation=False):
         }
     return {
         **{k: cfg[k] for k in AB_KEYS + ("cpuct", "ab_nodes", "tree_mb", "seed")},
+        **({"ab_nodes": 0} if pure else {}),
         "fusion": fusion,
         "parallel": {"virtual_visits": cfg["virtual_visits"], "virtual_loss": cfg["virtual_loss"]},
     }

@@ -144,7 +144,7 @@ def detail(home, category, key):
     # Only return public controls, never the source file path or worker environment.
     options = {
         k: config[k]
-        for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key")
+        for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key", "selfplay_eval")
         if k in config
     }
     rounds = []
@@ -214,6 +214,7 @@ def job_dependency(home, category, key):
                 and (
                     key == cfg.get("candidate")
                     or key == cfg.get("teacher_key")
+                    or key == cfg.get("selfplay_eval")
                     or key in cfg["baseline"].values()
                     or key.startswith(uid + "-")
                 )

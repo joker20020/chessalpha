@@ -138,6 +138,39 @@ class Management(unittest.TestCase):
         self.assertEqual(len(manage("migrate", data=raw)), 1)
         self.assertEqual(manage()[0]["name"], "长训")
 
+    def test_px0_stage_presets_and_play_selections(self):
+        for variant in ("chess", "xiangqi"):
+            schema = self.call("training.parameters", variant=variant)
+            stages = schema["px0_stages"]
+            self.assertEqual([p["fields"]["simulations"] for p in stages], [128, 192, 256])
+            for i, stage in enumerate(stages):
+                fields = stage["fields"]
+                cfg = settings.normalize("rounds", fields)
+                self.assertEqual(settings.architecture(cfg), settings.architecture(schema["px0"]))
+                self.assertEqual(stage["selfplay_eval"], "pure")
+                self.assertEqual(stage["candidate"], "scratch" if i == 0 else "")
+                self.assertEqual(cfg["fresh_policy"], i == 0)
+                self.assertTrue(cfg["skip_eval"] and cfg["follow_candidate"])
+                self.assertEqual(cfg["active"] * cfg["workers_per_tree"], 32)
+                if i:
+                    prev = stages[i - 1]["fields"]
+                    self.assertAlmostEqual(prev["lr"] * prev["final_lr_ratio"], cfg["lr"])
+
+        def save(data, kind="rounds", **options):
+            return self.call("training.presets", kind=kind, name="自博弈",
+                             op="replace" if options else "add", data=data, **options)
+
+        first = save(stages[0])[0]
+        self.assertEqual((first["candidate"], first["selfplay_eval"]), ("scratch", "pure"))
+        key = "1" * 32 + "-3"
+        other = save({"fields": {}, "selfplay_eval": key, "candidate": ""},
+                     id=first["id"], confirm=True)[0]
+        self.assertEqual(other["selfplay_eval"], key)
+        self.assertEqual(other["candidate"], "")
+        for key in ("candidate", "selfplay_eval"):
+            with self.assertRaises(ValueError):
+                save({"fields": {}, key: "../model"}, kind="generate")
+
     def test_dataset_preview_alias_trash_and_dependency(self):
         source = self.root / "data.jsonl"
         source.write_text('{"variant":"chess","moves":["e2e4","e7e5"],"result":"1-0"}')

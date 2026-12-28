@@ -14,7 +14,7 @@ FIELDS["nodes"] = {
     "group": "Alpha-Beta 搜索", "modes": ("ab",), "label": "每步节点上限 · 0 不限",
     "default": 0, "min": 0, "max": 2_000_000_000, "integer": True,
 }
-include(("cpuct", "tree_mb", "virtual_loss", "virtual_visits"), "hybrid", "puct")
+include(("cpuct", "cpuct_factor", "cpuct_base", "fpu_reduction", "tree_mb", "virtual_loss", "virtual_visits"), "hybrid", "puct")
 include(("ab_nodes", "leaf_depth", "leaf_nodes", "leaf_mix", "on_check", "on_capture",
          "on_threat", "on_disagreement", "disagreement"), "hybrid")
 FIELDS["root_verify"] = {
@@ -73,6 +73,8 @@ def options(config, has_policy):
     opts["simulations"] = config.get("simulations", 256)
     if mode == "puct":
         opts.update(cpuct=values["cpuct"], tree_mb=values["tree_mb"])
+        if values["cpuct_factor"] or values["fpu_reduction"]:
+            opts["fusion"] = {"tree": {k: values[k] for k in ("cpuct_factor", "cpuct_base", "fpu_reduction")}}
         opts["parallel"] = {k: values[k] for k in ("virtual_loss", "virtual_visits")}
     else:
         verify = values["root_verify"] and values["ab_nodes"] > 0

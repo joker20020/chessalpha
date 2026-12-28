@@ -291,6 +291,7 @@ int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t
                 data["policy_id"]=service->id();
                 data["logits"]=d.result.logits;
                 data["value"]=d.result.value;
+                if (d.result.draw>=0) data["draw"]=d.result.draw;
                 Json priors=Json::object();
                 if (!ids.empty()) {
                     auto prob=ca::pv::softmax(d.result.logits,ids);
