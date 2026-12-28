@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,10 +20,9 @@ inline std::filesystem::path utf8_path(const std::string& path) {
     return std::filesystem::path(std::u8string(path.begin(),path.end()));
 }
 static_assert(sizeof(float)==4 && std::endian::native==std::endian::little);
-constexpr unsigned Width=256, Hidden=32, Encoding=1;
+constexpr unsigned MaxWidth=1024, MaxHidden=256, Encoding=1;
 using Indices=std::array<std::array<int32_t,32>,2>;
-using Sum=std::array<float,Width>;
-using Accumulator=std::array<Sum,2>;
+
 
 inline uint32_t crc32(const void* data,size_t size,uint32_t previous=0) {
     static constexpr auto lookup=[] {
@@ -91,16 +91,17 @@ struct ModelError: std::runtime_error { using std::runtime_error::runtime_error;
 
 class Network {
     std::vector<float> weights;
+    unsigned width,hidden,second;
     size_t bias;
     std::string identity;
 
-    void add(Sum& acc,int index,float sign) const {
-        const float* w=weights.data()+index*Width;
-        for (unsigned i=0;i<Width;++i) acc[i]+=sign*w[i];
+    void add(float* acc,int index,float sign) const {
+        const float* w=weights.data()+index*width;
+        for (unsigned i=0;i<width;++i) acc[i]+=sign*w[i];
     }
     template<class P>
-    void refresh(const P& p,int b,Sum& acc) const {
-        std::copy_n(weights.data()+bias,Width,acc.begin());
+    void refresh(const P& p,int b,float* acc) const {
+        std::copy_n(weights.data()+bias,width,acc);
         int group=bucket<P>(p.state().king[b],b);
         for (int i=0;i<P::S;++i)
             if (char c=p.piece(i)) add(acc,feature<P>(group,b,i,c),1);
@@ -110,46 +111,58 @@ public:
         if (path.find('\0')!=std::string::npos) throw ModelError("invalid model path");
         std::ifstream file(utf8_path(path),std::ios::binary);
         char magic[8];
-        std::array<uint32_t,12> h{};
+        // v2 appends the optional second hidden width just before the CRC.
+        std::array<uint32_t,13> h{};
         if (!file.read(magic,8) || std::memcmp(magic,"CA-NNUE\0",8) ||
-            !file.read(reinterpret_cast<char*>(h.data()),sizeof h))
+            !file.read(reinterpret_cast<char*>(h.data()),12*sizeof(uint32_t)))
             throw ModelError("missing or invalid CA-NNUE header");
+        const bool legacy=h[0]==1;
+        if (!legacy && (h[0]!=2 || !file.read(reinterpret_cast<char*>(&h[12]),sizeof(uint32_t))))
+            throw ModelError("unsupported or truncated CA-NNUE header");
         const unsigned count=xq ? 11340 : 12288;
-        bias=count*Width;
-        const size_t n=bias+Width+2*Width*Hidden+Hidden+Hidden+1;
-        if (h[0]!=1 || h[1]!=0x01020304 || h[2]!=(xq?2u:1u) || h[3]!=Encoding ||
-            h[4]!=count || h[5]!=Width || h[6]!=Hidden || h[7]!=1 || h[8]!=1 ||
-            h[9]!=100 || h[10]!=n*sizeof(float))
+        width=h[5];
+        hidden=h[6];
+        second=legacy?0:h[11];
+        if (h[1]!=0x01020304 || h[2]!=(xq?2u:1u) || h[3]!=Encoding ||
+            h[4]!=count || h[7]!=1 || h[8]!=1 || h[9]!=100 ||
+            (legacy && (width!=256 || hidden!=32)) ||
+            !width || width>MaxWidth || !hidden || hidden>MaxHidden || second>MaxHidden)
             throw ModelError("model variant, format, dimensions or feature version mismatch");
+        bias=count*width;
+        const size_t n=bias+width+(2*width+1)*hidden+(hidden+1)*second+(second?second:hidden)+1;
+        if (h[10]!=n*sizeof(float)) throw ModelError("CA-NNUE payload length mismatch");
+        const unsigned crc=legacy?11:12;
         weights.resize(n);
         if (!file.read(reinterpret_cast<char*>(weights.data()),h[10]) || file.peek()!=EOF ||
-            crc32(weights.data(),h[10],crc32(h.data(),44))!=h[11])
+            crc32(weights.data(),h[10],crc32(h.data(),crc*sizeof(uint32_t)))!=h[crc])
             throw ModelError("CA-NNUE size or checksum mismatch");
         for (float v:weights) if (!std::isfinite(v) || std::abs(v)>20000)
             throw ModelError("invalid CA-NNUE weight");
-        identity=std::string(xq?"xiangqi":"chess")+"-v1-"+std::to_string(h[11]);
+        identity=std::string(xq?"xiangqi":"chess")+"-v"+std::to_string(h[0])+"-"+std::to_string(h[crc]);
     }
+    unsigned stride() const { return 2*width; }
+    std::array<unsigned,3> dimensions() const { return {width,hidden,second}; }
     const std::string& id() const { return identity; }
 
     template<class P>
-    Accumulator full(const P& p) const {
-        Accumulator acc;
-        for (int b=0;b<2;++b) refresh(p,b,acc[b]);
+    std::vector<float> full(const P& p) const {
+        std::vector<float> acc(stride());
+        for (int b=0;b<2;++b) refresh(p,b,acc.data()+b*width);
         return acc;
     }
 
     // Child board already holds the final squares. The undo record supplies
     // removed pieces and the old king buckets, including all special moves.
     template<class P,class Undo>
-    void update(Accumulator& acc,const P& p,const Undo& undo) const {
+    void update(std::span<float> acc,const P& p,const Undo& undo) const {
         auto m=undo.move;
         for (int b=0;b<2;++b) {
             int group=bucket<P>(p.state().king[b],b);
             if (group!=bucket<P>(undo.before.king[b],b)) {
-                refresh(p,b,acc[b]);
+                refresh(p,b,acc.data()+b*width);
                 continue;
             }
-            auto apply=[&](int i,char c,float sign){add(acc[b],feature<P>(group,b,i,c),sign);};
+            auto apply=[&](int i,char c,float sign){add(acc.data()+b*width,feature<P>(group,b,i,c),sign);};
             apply(m.from,undo.piece,-1);
             if (undo.captured)
                 apply(m.en_passant ? m.from/P::W*P::W+m.to%P::W : m.to,undo.captured,-1);
@@ -162,20 +175,29 @@ public:
         }
     }
 
-    float score(const Accumulator& acc,bool black) const {
-        std::array<float,Width*2> input;
+    float score(std::span<const float> acc,bool black) const {
+        std::array<float,MaxWidth*2> input;
         for (int side=0;side<2;++side)
-            for (unsigned i=0;i<Width;++i)
-                input[side*Width+i]=std::clamp(acc[side^black][i],0.f,1.f);
-        const float* matrix=weights.data()+bias+Width;
-        const float* hidden_bias=matrix+input.size()*Hidden;
-        const float* output=hidden_bias+Hidden;
-        float result=output[Hidden];
-        for (unsigned j=0;j<Hidden;++j) {
-            float value=hidden_bias[j];
-            for (unsigned i=0;i<input.size();++i) value+=input[i]*matrix[j*input.size()+i];
-            result+=output[j]*std::clamp(value,0.f,1.f);
-        }
+            for (unsigned i=0;i<width;++i)
+                input[side*width+i]=std::clamp(acc[(side^black)*width+i],0.f,1.f);
+        const float* matrix=weights.data()+bias+width;
+        auto layer=[&](const float* in,unsigned cols,float* out,unsigned rows) {
+            const float* offsets=matrix+cols*rows;
+            for (unsigned j=0;j<rows;++j) {
+                float value=offsets[j];
+                for (unsigned i=0;i<cols;++i) value+=in[i]*matrix[j*cols+i];
+                out[j]=std::clamp(value,0.f,1.f);
+            }
+            matrix=offsets+rows;
+        };
+        std::array<float,MaxHidden> first;
+        layer(input.data(),stride(),first.data(),hidden);
+        // The concatenated input is no longer needed after the first layer.
+        if (second) layer(first.data(),hidden,input.data(),second);
+        const float* last=second?input.data():first.data();
+        unsigned size=second?second:hidden;
+        float result=matrix[size];
+        for (unsigned j=0;j<size;++j) result+=matrix[j]*last[j];
         return result;
     }
 };

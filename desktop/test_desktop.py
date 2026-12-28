@@ -375,6 +375,14 @@ def exercise(t):
         assert not state()["versions"]["chess"]["policy"]
         click("#task-nnue")
         # Send a real File through the webview's file input and the chunked IPC bridge.
+        wait("document.querySelector('#nnue-summary')?.textContent.includes('512 → 32 → 1')")
+        click("#edit-nnue")
+        wait("!!document.querySelector('details.advanced[open] #param-nnue_width')")
+        fill("#param-nnue_width", "128")
+        fill("#param-nnue_hidden", "48")
+        fill("#param-nnue_hidden2", "16")
+        wait("document.querySelector('#nnue-summary')?.textContent.includes('256 → 48 → 16 → 1')")
+        click("#advanced")
         click("#add-dataset")
         wait("document.querySelector('#import-limit')?.value==='0'")
         pgn = '[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n'
@@ -419,6 +427,7 @@ def exercise(t):
             )
         click(".use-model")
         wait("document.querySelectorAll('.version span').length===2")
+        wait("document.querySelector('.version[data-kind=nnue]')?.textContent.includes('256 → 48 → 16 → 1')")
         click(".version[data-kind=nnue] .export-model")
         wait("document.querySelector('.export-path')?.textContent.includes('.nnue')")
         copies = Path(os.environ["CHESSALPHA_DATA"]) / "exports/chess"

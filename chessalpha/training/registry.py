@@ -88,9 +88,8 @@ def import_model(home, source):
         paths = {home.name: file}
         options = {"policies": paths} if kind == "policy" else {"models": paths}
         with Runtime(**options) as runtime, runtime.game(home.name) as game:
-            identity = (
-                game.policy()["policy_id"] if kind == "policy" else game.evaluate()["model_id"]
-            )
+            result = game.policy() if kind == "policy" else game.evaluate()
+            identity = result["policy_id" if kind == "policy" else "model_id"]
         info = {
             "key": key,
             "variant": home.name,
@@ -102,6 +101,8 @@ def import_model(home, source):
             "metrics": {},
             "sha256": {file.name: digest(file)},
         }
+        if kind == "nnue":
+            info["architecture"] = result["architecture"]
         write(Path(tmp) / "version.json", info)
         Path(tmp).rename(folder)
     return key

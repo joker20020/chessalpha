@@ -156,6 +156,18 @@ const schema = ref<Schema>()
 const forms = ref<Record<string, Form>>({})
 const formKey = computed(() => variant.value + "/" + kind.value)
 const fields = computed(() => forms.value[formKey.value] ?? {})
+function nnueShape(shape: Form) {
+  const w = Number(shape.nnue_width), h = Number(shape.nnue_hidden), h2 = Number(shape.nnue_hidden2)
+  if (!w || !h || shape.nnue_hidden2 === "") return "请补全网络参数"
+  return [2 * w, h, ...(h2 ? [h2] : []), 1].join(" → ")
+}
+const nnueSize = computed(() => {
+  const f = fields.value
+  const w = Number(f.nnue_width), h = Number(f.nnue_hidden), h2 = Number(f.nnue_hidden2)
+  const features = variant.value === "chess" ? 12288 : 11340
+  const count = (features + 1) * w + (2 * w + 1) * h + (h + 1) * h2 + (h2 || h) + 1
+  return (count * 4 / 1048576).toFixed(1)
+})
 const initialPolicy = computed(() =>
   info.value?.versions.find((m) => m.key === (candidate.value || info.value?.selected.policy)),
 )
@@ -166,6 +178,8 @@ const network = computed(() =>
 const updates = computed(() => (trainsPolicy.value ? Number(fields.value.updates_per_round) : 0))
 const starts = ref<Record<string, string>>({})
 const notes: Record<string, string> = {
+  "NNUE 网络结构":
+    "双方视角拼接后送入第一隐藏层。加宽网络会增加每次局面评估的计算量。第二隐藏层填 0 可保留单层结构。自定义结构需用支持 CA-NNUE v2 的桌面端。",
   策略网络结构:
     "续训自动沿用原网络结构。勾选从头训练后可修改结构，初始模型仍可生成棋谱，后续轮次可继续使用新候选。",
   更新与回放:
@@ -198,6 +212,17 @@ function switchHistory(v: Variant) {
   change()
 }
 const advanced = ref<HTMLDetailsElement>()
+function editNNUE() {
+  if (!advanced.value) return
+  advanced.value.open = true
+  const input = advanced.value.querySelector<HTMLInputElement>("#param-nnue_width")
+  const section = input?.closest("details")
+  if (section) {
+    section.open = true
+    section.scrollIntoView({ block: "center" })
+    input?.focus({ preventScroll: true })
+  }
+}
 function applyPreset(data: { fields: Form; device: string; starts?: string }) {
   forms.value[formKey.value] = { ...schema.value!.defaults[kind.value], ...data.fields }
   device.value = data.device
@@ -712,6 +737,13 @@ onUnmounted(() => {
           <SlidersHorizontal />高级设置与预设
         </button>
       </div>
+      <div v-if="kind === 'nnue' && schema" class="row nnue-preview">
+        <div>
+          <strong id="nnue-summary">NNUE · {{ nnueShape(fields) }}</strong>
+          <small v-if="!problem">双视角各 {{ fields.nnue_width }} 维 · 权重约 {{ nnueSize }} MiB</small>
+        </div>
+        <button id="edit-nnue" @click="editNNUE"><SlidersHorizontal />修改结构</button>
+      </div>
       <details ref="advanced" class="advanced">
         <summary>更多参数</summary>
         <small v-if="trainsPolicy && network && !(inherit && initialPolicy?.imported)" id="network-summary">
@@ -747,7 +779,7 @@ onUnmounted(() => {
           v-for="(group, name) in groups"
           :key="name"
           class="section"
-          :open="name === '更新与回放'"
+          :open="name === '更新与回放' || name === 'NNUE 网络结构'"
         >
           <summary>
             {{ name }} <small>{{ Object.keys(group).length }} 项</small>
@@ -933,7 +965,10 @@ onUnmounted(() => {
         >　{{ new Date(m.created * 1000).toLocaleString()
         }}<small>{{ m.name || m.id }}
           <template v-if="m.imported"> · 外部模型 · 仅推理</template>
-          <template v-if="m.architecture">
+          <template v-if="m.kind === 'nnue'">
+            · {{ m.architecture ? nnueShape(m.architecture) : "512 → 32 → 1" }}
+          </template>
+          <template v-else-if="m.architecture">
             · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块
           </template>
           <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
@@ -1033,6 +1068,14 @@ h4 b {
   font-size: 13px;
   color: var(--green);
 }
+.nnue-preview {
+  background: #eff6f1;
+  padding: 10px 14px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.nnue-preview small { display: block; margin-top: 3px; }
 .source-panel,
 .import-panel {
   display: grid;

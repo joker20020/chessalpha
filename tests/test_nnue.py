@@ -183,6 +183,48 @@ class TestNNUE(Files):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_custom_architecture_roundtrip(self):
+        for variant, width, hidden, second in (("chess", 73, 21, 0), ("xiangqi", 384, 48, 16)):
+            shape = dict(nnue_width=width, nnue_hidden=hidden, nnue_hidden2=second)
+            prepare(ROOT / "examples" / (variant + ".jsonl"), self.shard, variant, depth=1)
+            model, _ = train(self.shard, variant, self.ckpt, architecture=shape, epochs=1, device="cpu")
+            self.assertEqual(model.hidden.in_features, 2 * width)
+            self.assertEqual(model.hidden.out_features, hidden)
+            self.assertEqual(model.output.in_features, second or hidden)
+            with self.assertRaisesRegex(ValueError, "architecture"):
+                train(self.shard, variant, self.ckpt, epochs=2, resume=True,
+                      architecture={"nnue_width": 32}, device="cpu")
+            resumed, _ = train(self.shard, variant, self.ckpt, epochs=2, resume=True, device="cpu")
+            self.assertEqual(resumed.architecture, shape)
+            check = export_checkpoint(self.ckpt, self.weights)
+            self.assertIn("-v2-", check["model_id"])
+            self.assertLess(verify(resumed, self.weights)["max_error"], 0.1)
+            with Runtime(threads=2, models={variant: self.weights}) as r, r.game(variant) as g:
+                self.assertEqual(g.evaluate()["architecture"], shape)
+                with g.search(depth=1, threads=2, quiescence=False) as job:
+                    job.wait()
+                    self.assertIn(job.poll()["bestmove"], g.snapshot()["legal_moves"])
+            for offset, value in ((28, 0), (28, 1025), (32, 257), (52, 0xffffffff)):
+                bad = bytearray(self.weights.read_bytes())
+                struct.pack_into("<I", bad, offset, value)
+                struct.pack_into("<I", bad, 56, zlib.crc32(bad[60:], zlib.crc32(bad[8:56])))
+                other = self.root / "bad.nnue"
+                other.write_bytes(bad)
+                with self.assertRaises(ModelError):
+                    Runtime(models={variant: other})
+
+    def test_legacy_checkpoint_and_architecture_limits(self):
+        for bad in ({"nnue_width": 0}, {"nnue_hidden": True}, {"nnue_hidden2": 257}, {"lr": 1}):
+            with self.assertRaises(ValueError):
+                NNUE("chess", **bad)
+        self.make([{"moves": []}], depth=1)
+        train(self.shard, "chess", self.ckpt, epochs=1, device="cpu")
+        state = torch.load(self.ckpt, weights_only=True)
+        del state["config"]["architecture"]
+        torch.save(state, self.ckpt)
+        self.assertIn("-v1-", export_checkpoint(self.ckpt, self.weights)["model_id"])
+        train(self.shard, "chess", self.ckpt, epochs=2, resume=True, device="cpu")
+
     def test_overfit_and_incremental(self):
         for variant in ("chess", "xiangqi"):
             with self.subTest(variant=variant):
@@ -323,8 +365,10 @@ class TestNNUE(Files):
             self.skipTest("CUDA unavailable")
         for v in ("chess", "xiangqi"):
             prepare(ROOT / "examples" / (v + ".jsonl"), self.shard, v, depth=1)
-            train(self.shard, v, self.ckpt, epochs=1, device="cuda")
+            shape = {"nnue_width": 512, "nnue_hidden": 64, "nnue_hidden2": 32}
+            train(self.shard, v, self.ckpt, epochs=1, device="cuda", architecture=shape)
             model, m = train(self.shard, v, self.ckpt, epochs=2, resume=True, device="cuda")
+            self.assertEqual(model.architecture, shape)
             self.assertTrue(model.bias.is_cuda)
             self.assertEqual(m["steps"], 2)
             self.assertLess(export(model, self.weights)["max_error"], 0.1)

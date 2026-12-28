@@ -140,9 +140,11 @@ class Parameters(unittest.TestCase):
     def test_nnue_controls(self):
         import torch
 
+        shape = dict(nnue_width=128, nnue_hidden=48, nnue_hidden2=16)
         uid = league.create(
             self.home,
             "nnue",
+            **shape,
             seed=127,
             depth=1,
             valid=0.0,
@@ -162,6 +164,7 @@ class Parameters(unittest.TestCase):
             epochs=1,
         )
         status = league.execute(self.home, uid)
+        self.assertEqual(registry.catalog(self.home)["versions"][0]["architecture"], shape)
         folder = league.job_dir(self.home, uid) / "1"
         with (folder / "samples.bin").open("rb") as f:
             size = struct.unpack("<8sII", f.read(16))[1]

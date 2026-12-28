@@ -79,7 +79,7 @@ npm.cmd --prefix desktop run dev
 在「训练与模型」中选好棋种，点「选用模型 → 导入模型」。选择可信的单文件 `.onnx` 或 `.nnue`（最大 512 MiB）。引擎会检查棋种并在开局局面试运行，验证通过后保存独立副本。点「选用」并新开一局即可使用。要切换到旧版本，直接在对应版本旁点「选用」。导入不会改动当前对局。
 
 - **外部策略模型**可使用任意内部网络结构，须符合 [v1 局面与动作编码](docs/m4-validation.md#网络与部署)。输入和输出均为动态批次的 float32 张量。输入名为 `planes`，输出为未做 softmax 的 `logits` 和范围为 [-1, 1] 的行棋方 `value`。ONNX 自定义元数据必须包含下表的 `chessalpha` 值。使用 PyTorch 时，可让模型设置 `variant` 属性并返回 `(logits, value)`，再调用 `chessalpha.training.policy.export(model, path)` 写入元数据并校验。
-- **外部 NNUE** 须使用项目的 CA-NNUE v1 格式，双视角各 256 维，合并后为 512 → 32 → 1。可用于对弈或教师标注。
+- **外部 NNUE** 支持项目的 CA-NNUE v1 和 v2 格式，可用于对弈或教师标注。默认结构继续导出 v1。使用自定义宽度或第二隐藏层时导出 v2，目标桌面端也需支持 v2。
 
 | 棋种 | planes | logits | value | chessalpha |
 |---|---|---|---|---|
@@ -95,6 +95,8 @@ uv run --locked --group cuda python -m chessalpha.training.league --variant xian
 ```
 
 ### 训练和使用 NNUE
+
+打开「训练与模型 → 局面评估 → 修改结构」。两种棋均可调整每视角累加器宽度和一至两层隐藏层，界面同步显示拼接后的结构及权重体积。默认每视角 256 维，拼接后为 512 → 32 → 1。详见[自定义 NNUE 结构](docs/training-parameters.md#自定义-nnue-结构)。
 
 根目录 `.venv` 用于编译、标注和训练，`desktop/src-serpens/.venv` 仅运行桌面端。两个环境都由 uv 管理。以下示例使用 CPU，若需 NVIDIA CUDA 12.6 版 PyTorch，将命令中的 `--group train` 统一替换为 `--group cuda`，设备选择 `--device cuda` 或 `auto`。两个组互斥。执行普通 `uv sync` 会移除未选中的训练依赖。
 

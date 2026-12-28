@@ -241,6 +241,8 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
                 data["score"]=p.neural_score();
                 data["full"]=p.neural_score(true);
                 data["acc_error"]=p.acc_error();
+                auto [width,hidden,second]=p.network_dimensions();
+                data["architecture"]={{"nnue_width",width},{"nnue_hidden",hidden},{"nnue_hidden2",second}};
             }
             write_json(data,dst,size,needed);
         },g->board);

@@ -34,6 +34,20 @@ group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候�
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 
 group(
+    "NNUE 网络结构",
+    ("nnue",),
+    ("nnue_width", "每视角累加器宽度", 256, 1, 1024),
+    ("nnue_hidden", "第一隐藏层宽度", 32, 1, 256),
+    ("nnue_hidden2", "第二隐藏层宽度 · 0 关闭", 0, 0, 256),
+)
+NNUE_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "NNUE 网络结构")
+
+
+def nnue_architecture(config):
+    return {k: config.get(k, FIELDS[k]["default"]) for k in NNUE_KEYS}
+
+
+group(
     "策略网络结构",
     POLICY,
     ("fresh_policy", "不继承初始权重，从头训练新网络", False),

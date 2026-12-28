@@ -1,4 +1,4 @@
-"""PyTorch NNUE with native sparse inputs and checked CA-NNUE v1 export."""
+"""PyTorch NNUE with native sparse inputs and checked CA-NNUE v1/v2 export."""
 
 import hashlib
 import math
@@ -12,6 +12,7 @@ from torch import nn
 
 from ..bindings import Runtime
 from . import optimizer as controls
+from . import settings
 from .data import atomic_output
 
 FEATURES = {"chess": 12288, "xiangqi": 11340}
@@ -30,19 +31,28 @@ SPECIAL = {
 
 
 class NNUE(nn.Module):
-    def __init__(self, variant):
+    def __init__(self, variant, **architecture):
         super().__init__()
         self.variant = variant
-        self.embedding = nn.Embedding(FEATURES[variant], 256)
+        if architecture.keys() - set(settings.NNUE_KEYS):
+            raise ValueError("unknown NNUE architecture parameter")
+        self.architecture = settings.nnue_architecture(settings.normalize("nnue", architecture))
+        width = self.architecture["nnue_width"]
+        hidden = self.architecture["nnue_hidden"]
+        second = self.architecture["nnue_hidden2"]
+        self.embedding = nn.Embedding(FEATURES[variant], width)
         nn.init.normal_(self.embedding.weight, std=0.02)
-        self.bias = nn.Parameter(torch.full((256,), 0.15))
-        self.hidden = nn.Linear(512, 32)
-        self.output = nn.Linear(32, 1)
+        self.bias = nn.Parameter(torch.full((width,), 0.15))
+        self.hidden = nn.Linear(2 * width, hidden)
+        self.hidden2 = nn.Linear(hidden, second) if second else None
+        self.output = nn.Linear(second or hidden, 1)
 
     def forward(self, indices):
         active = (indices >= 0).unsqueeze(-1)
         sums = (self.embedding(indices.clamp_min(0)) * active).sum(dim=2) + self.bias
         x = self.hidden(sums.clamp(0, 1).flatten(1)).clamp(0, 1)
+        if self.hidden2 is not None:
+            x = self.hidden2(x).clamp(0, 1)
         return self.output(x).squeeze(1) * SCALE[self.variant]
 
 
@@ -93,24 +103,28 @@ def export(model, path):
         model.bias,
         model.hidden.weight,
         model.hidden.bias,
+        *((model.hidden2.weight, model.hidden2.bias) if model.hidden2 is not None else ()),
         model.output.weight * scale,
         model.output.bias * scale,
     )
     payload = b"".join(t.cpu().numpy().astype("<f4", copy=False).tobytes() for t in tensors)
+    legacy = model.architecture == settings.nnue_architecture({})
     header = struct.pack(
         "<11I",
-        1,
+        1 if legacy else 2,
         0x01020304,
         1 if variant == "chess" else 2,
         1,
         FEATURES[variant],
-        256,
-        32,
+        model.embedding.embedding_dim,
+        model.hidden.out_features,
         1,
         1,
         100,
         len(payload),
     )
+    if not legacy:
+        header += struct.pack("<I", model.architecture["nnue_hidden2"])
     checksum = zlib.crc32(payload, zlib.crc32(header))
     with atomic_output(path) as tmp:
         tmp.write_bytes(b"CA-NNUE\0" + header + struct.pack("<I", checksum) + payload)
@@ -121,6 +135,7 @@ def read_checkpoint(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state["schema"] != 1 or state["encoding"] != 1:
         raise ValueError("incompatible checkpoint")
+    state["config"].setdefault("architecture", settings.nnue_architecture({}))
     return state
 
 
@@ -128,7 +143,7 @@ def export_checkpoint(checkpoint, output):
     if Path(checkpoint).resolve() == Path(output).resolve():
         raise ValueError("weights would overwrite checkpoint")
     state = read_checkpoint(checkpoint)
-    model = NNUE(state["config"]["variant"])
+    model = NNUE(state["config"]["variant"], **state["config"]["architecture"])
     model.load_state_dict(state["model"])
     return export(model, output)
 
@@ -145,6 +160,7 @@ def train(
     seed=42,
     beta=0.7,
     resume=False,
+    architecture=None,
     save_every=0,
     save_epochs=1,
     keep_checkpoints=1,
@@ -189,14 +205,20 @@ def train(
         "beta": beta,
         "lr": lr,
     }
-    model = NNUE(variant).to(device)
+    if resume:
+        state = read_checkpoint(checkpoint)
+        saved = state["config"]["architecture"]
+        if architecture is not None and any(saved.get(k) != v for k, v in architecture.items()):
+            raise ValueError("NNUE architecture differs from checkpoint")
+        architecture = saved
+    model = NNUE(variant, **(architecture or {})).to(device)
+    config["architecture"] = model.architecture
     optimizer = controls.adam(model, config)
     completed = steps = seen = 0
     total = 0.0
     cursor = None
     metrics = {}
     if resume:
-        state = read_checkpoint(checkpoint)
         if not controls.compatible(
             state["config"], config, controls.options(0, 0.01, 0.0, 0.9, 0.999, 1e-8)
         ):

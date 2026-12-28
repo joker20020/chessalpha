@@ -57,7 +57,8 @@ class CustomModels(unittest.TestCase):
         from chessalpha.training import nnue
 
         model = self.root / "original.nnue"
-        identity = nnue.export(nnue.NNUE("xiangqi"), model)["model_id"]
+        shape = dict(nnue_width=96, nnue_hidden=24, nnue_hidden2=12)
+        identity = nnue.export(nnue.NNUE("xiangqi", **shape), model)["model_id"]
         key = self.upload(model.name, model.read_bytes())
         self.studio.trainer.installed = True
         with patch.object(league, "ROOT", self.root):
@@ -69,6 +70,7 @@ class CustomModels(unittest.TestCase):
             self.assertEqual(self.call("export", key=key), result)
             self.assertFalse((self.root / "ignored").exists())
             new = self.upload(output.name, output.read_bytes())
+            self.assertEqual(registry.verify(self.home, new, "nnue")["architecture"], shape)
             self.assertEqual(self.call("status")["selected"], registry.EMPTY)
             self.call("select", key=new)
             self.studio.dispatch("new", {"version": self.studio.version, "variant": "xiangqi"})

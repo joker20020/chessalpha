@@ -76,22 +76,23 @@ public:
         load(fen == "startpos" ? start : fen);
         if (model) {
             nnue::indices(*this); // Also checks the v1 piece limit.
-            accumulators.push_back(model->full(*this));
+            accumulators=model->full(*this);
         }
     }
     std::string model_id() const { return model ? model->id() : "classical-v1"; }
     bool has_network() const { return bool(model); }
+    auto network_dimensions() const { return model->dimensions(); }
     float neural_score(bool refresh=false) const {
         if (!model) throw std::logic_error("no NNUE for this variant");
         if (refresh) return model->score(model->full(*this),st.black);
-        return model->score(accumulators.back(),st.black);
+        return model->score(current_accumulator(),st.black);
     }
     float acc_error() const {
         auto expected=model->full(*this);
         float error=0;
-        for (int b=0;b<2;++b)
-            for (unsigned i=0;i<nnue::Width;++i)
-                error=std::max(error,std::abs(expected[b][i]-accumulators.back()[b][i]));
+        auto actual=current_accumulator();
+        for (size_t i=0;i<expected.size();++i)
+            error=std::max(error,std::abs(expected[i]-actual[i]));
         return error;
     }
     // Search needs all repetition history but never undoes pre-root moves.
@@ -101,7 +102,10 @@ public:
         child.st=st;
         child.history=history;
         child.model=model;
-        if (model) child.accumulators.push_back(accumulators.back());
+        if (model) {
+            auto top=current_accumulator();
+            child.accumulators.assign(top.begin(),top.end());
+        }
         return child;
     }
     bool operator==(const Position&) const = default;
@@ -158,7 +162,11 @@ private:
     State st;
     std::vector<Undo> history;
     nnue::Model model;
-    std::vector<nnue::Accumulator> accumulators;
+    // One flat stack retains capacity across unmake/make, including variable-width models.
+    std::vector<float> accumulators;
+    std::span<const float> current_accumulator() const {
+        return std::span(accumulators).last(model->stride());
+    }
 
     static bool inside(int x, int y) { return unsigned(x)<W && unsigned(y)<H; }
     static bool palace(int x, int y, bool b) {
@@ -206,7 +214,11 @@ void Position<X>::make(Move m) {
     char pc = board[m.from], taken = board[cap];
     history.push_back({st,m,pc,taken});
     if (model) {
-        try { accumulators.push_back(accumulators.back()); }
+        try {
+            const size_t offset=accumulators.size(), n=model->stride();
+            accumulators.resize(offset+n);
+            std::copy_n(accumulators.data()+offset-n,n,accumulators.data()+offset);
+        }
         catch (...) { history.pop_back(); throw; }
     }
     st.key ^= metadata();
@@ -227,16 +239,16 @@ void Position<X>::make(Move m) {
     st.full += st.black;
     st.black = !st.black;
     st.check = attacked(st.king[st.black],st.black);
-    if (model) model->update(accumulators.back(),*this,history.back());
+    if (model) model->update(std::span(accumulators).last(model->stride()),*this,history.back());
     st.key ^= metadata();
     assert(st.key == recompute());
 }
 
 template<bool X>
 void Position<X>::unmake() {
-    if (history.empty() || (model && accumulators.size()<=1))
+    if (history.empty() || (model && accumulators.size()<=model->stride()))
         throw std::logic_error("no move to undo");
-    if (model) accumulators.pop_back();
+    if (model) accumulators.resize(accumulators.size()-model->stride());
     auto [previous,m,pc,taken] = history.back();
     history.pop_back();
     st = previous;

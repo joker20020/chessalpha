@@ -253,6 +253,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             checkpoint,
             **options,
             resume=checkpoint.exists(),
+            architecture=settings.nnue_architecture(cfg),
             beta=cfg["beta"],
             progress=lambda m: progress(**m, loss=m["train_loss"]),
             stop=stop,
@@ -307,8 +308,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         "dataset": cfg.get("dataset"),
         "sha256": {file: digest(out / file) for file in FILES[kind]},
     }
-    if kind == "policy":
-        info["architecture"] = net.architecture
+    info["architecture"] = net.architecture
     write(out / "version.json", info)
     return info
 
