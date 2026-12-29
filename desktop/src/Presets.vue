@@ -27,9 +27,7 @@ const items = ref<Preset[]>([]),
   error = ref(""),
   busy = ref(false),
   confirm = ref("")
-const builtins = computed(() => (props.stages ?? []).filter(
-  stage => !items.value.some(item => item.name === stage.name),
-))
+const builtins = computed(() => props.stages ?? [])
 const personal = computed(() => items.value.find(i => i.id === selected.value))
 const current = computed(() => personal.value ?? builtins.value.find(i => i.id === selected.value))
 async function update(op: string, data = props.data) {
@@ -70,10 +68,13 @@ function load() {
   if (!current.value) return
   emit("apply", current.value)
   confirm.value = error.value = ""
-  const hint = current.value.stage === 1 ? "从零开始，使用 GPU 0。"
+  const hint = current.value.stage === 1 ? "从零开始训练。"
     : current.value.stage ? "请确认初始策略为上一阶段的候选模型。"
     : current.value.selfplay_eval ? "已恢复自博弈模型选项。" : "数据集和模型需单独选择。"
-  notice.value = "已载入「" + current.value.name + "」。" + hint
+  const placement = !current.value.stage ? "" : current.value.device === "cpu"
+    ? "使用 CPU 串行采样和训练。"
+    : "已开启全卡采样与 GPU 0 训练。只有一张卡时共用显存，可在「并行与批推理」切换为单卡串行。"
+  notice.value = "已载入「" + current.value.name + "」。" + hint + placement
 }
 function reset(quick: boolean) {
   confirm.value = error.value = ""
@@ -112,10 +113,12 @@ onMounted(async () => {
         @change="confirm = notice = error = ''"
       >
         <option v-if="!selected" value="">{{ items.length || builtins.length ? "选择训练预设" : "暂无预设" }}</option>
-        <optgroup v-if="builtins.length" label="Px0 · CUDA GPU 0">
+        <optgroup v-if="builtins.length" :label="builtins[0].device === 'cpu' ? 'Px0 · CPU' : 'Px0 · 全卡采样 · 单卡训练'">
           <option v-for="p in builtins" :key="p.id" :value="p.id">{{ p.name }}</option>
         </optgroup>
-        <option v-for="p in items" :value="p.id" :key="p.id">{{ p.name }}</option>
+        <optgroup v-if="items.length" label="我的预设">
+          <option v-for="p in items" :value="p.id" :key="p.id">{{ p.name }}</option>
+        </optgroup>
       </select>
       <button id="load-preset" :disabled="busy || !current" @click="load">载入</button>
       <button id="replace-preset" :disabled="busy || !personal || invalid" @click="confirm = 'replace'">

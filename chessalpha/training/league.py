@@ -1,13 +1,15 @@
-"""Durable single-worker training jobs. Importable without PyTorch by Serpens."""
+"""Durable training jobs with optional one-round lookahead. Importable without PyTorch."""
 
 import argparse
 import gc
 import math
-import tempfile
 import re
+import tempfile
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Lock
 from uuid import uuid4
 
 from . import arena, corpus, retention, settings
@@ -230,10 +232,13 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             if stop():
                 raise InterruptedError
             snap = job.poll()
+            replicas = len(snap.get("inference_rows", []))
+            first = cfg["inference_gpu"]
             progress(
+                inference_devices=list(range(first, first + replicas)) if first >= 0 else [],
                 **{
                     k: snap[k]
-                    for k in ("games", "rows", "truncated", "moves", "simulations")
+                    for k in ("games", "rows", "truncated", "moves", "simulations", "inference_rows")
                     if k in snap
                 }
             )
@@ -247,9 +252,13 @@ def generate(home, folder, selection, key, cfg, progress, stop):
         or manifest["meta"]["model_id"] != expected["nnue"]
     ):
         raise ValueError("generation model changed")
-    write(home / "latest-replay.json", key)
+    batching = manifest["meta"]["batching"]
+    first = batching.get("inference_gpu", -1)
+    devices = list(range(first, first + len(snap.get("inference_rows", [])))) if first >= 0 else []
     return dict(
         statistics(manifest),
+        inference_devices=devices,
+        inference_rows=snap.get("inference_rows", []),
         moves=snap["moves"],
         simulations=snap["simulations"],
         reused=snap["reused"],
@@ -432,13 +441,15 @@ class ReplayWindow:
     def __init__(self, cfg):
         self.rounds = cfg["replay_rounds"]
         self.capacity = cfg["replay_capacity"]
+        self.minimum = cfg["warmup_samples"] if cfg.get("adaptive_warmup") else 0
         self.sources = deque()
         self.total = 0
 
     def append(self, path, rows):
         self.sources.append((path, rows))
         self.total += rows
-        while (self.rounds and len(self.sources) > self.rounds) or (
+        while (self.rounds and len(self.sources) > self.rounds
+               and self.total - self.sources[0][1] >= self.minimum) or (
             self.capacity and self.total - self.sources[0][1] >= self.capacity
         ):
             self.total -= self.sources.popleft()[1]
@@ -446,6 +457,74 @@ class ReplayWindow:
 
     def paths(self):
         return [path for path, _ in self.sources]
+
+
+class ReplayActor:
+    """One round of lookahead. Learners only see sealed, immutable replay manifests."""
+
+    def __init__(self, home, job, cfg, progress, stop):
+        self.home, self.job, self.cfg = home, job, cfg
+        self.progress, self.stop = progress, stop
+        self.cancel = Event()
+        self.pool = self.pending = None
+
+    def collect(self, number, selection, progress):
+        folder = self.job / str(number)
+        replay = folder / "replay"
+        key = f"{self.job.name}-{number}"
+        journal = folder / "actor.json"
+        saved = read(journal)
+        if saved:
+            selection = saved["selection"]
+            if "result" in saved:
+                if digest(replay / "manifest.json") != saved["manifest"]:
+                    raise ValueError("预采样回放清单已变化")
+                return saved["result"]
+        stats = generate(self.home, replay, selection, key, self.cfg, progress,
+                         lambda: self.cancel.is_set() or self.stop())
+        if saved:
+            stats["actor_selection"] = selection
+            write(journal, {**saved, "result": stats, "manifest": digest(replay / "manifest.json")})
+        return stats
+
+    def start(self, number, selection):
+        if not self.cfg["actor_learner"] or number > self.cfg["rounds"]:
+            return
+        # Random PUCT initialization uses the learner's global torch RNG.
+        # Start the pipeline once a frozen policy is available.
+        if self.cfg["selfplay_eval"] == "pure" and not selection["policy"]:
+            return
+        journal = self.job / str(number) / "actor.json"
+        if not journal.exists():
+            write(journal, {"selection": selection})
+
+        def report(**data):
+            self.progress(**{"actor_" + k: v for k, v in data.items() if k != "phase"})
+
+        self.progress(actor_round=number, actor_games=0, actor_rows=0,
+                      actor_target=self.cfg["games"], actor_policy_id=None,
+                      actor_inference_devices=[], actor_inference_rows=[])
+        if not self.pool:
+            self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="replay-actor")
+
+        def prefetch():
+            stats = self.collect(number, selection, report)
+            report(**{k: stats[k] for k in ("games", "rows", "inference_devices", "inference_rows")})
+
+        self.pending = self.pool.submit(prefetch)
+
+    def finish(self):
+        if self.pending:
+            if not self.pending.done():
+                self.progress(phase="actor_wait")
+            self.pending.result()
+            self.pending = None
+            self.progress(actor_round=None)
+
+    def close(self):
+        self.cancel.set()
+        if self.pool:
+            self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def execute(home, uid):
@@ -473,25 +552,34 @@ def execute(home, uid):
         )
         # Never enable destructive retention retroactively on existing job manifests.
         cfg = {**settings.defaults(cfg["kind"]), "starts": ["startpos"],
-               "auto_prune_models": False, "moves_left_bonus": 0., **legacy, **cfg}
+               "auto_prune_models": False, "moves_left_bonus": 0., "adaptive_warmup": False, **legacy, **cfg}
         history = retention.History(home, job, cfg)
         status = read(job / "status.json")
         stop = (job / "stop").exists
         start = time.monotonic()
+        status_lock = Lock()
 
         def progress(**data):
             data.pop("model_pruned", None)  # Per-round journal marker, not persistent job status.
-            status.update(data, elapsed=round(time.monotonic() - start, 2))
-            write(job / "status.json", status)
+            with status_lock:
+                status.update(data, elapsed=round(time.monotonic() - start, 2))
+                write(job / "status.json", status)
 
-        progress(state="running", phase="init", error=None, rounds=cfg["rounds"])
+        progress(state="running", phase="init", error=None, rounds=cfg["rounds"], actor_round=None)
         baseline = cfg["baseline"]
         scratch = cfg["candidate"] == "scratch"
         initial = None if scratch else cfg["candidate"] or baseline["policy"]
         selection = play_selection(cfg, baseline, initial)
         replays = []
         window = ReplayWindow(cfg)
+        actor = ReplayActor(home, job, cfg, progress, stop)
         try:
+            if cfg["kind"] in settings.TRAIN and cfg["device"] != "cpu" and (
+                cfg["device"] == "cuda" or cfg["train_gpu"] or cfg["train_gpus"] != 1
+            ):
+                from .optimizer import placement
+                _, ids = placement(cfg["device"], cfg["train_gpu"], cfg["train_gpus"])
+                progress(train_devices=ids)
             if cfg["kind"] in settings.DATA_JOBS:
                 info = build_dataset(home, cfg, progress, stop)
                 progress(state="done", phase="complete", dataset=uid, dataset_name=info["name"],
@@ -554,6 +642,9 @@ def execute(home, uid):
                         truncated_rate=None,
                         epoch=None,
                         device=None,
+                        inference_devices=[],
+                        inference_rows=[],
+                        train_devices=[],
                         moves=0,
                         simulations=0,
                         truncated=0,
@@ -578,9 +669,8 @@ def execute(home, uid):
                         "promoted": False,
                     }
                     if kind in ("rounds", "generate"):
-                        result.update(
-                            generate(home, folder / "replay", selection, key, cfg, progress, stop)
-                        )
+                        result.update(actor.collect(num, selection, progress))
+                        write(home / "latest-replay.json", key)
                     if kind == "rounds":
                         pool = window.append(folder / "replay", result["rows"])
                         replays = window.paths()
@@ -599,6 +689,8 @@ def execute(home, uid):
                     progress(**result)
                     if stop():
                         raise InterruptedError
+                    if kind == "rounds":
+                        actor.start(num + 1, selection)
                     if kind != "generate":
                         version = fit(home, folder, key, selection, replays, cfg, progress, stop)
                         result.update(
@@ -616,6 +708,8 @@ def execute(home, uid):
                         if cfg["skip_eval"]:
                             result.update(eval_skipped=True, arena=None)
                         else:
+                            # Do not change contention mid-match for timed searches.
+                            actor.finish()
                             progress(phase="arena")
                             score = arena.evaluate(
                                 home, play_selection(cfg, baseline, baseline["policy"]), key,
@@ -629,6 +723,9 @@ def execute(home, uid):
                                     current(home)["selected"] == {**baseline, "policy": key}
                                 )
                     write(folder / "result.json", result)
+                    # Only retire older candidates once the actor has sealed its
+                    # replay. On interruption it still needs that exact version.
+                    actor.finish()
                 elif kind == "rounds":
                     window.append(folder / "replay", result["rows"])
                     if result.get("warming_up"):
@@ -648,10 +745,14 @@ def execute(home, uid):
                     selection = play_selection(cfg, baseline, key if cfg["follow_candidate"] else fallback)
             progress(state="done", phase="warmup" if status.get("warming_up") else "complete")
         except (InterruptedError, KeyboardInterrupt):
-            progress(state="cancelled")
+            actor.close()
+            progress(state="cancelled", actor_round=None)
         except Exception as e:
-            progress(state="failed", error=str(e))
+            actor.close()
+            progress(state="failed", error=str(e), actor_round=None)
             raise
+        else:
+            actor.close()
         return status
 
 

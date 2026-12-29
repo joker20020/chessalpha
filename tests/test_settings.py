@@ -26,7 +26,7 @@ class Parameters(unittest.TestCase):
             {"threads": 3, "active": 2, "workers_per_tree": 2},
             {"active": 3, "games": 2},
             {"warmup_samples": 11, "replay_capacity": 10},
-            {"warmup_samples": 17, "replay_rounds": 1, "games": 4, "plies": 4},
+            {"warmup_samples": 17, "replay_rounds": 1, "games": 4, "plies": 4, "adaptive_warmup": False},
             {"policy_weight": 0, "value_weight": 0},
             {"keep_checkpoints": 0},
             {"inference_batch": 129},
@@ -37,6 +37,7 @@ class Parameters(unittest.TestCase):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 settings.normalize("rounds", opts)
         self.assertEqual(settings.defaults("generate")["rounds"], 1)
+        settings.normalize("rounds", dict(rounds=2, warmup_samples=17, replay_rounds=1, games=4, plies=4))
 
     def test_round_window_and_capacity_compose(self):
         window = league.ReplayWindow({"replay_rounds": 2, "replay_capacity": 10})

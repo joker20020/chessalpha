@@ -128,7 +128,7 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
         require(out,"null output");
         *out=nullptr;
         auto j=parse(raw,{"threads","models","policies","ort","batch_size","queue_size","batch_us",
-                          "inference_gpu"});
+                          "inference_gpu","inference_gpus"});
         auto r=std::make_unique<ca_runtime>(limit(j,"threads",1,1,32));
         if (j.contains("models")) {
             require(j.at("models").is_object(),"expected model paths");
@@ -144,15 +144,20 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
             r->batching={{"batch_size",limit(j,"batch_size",std::min(8,n),1,128)},
                 {"queue_size",limit(j,"queue_size",64,1,4096)},{"batch_us",limit(j,"batch_us",500,0,100000)}};
             int gpu=limit(j,"inference_gpu",-1,-1,127);
+            int devices=limit(j,"inference_gpus",1,1,gpu<0?1:128-gpu);
             int batch=r->batching.at("batch_size").get<int>();
             // Preserve exact CPU manifests for interrupted jobs.
             if (gpu>=0) r->batching["inference_gpu"]=gpu;
+            // Replica count is runtime placement, not part of the replay contract.
+            // An interrupted generation may resume with fewer visible cards.
             for (auto& [name,path]:j.at("policies").items()) {
                 require(name=="chess" || name=="xiangqi","unknown policy variant");
                 bool xq=name=="xiangqi";
-                auto model=std::make_shared<ca::pv::Onnx>(j.at("ort").get<std::string>(),
-                                                        path.get<std::string>(),xq,gpu,batch);
-                r->policy[xq]=std::make_shared<ca::pv::Batcher>(model,
+                std::vector<std::shared_ptr<ca::pv::Backend>> models;
+                for (int i=0;i<devices;++i)
+                    models.push_back(std::make_shared<ca::pv::Onnx>(j.at("ort").get<std::string>(),
+                                                        path.get<std::string>(),xq,gpu+i,batch));
+                r->policy[xq]=std::make_shared<ca::pv::Batcher>(std::move(models),
                     batch,limit(j,"queue_size",64,1,4096),
                     limit(j,"batch_us",500,0,100000));
             }

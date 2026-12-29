@@ -8,6 +8,7 @@ from threading import Condition, RLock
 from weakref import finalize
 
 from ..build import library_path
+from ..devices import gpu_ids
 
 ABI_VERSION = 7
 BUFFER_SMALL = 1
@@ -179,6 +180,7 @@ class Runtime(_Resource):
         queue_size=64,
         batch_us=500,
         inference_gpu=-1,
+        inference_gpus=1,
     ):
         dll = load_library(library)
         handle = C.c_void_p()
@@ -194,9 +196,13 @@ class Runtime(_Resource):
                     import torch
                 except ImportError as exc:
                     raise ModelError("CUDA 推理需要安装 cuda 依赖组") from exc
-                if inference_gpu >= torch.cuda.device_count():
-                    raise ModelError(f"CUDA 推理设备 {inference_gpu} 不可用，请检查可见 GPU 编号")
+                try:
+                    ids = gpu_ids(inference_gpu, inference_gpus, torch.cuda.device_count())
+                except ValueError as exc:
+                    raise ModelError(f"CUDA 推理设备配置错误，{exc}") from exc
                 settings["inference_gpu"] = inference_gpu
+                if len(ids) > 1:
+                    settings["inference_gpus"] = len(ids)
             settings.update(
                 policies={k: os.fspath(v) for k, v in policies.items()},
                 ort=ort_path(),

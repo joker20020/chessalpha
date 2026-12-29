@@ -35,7 +35,8 @@ class Batcher {
         bool expired() const { return stop.stop_requested() || Clock::now()>=deadline; }
     };
     using Ptr=std::shared_ptr<Request>;
-    std::shared_ptr<Backend> model;
+    std::vector<std::shared_ptr<Backend>> models;
+    std::vector<uint64_t> rows;
     size_t limit,capacity;
     std::chrono::microseconds delay;
     std::mutex mutex;
@@ -45,16 +46,15 @@ class Batcher {
 #ifdef CA_MCTS_TEST
     size_t waiting=0;
 #endif
-    std::thread worker;
+    std::vector<std::thread> workers;
 
-    void loop() {
+    void loop(size_t device) {
         std::unique_lock lock(mutex);
         while (!closing) {
             changed.wait(lock,[&]{return closing || !queue.empty();});
             if (closing) break;
             while (!closing) {
-                std::erase_if(queue,[](const Ptr& r){return r->expired();});
-                changed.notify_all();
+                if (std::erase_if(queue,[](const Ptr& r){return r->expired();})) changed.notify_all();
                 if (queue.empty() || queue.size()>=limit) break;
                 auto due=queue.front()->start+delay;
                 for (const auto& r:queue) due=std::min(due,r->deadline-std::chrono::microseconds(100));
@@ -83,12 +83,13 @@ class Batcher {
             Predictions output;
             std::exception_ptr error;
             try {
-                output=model->run(batch);
+                output=models[device]->run(batch);
                 if (output.size()!=batch.size()) throw nnue::ModelError("wrong batch size");
                 for (size_t i=0;i<batch.size();++i) validate(output[i],batch[i].size()==3840?4184:8100);
             } catch (...) { error=std::current_exception(); }
             auto end=Clock::now();
             lock.lock();
+            if (!error) rows[device]+=batch.size();
             bool cross=std::any_of(selected.begin(),selected.end(),[&](auto& r){
                 return r->generation!=selected.front()->generation;
             });
@@ -104,15 +105,29 @@ class Batcher {
             changed.notify_all();
         }
     }
-public:
-    Batcher(std::shared_ptr<Backend> m,int maximum,int slots,int us):
-        model(std::move(m)),limit(maximum),capacity(slots),delay(us),worker([this]{loop();}) {}
-    ~Batcher() {
+    void shutdown() {
         { std::lock_guard lock(mutex); closing=true; }
         changed.notify_all();
-        worker.join();
+        for (auto& worker:workers) worker.join();
     }
-    std::string id() const {return model->id();}
+public:
+    Batcher(std::vector<std::shared_ptr<Backend>> backends,int maximum,int slots,int us):
+        models(std::move(backends)),rows(models.size()),limit(maximum),capacity(slots),delay(us) {
+        if (models.empty()) throw nnue::ModelError("missing inference backend");
+        for (auto& m:models)
+            if (m->id()!=models.front()->id()) throw nnue::ModelError("inconsistent inference weights");
+        try {
+            for (size_t i=0;i<models.size();++i) workers.emplace_back([this,i]{loop(i);});
+        } catch (...) { shutdown(); throw; }
+    }
+    Batcher(std::shared_ptr<Backend> m,int maximum,int slots,int us):
+        Batcher(std::vector<std::shared_ptr<Backend>>{std::move(m)},maximum,slots,us) {}
+    ~Batcher() {shutdown();}
+    std::vector<uint64_t> counts() {
+        std::lock_guard lock(mutex);
+        return rows;
+    }
+    std::string id() const {return models.front()->id();}
 #ifdef CA_MCTS_TEST
     bool gate(size_t depth,size_t blocked) {
         std::unique_lock lock(mutex);

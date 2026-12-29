@@ -214,6 +214,8 @@ def train(
     epochs=10,
     batch=256,
     device="auto",
+    train_gpu=0,
+    train_gpus=1,
     lr=0.003,
     seed=42,
     beta=0.7,
@@ -247,10 +249,8 @@ def train(
         or Path(shard).resolve() == Path(checkpoint).resolve()
     ):
         raise ValueError("invalid training configuration")
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device not in ("cpu", "cuda") or (device == "cuda" and not torch.cuda.is_available()):
-        raise ValueError(f"device unavailable: {device}")
+    target, devices = controls.placement(device, train_gpu, train_gpus)
+    device = target.type
     torch.set_num_threads(threads)
     torch.manual_seed(seed)
     with Path(shard).open("rb") as f:
@@ -270,7 +270,8 @@ def train(
         if architecture is not None and any(saved.get(k) != v for k, v in architecture.items()):
             raise ValueError("NNUE architecture differs from checkpoint")
         architecture = saved
-    model = NNUE(variant, **(architecture or {})).to(device)
+    model = NNUE(variant, **(architecture or {})).to(target)
+    forward = controls.parallel(model, devices)
     config["architecture"] = model.architecture
     optimizer = controls.adam(model, config)
     completed = steps = seen = 0
@@ -286,7 +287,7 @@ def train(
         optimizer.load_state_dict(state["optimizer"])
         torch.set_rng_state(state["rng"])
         if device == "cuda" and state["cuda_rng"] is not None:
-            torch.cuda.set_rng_state(state["cuda_rng"])
+            torch.cuda.set_rng_state(state["cuda_rng"], target)
         completed, steps, cursor = state["epoch"], state["steps"], state["cursor"]
         total, seen, metrics = state["total"], state["seen"], state["metrics"]
         del state
@@ -309,7 +310,7 @@ def train(
                 "steps": steps,
                 "cursor": position,
                 "rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
+                "cuda_rng": torch.cuda.get_rng_state(target) if device == "cuda" else None,
                 "total": total,
                 "seen": seen,
                 "metrics": metrics,
@@ -320,8 +321,8 @@ def train(
     targets = torch.empty(batch, dtype=torch.float32, pin_memory=device == "cuda")
 
     def loss(n):
-        pred = model(indices[:n].to(device))
-        return (torch.tanh(pred / SCALE[variant]) - targets[:n].to(device)).square().mean()
+        pred = forward(indices[:n].to(target))
+        return (torch.tanh(pred / SCALE[variant]) - targets[:n].to(target)).square().mean()
 
     # Keep the public epoch callback and checkpoint metrics independent of UI polling.
     last_report = 0.0
@@ -336,7 +337,7 @@ def train(
         last_report = now
         batch_progress(
             **source_info,
-            phase=phase, device=device, epoch=completed + 1, epochs=epochs,
+            phase=phase, device=device, train_devices=devices, epoch=completed + 1, epochs=epochs,
             seen=seen, train_rows=rows["train"], valid_seen=valid, valid_rows=rows["valid"],
             steps=steps, update_target=epochs * ((rows["train"] + batch - 1) // batch),
             lr=optimizer.param_groups[0]["lr"], loss=total / seen if seen else metrics.get("train_loss"),
@@ -406,6 +407,7 @@ def train(
             completed += 1
             metrics = {
                 "device": device,
+                "train_devices": devices,
                 "epoch": completed,
                 "steps": steps,
                 "train_rows": seen,

@@ -33,6 +33,11 @@ group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
 group("基本参数", POLICY, ("skip_eval", "跳过评测", False))
 group("优化器", ("rounds",), ("final_lr_ratio", "末轮学习率倍率 · 余弦衰减", 1.0, 0.0001, 1.0))
 group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
+group("并行与批推理", ("rounds",), ("actor_learner", "并行采样与训练 · Actor–Learner", False))
+group("并行与批推理", TRAIN,
+      ("train_gpu", "训练起始 GPU 编号", 0, 0, 127),
+      ("train_gpus", "训练卡数 · 0 全部", 1, 0, 128))
+group("并行与批推理", PLAY, ("inference_gpus", "自博弈推理卡数 · 0 全部", 1, 0, 128))
 group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
 group(
     "NNUE 自博弈",
@@ -106,6 +111,7 @@ group(
     ("replay_capacity", "回放容量 · 局面，0 不限", 50000, 0, 1000000000),
     ("replay_rounds", "保留最近轮数 · 0 不限", 6, 0, 9999),
     ("warmup_samples", "回放预热 · 最少局面数", 0, 0, 1000000000),
+    ("adaptive_warmup", "预热不足时自动扩展回放轮数", True),
 )
 
 group(
@@ -251,6 +257,8 @@ group(
 
 AB_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "Alpha-Beta 搜索")
 OPTIMIZER = (
+    "train_gpu",
+    "train_gpus",
     "lr",
     "batch",
     "epochs",
@@ -371,7 +379,7 @@ def normalize(kind, options):
         ):
             raise ValueError("起始局面需要 1–1024 条 FEN")
     if kind == "rounds":
-        window = cfg["replay_rounds"] or cfg["rounds"]
+        window = cfg["rounds"] if cfg["adaptive_warmup"] else cfg["replay_rounds"] or cfg["rounds"]
         cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])
         if cfg["warmup_samples"] > min(cap, cfg["replay_capacity"] or cap):
             raise ValueError("回放预热数量超过当前容量或轮数可产生的最大局面数")

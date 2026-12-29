@@ -84,6 +84,15 @@ type Job = {
   replay_rows?: number
   warmup_samples?: number
   warming_up?: boolean
+  actor_round?: number
+  actor_games?: number
+  actor_target?: number
+  actor_rows?: number
+  actor_inference_devices?: number[]
+  actor_inference_rows?: number[]
+  train_devices?: number[]
+  inference_devices?: number[]
+  inference_rows?: number[]
   lr?: number
   promoted?: boolean
   eval_skipped?: boolean
@@ -122,6 +131,7 @@ const phases: Record<string, string> = {
   init: "初始化",
   import: "检查走法与去重",
   generate: "自博弈",
+  actor_wait: "等待下一轮自博弈",
   pack: "整理自博弈局面",
   train: "正在训练",
   validate: "正在验证",
@@ -136,6 +146,9 @@ const phases: Record<string, string> = {
 const kind = ref<keyof typeof tasks>("nnue")
 const info = ref<Status>()
 const job = computed(() => info.value?.job)
+function inferenceUsage(devices?: number[], rows?: number[]) {
+  return devices?.map((id, i) => `GPU ${id} · ${(rows?.[i] ?? 0).toLocaleString()} 次`).join("，")
+}
 const nnueProgress = computed(() => {
   const j = job.value
   if (j?.kind !== "nnue" || !j.epoch || !j.epochs || !j.train_rows ||
@@ -195,6 +208,16 @@ type Schema = {
   defaults: Record<string, Form>
 }
 const schema = ref<Schema>()
+const px0Stages = computed(() => {
+  if (kind.value !== "rounds") return
+  const presets = schema.value?.px0_stages
+  if (info.value?.component !== "cpu") return presets
+  return presets?.map(preset => ({
+    ...preset,
+    device: "cpu",
+    fields: { ...preset.fields, inference_gpu: -1, inference_gpus: 1, amp: false, actor_learner: false },
+  }))
+})
 const forms = ref<Record<string, Form>>({})
 const formKey = computed(() => variant.value + "/" + kind.value)
 const fields = computed(() => forms.value[formKey.value] ?? {})
@@ -329,7 +352,7 @@ const notes: Record<string, string> = {
   策略网络结构:
     "续训自动沿用原网络结构。勾选从头训练后可修改结构，初始模型仍可生成棋谱，后续轮次可继续使用新候选。",
   更新与回放:
-    "每轮更新次数大于 0 时替代训练遍数，数据用完后重新打乱。自博弈先按轮数筛选，再保留最新局面。未达到回放预热数量时只生成数据。",
+    "每轮更新次数大于 0 时替代训练遍数。未达到预热数量时只生成数据。自动扩展会按需多保留几轮以满足预热数量，仍受回放容量限制。",
   优化器: "训练批大小按局面计。学习率从每轮第一次更新起线性升至目标值，预热设为 0 可直接使用目标值。",
   检查点:
     "仅控制断点续训用的 train.pt 和分步快照，跨轮计数，含最新一次。每隔指定更新次数或遍数保存，正常结束和训练中手动停止时也会保存。",
@@ -337,7 +360,7 @@ const notes: Record<string, string> = {
     "每轮结束后永久删除本任务的过期候选模型。最近版本、指定轮次和最佳评测版本合并保留。当前选用、最近晋级、已命名、已备注或被预设及未完成任务引用的版本受保护。",
   "NNUE 标注": "深度为 0 时只用胜负和。深度大于 0 时用 Alpha-Beta 标注，默认教师使用基础评估。多线程按棋局并行，恢复任务时复用已标注的棋局。",
   并行与批推理:
-    "并发局数 × 每树线程不能超过搜索线程总数。推理 GPU 独立于训练设备，填 -1 使用 CPU，填 0 使用第一张可见显卡。需要 CUDA 版 ONNX Runtime。无权重时不做网络推理，评测组批上限受评测线程数限制。",
+    "GPU 从起始编号连续分配。卡数填 0 使用剩余全部可见显卡，只有一张时自动使用单卡。训练批大小为各卡合计。",
   "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。步数偏好鼓励快赢、延缓失败。和棋偏好为正时倾向求和，为负时倾向避和。缺少对应 ONNX 输出时自动忽略。",
   "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
   "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
@@ -402,6 +425,14 @@ function resetForm(quick = false) {
   evaluator.value = "current"
   labelDefaults()
   starts.value[formKey.value] = ""
+}
+function setParallel(mode: "single" | "auto" | "all") {
+  device.value = "cuda"
+  Object.assign(fields.value, {
+    inference_gpu: 0, inference_gpus: mode === "single" ? 1 : 0,
+    train_gpu: 0, train_gpus: mode === "all" ? 0 : 1,
+    actor_learner: mode !== "single",
+  })
 }
 const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
@@ -476,7 +507,8 @@ const problem = computed(() => {
         spec.group !== "策略网络结构" || key === "fresh_policy" || shape[key] === f[key])
       if (!matches) return "强化和精调需要上一阶段的 Px0 128×10 策略模型。请在「初始策略」选择对应候选。"
     }
-    const max = +f.games * +f.plies * Math.min(+f.rounds, +f.replay_rounds || +f.rounds)
+    const span = f.adaptive_warmup ? +f.rounds : Math.min(+f.rounds, +f.replay_rounds || +f.rounds)
+    const max = +f.games * +f.plies * span
     if (+f.warmup_samples > Math.min(max, +f.replay_capacity || max))
       return "回放预热数量超过回放容量或计划能生成的最多局面数。"
   }
@@ -597,8 +629,9 @@ function resume() {
   waiting = job.value!.uid
   request("resume")
 }
-async function refreshManager(clearedReplay = false) {
-  if (clearedReplay && replayKey.value) {
+async function refreshManager(clearedReplay: boolean | string[] = false) {
+  const removed = Array.isArray(clearedReplay) ? clearedReplay.includes(replayKey.value.split("-")[0]) : clearedReplay
+  if (removed && replayKey.value) {
     replayKey.value = ""
     if (source.value === "history") source.value = ""
   }
@@ -1061,7 +1094,7 @@ onUnmounted(() => {
           :variant="variant"
           :rpc="rpc"
           :invalid="!!problem"
-          :stages="kind === 'rounds' ? schema.px0_stages : undefined"
+          :stages="px0Stages"
           :data="{
             fields: inherit ? { ...fields, ...inheritedShape } : fields,
             device,
@@ -1099,6 +1132,18 @@ onUnmounted(() => {
             </div>
           </template>
           <p v-else>{{ notes[name] }}</p>
+          <template v-if="name === '并行与批推理' && generating">
+            <p>并发局数 × 每树线程不能超过搜索线程数。推理 GPU 填 -1 使用 CPU，填 0 从第一张卡开始。GPU 推理需要 CUDA 版 ONNX Runtime，配对评测只用起始卡。</p>
+            <template v-if="kind === 'rounds'">
+              <div v-if="info?.component !== 'cpu'" class="pika-sizes" aria-label="CUDA 快捷设置">
+                <button id="parallel-single" @click="setParallel('single')">单卡串行</button>
+                <button id="parallel-auto" @click="setParallel('auto')">全卡采样 · 单卡训练</button>
+                <button id="parallel-all" @click="setParallel('all')">全卡采样与训练</button>
+              </div>
+              <p v-if="fields.actor_learner">训练时用上一版模型提前采样下一轮。同卡运行会额外占用显存，显存紧张时请关闭并行采样。</p>
+              <p v-else>每轮先自博弈，再训练。启用并行采样后，单卡也能同时执行两项工作。</p>
+            </template>
+          </template>
           <p v-if="name === '模型保留' && fields.skip_eval">已跳过评测，本任务不会产生最佳评测模型。</p>
           <p v-if="name === '优化器' && trainsPolicy">
             Q 占比控制搜索与终局的混合。旧回放和棋谱只用已知结果，有 Q 的截断局可单独学习搜索价值。EMA 平滑每轮导出的权重。
@@ -1214,7 +1259,7 @@ onUnmounted(() => {
         <progress aria-label="训练与验证总进度" :value="nnueProgress.value" :max="nnueProgress.max" />
       </template>
       <progress
-        v-else-if="job.state === 'running'"
+        v-else-if="job.state === 'running' && job.phase !== 'actor_wait'"
         :value="
           job.phase === 'annotate'
             ? job.processed
@@ -1228,6 +1273,13 @@ onUnmounted(() => {
         "
         :max="job.phase === 'train' ? job.update_target || job.replay_rows || job.rows : job.target"
       />
+      <small v-if="job.train_devices?.length">训练 GPU {{ job.train_devices.join('、') }}</small>
+      <small v-if="job.inference_devices?.length">本轮推理 {{ inferenceUsage(job.inference_devices, job.inference_rows) }}</small>
+      <template v-if="job.actor_round && job.state === 'running'">
+        <small>第 {{ job.actor_round }} 轮预采样 · {{ job.actor_games }} / {{ job.actor_target }} 局 · {{ job.actor_rows }} 个局面</small>
+        <progress aria-label="下一轮自博弈进度" :value="job.actor_games" :max="job.actor_target" />
+        <small v-if="job.actor_inference_devices?.length">预采样推理 {{ inferenceUsage(job.actor_inference_devices, job.actor_inference_rows) }}</small>
+      </template>
       <small v-if="job.dataset_name">{{ job.dataset_name }}</small>
       <small v-if="job.phase === 'annotate' && job.target">
         {{ job.teacher_depth ? "教师深度 " + job.teacher_depth : "胜负和" }} · 已处理 {{ job.processed }} / {{ job.target }} 局 · 复用 {{ job.cached ?? 0 }} 局

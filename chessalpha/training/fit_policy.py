@@ -56,6 +56,8 @@ def train(
     initial=None,
     architecture=None,
     device="auto",
+    train_gpu=0,
+    train_gpus=1,
     epochs=1,
     batch=64,
     seed=42,
@@ -86,10 +88,8 @@ def train(
     stop=lambda: False,
 ):
     checkpoint = Path(checkpoint)
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device not in ("cpu", "cuda") or (device == "cuda" and not torch.cuda.is_available()):
-        raise ValueError("CUDA unavailable")
+    target, devices = optimizer.placement(device, train_gpu, train_gpus)
+    device = target.type
     if (
         min(epochs, batch, threads, shuffle_rows) < 1
         or min(save_every, save_epochs, updates_per_round, replay_capacity) < 0
@@ -133,7 +133,8 @@ def train(
     }
     if initial and not checkpoint.exists():
         net.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
-    net.to(device)
+    net.to(target)
+    forward = optimizer.parallel(net, devices)
     ema = copy.deepcopy(net).requires_grad_(False) if ema_decay else None
     optim = optimizer.adam(net, config)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, lr_decay)
@@ -172,7 +173,7 @@ def train(
         scaler.load_state_dict(state["scaler"])
         torch.set_rng_state(state["rng"])
         if device == "cuda" and state["cuda_rng"] is not None:
-            torch.cuda.set_rng_state(state["cuda_rng"])
+            torch.cuda.set_rng_state(state["cuda_rng"], target)
         epoch, steps, cursor = state["epoch"], state["steps"], state["cursor"]
         seen, valid, running, metrics = (
             state["seen"],
@@ -205,7 +206,7 @@ def train(
                 "steps": steps,
                 "cursor": position,
                 "rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None,
+                "cuda_rng": torch.cuda.get_rng_state(target) if device == "cuda" else None,
                 "seen": seen,
                 "valid": valid,
                 "running": running,
@@ -233,7 +234,7 @@ def train(
             ) as source:
                 net.train()
                 while n := source.read_into(*tensors):
-                    x, mask, pi, z, known, *extras = (t[:n].to(device) for t in tensors)
+                    x, mask, pi, z, known, *extras = (t[:n].to(target, non_blocking=True) for t in tensors)
                     extra = extras[0] if extras else None
                     searched = int((tensors[5][:n, 0].abs() <= 1).sum()) if q_ratio else 0
                     if policy_weight == 0 and not searched and not known.any():
@@ -243,12 +244,12 @@ def train(
                         continue
                     if mirror:
                         # The checkpoint already saves the RNG for this device.
-                        selected = torch.rand(n, device=device) < 0.5
+                        selected = torch.rand(n, device=target) < 0.5
                         x, mask, pi = mirror_positions(variant, x, mask, pi, selected)
                     rate = optimizer.learning_rate(optim, config, steps)
                     optim.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device, enabled=mixed):
-                        outputs = net(x)
+                        outputs = forward(x)
                     error = loss(
                         tuple(t.float() for t in outputs),
                         mask,
@@ -301,6 +302,7 @@ def train(
                         "value_rows": valid,
                         "q_rows": q_rows,
                         "device": device,
+                        "train_devices": devices,
                         "amp": mixed,
                     }
                     progress(**metrics)

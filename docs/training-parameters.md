@@ -109,7 +109,7 @@ python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.
 | 搜索 | `--cpuct-factor 1.5 --cpuct-base 19652 --fpu-reduction 0.2` | 动态探索和首次访问估值。增量系数和折减设为 0 可分别关闭 |
 | 增强 | `--mirror` | 沿用棋种对应的镜像规则 |
 
-### GPU 0 三阶段预设
+### Px0 三阶段预设
 
 在「自博弈训练 → 高级设置与预设」选择 Px0 128×10 的阶段并点「载入」。三档均使用上面的网络和搜索选项，预设同时设置对局规模、设备和学习率。载入后无需再点「应用 Px0 风格配置」，该按钮会开启从头训练。
 
@@ -119,9 +119,11 @@ python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.
 | 2 强化 | 96 × 128 | 192 | 16 × 2 | 0.0003 → 0.00015 |
 | 3 精调 | 128 × 128 | 256 | 16 × 2 | 0.00015 → 0.00002 |
 
-- 三档默认使用纯 PUCT、CUDA 训练、GPU 0 推理、混合精度、镜像增强、训练批 256、每轮 1 遍、Q 占比 0.25 和 EMA 0.99。可在载入后改用基础评估或指定 NNUE，并另存个人预设。
+- 三档默认使用纯 PUCT、镜像增强、训练批 256、每轮 1 遍、Q 占比 0.25 和 EMA 0.99。可在载入后改用基础评估或指定 NNUE，并另存个人预设。
+- CUDA 下三档都开启 Actor–Learner。所有可见 GPU 参与自博弈推理，每卡推理批上限为 16。GPU 0 同时负责混合精度训练。只有一张卡时采样和训练共享这张卡。显存紧张时，载入阶段后点「并行与批推理 → 单卡串行」。安装 CPU 版训练组件的桌面端按 CPU 串行载入。
+- 个人预设与内置阶段分组显示，同名时两份都保留。载入内置阶段会重新应用该阶段的并行配置。需要长期保留手动调整时，请另存为个人预设。
 - 起步从随机网络开始。强化和精调分别新建任务，载入预设后，在「初始策略」指定上一阶段导出的同结构候选。界面会核对结构。三档默认跳过评测，任务内每轮沿用新候选，任务间不会自动晋级或切换对战模型。
-- 每个新任务独立预热 65,536 个局面，回放最多保留最近 8 轮、20 万个局面用于训练。磁盘上的历史回放可在存储清理页另行管理。
+- 每个新任务独立预热 65,536 个局面，通常用最近 8 轮、最多 20 万个局面训练。默认在局面不足时自动扩展轮数。磁盘上的历史回放可在存储清理页另行管理。
 
 以下命令用独立目录试跑两轮。短步限仅用于验证流程。替换为 `--selfplay-eval classical`、`--selfplay-eval current` 或同一训练目录下的 NNUE 版本编号即可使用融合模式。使用已训练策略可将 `--candidate scratch` 换成策略版本编号。
 
@@ -146,7 +148,7 @@ uv run --locked --group train python -m chessalpha.training.league --variant che
 
 在 Linux 或 Windows x86-64 上用 `uv sync --locked --group cuda` 安装含 CUDA 的 ONNX Runtime，再用 `uv run --locked --group cuda python -m chessalpha.build` 编译原生引擎。不要在同一个环境中混装 `onnxruntime` 和 `onnxruntime-gpu`。
 
-在「并行与批推理」设置推理 GPU 编号。默认 `-1` 使用 CPU，`0` 选择第一张可见显卡。编号按 `CUDA_VISIBLE_DEVICES` 过滤后的顺序计算。显式选择的 GPU 不可用时，加载策略模型会报错。自博弈与配对评测共用此选项，融合模式下首次无权重引导仍由 CPU 搜索，纯 PUCT 的随机初始网络使用指定推理设备。训练设备由 `--device` 单独控制。生成、训练和评测按顺序运行。
+在「并行与批推理」设置推理 GPU 编号。默认 `-1` 使用 CPU，`0` 选择第一张可见显卡。编号按 `CUDA_VISIBLE_DEVICES` 过滤后的顺序计算。显式选择的 GPU 不可用时，加载策略模型会报错。自博弈与配对评测共用此选项，融合模式下首次无权重引导仍由 CPU 搜索，纯 PUCT 的随机初始网络使用指定推理设备。训练设备由 `--device` 单独控制。默认按生成、训练和评测的顺序运行。
 
 CUDA 推理用零填充未满的批次，保持输入形状固定，只返回实际请求的结果。导入的策略模型应对各局面独立预测。建议从每树 1 线程、并发 16 局、批上限 8 或 16 开始测试。批上限过大会增加填充开销。
 
@@ -160,6 +162,23 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 
 国际象棋中，任一方仍有王车易位权的局面保持原样，即使当前易位路线被阻挡。双方均失去易位权后，镜像会同步翻转吃过路兵目标格、升变前后的兵线，并保留升变的棋子类型。
 
+## 单机 Actor–Learner 与多卡配置
+
+在「自博弈训练 → 高级设置与预设 → 并行与批推理」中选择 CUDA 快捷设置，或分别调整采样与训练的起始 GPU 和卡数。两个棋种共用此配置。起始编号必须有效，卡数超过可见数量时自动缩减，卡数 0 从起始编号用到最后一张卡。只有一张卡时不创建训练副本。纯 CPU 可使用 `--device cpu --inference-gpu -1`。
+
+| 使用场景 | 附加参数（CUDA 推理从 GPU 0 开始） |
+| --- | --- |
+| 单卡串行，优先节省显存 | `--device cuda --inference-gpu 0` |
+| 单卡重叠采样与训练 | `--device cuda --inference-gpu 0 --actor-learner` |
+| 所有卡采样，第一张卡训练 | `--device cuda --inference-gpu 0 --inference-gpus 0 --train-gpus 1 --actor-learner` |
+| 两卡分工，GPU 0 采样，GPU 1 训练 | `--device cuda --inference-gpu 0 --train-gpu 1 --actor-learner` |
+| 采样和训练各使用所有卡 | `--device cuda --inference-gpu 0 --inference-gpus 0 --train-gpus 0 --actor-learner` |
+
+- 自博弈为每张推理卡加载一份相同的 ONNX 模型。空闲的卡从共享队列领取一批局面。`--inference-batch` 为每卡每批上限。配对评测会等待预采样结束，只使用起始推理卡。
+- 开启 `--actor-learner` 后，训练第 N 轮时用训练前的固定模型生成第 N+1 轮。只预取一轮，跟随候选时采样权重最多落后一轮。预热阶段和从零开始的纯 PUCT 首轮保持串行。训练只读取已完成的回放。下一轮的 `actor.json` 记录实际采样模型和完整清单的摘要，恢复时可复用已完成的回放，未完成时仍用原模型续采。要求每轮立即使用刚训练出的模型时关闭此开关。
+- 策略网络和 NNUE 的训练支持单机 PyTorch DataParallel。全局批次 `--batch` 会拆给各卡，预测汇总后计算损失。主卡保存优化器、权重和检查点，可在单卡上继续训练。多卡有复制和通信开销，建议先对比每轮耗时。同卡重叠会同时占用推理和训练显存，显存紧张时先关闭并行采样，再减小训练批量。
+- 任务页会显示训练卡号、各卡推理局面数及下一轮采样进度。`result.json` 的 `selection` 记录本轮用于学习的选择，`actor_selection` 记录预采样时实际使用的选择。
+
 ## 如何控制训练量
 
 | 目标 | 命令行选项及默认值 | 实际行为 |
@@ -167,7 +186,7 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 | 自博弈 | `--rounds 8 --games 32 --plies 512 --simulations 96` | 局数按轮计算。一方走一次算一个半回合。只生成棋谱默认 1 轮。可重复传 `--start "FEN"`，按局号轮换起始局面 |
 | 更新量 | `--updates-per-round 0 --epochs 2` | 策略训练填正数后只计成功的优化器更新，遍历完会重新打乱继续，每遍最后一批可能较小。NNUE 按遍训练，默认 2 遍。独立策略训练默认 3 遍 |
 | 经验回放 | `--replay-rounds 6 --replay-capacity 50000` | 先筛选本任务最近的轮次，再按生成顺序保留最新 N 个局面，两个限制均可设 0 取消。容量只约束参与训练的样本，不删除原始棋谱 |
-| 回放预热 | `--warmup-samples 0` | 每轮生成后检查实际可用局面数。未达门槛会跳过该轮训练、导出与评测。不会自动增加轮数，结束时可能没有候选模型 |
+| 回放预热 | `--warmup-samples 0` | 未达门槛时跳过训练、导出与评测。新任务默认按需保留更多历史轮次，仍受容量上限约束，不增加任务总轮数。用 `--no-adaptive-warmup` 严格限制回放轮数。旧任务恢复时沿用原设置 |
 | 批量与打乱 | `--batch 128 --shuffle-rows 512` | 批大小按训练局面计。NNUE 默认批大小 512。策略数据先打乱对局，按整局重放至窗口再打乱局面。边界对局从头重放以保留历史特征 |
 | 学习率 | `--lr 0.0005 --warmup-steps 50 --lr-decay 0.96` | 自博弈每轮预热 20 次，独立训练预热 50 次。设预热 W 次时，每轮第 i 次更新使用目标学习率乘以 min(i/W, 1)。策略训练在达到目标后的遍末乘以衰减倍率，1 表示不衰减 |
 | 优化器 | `--weight-decay 0.01 --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --grad-clip 1` | AdamW，梯度范数上限 0 表示不裁剪。PyTorch 默认使用 2 个 CPU 线程，可调 `--train-threads` |

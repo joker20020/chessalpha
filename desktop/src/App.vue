@@ -215,13 +215,27 @@ function accept(g: Snapshot) {
     nextTick(() => document.querySelector(".move.current")?.scrollIntoView({ block: "nearest" }))
 }
 async function rpc<T>(action: string, params: object = {}) {
-  const reply = await invoke<{ data: T; error?: string }>("studio.action", {
+  const reply = await invoke<{ data: T; error?: string; training_reply?: string }>("studio.action", {
     scope: "desktop",
     action,
     params: { version: game.value?.version ?? 0, ...params },
   })
   if (reply.error) throw new Error(reply.error)
-  return reply.data
+  const handle = reply.training_reply
+  if (!handle) return reply.data
+  const parts: string[] = []
+  try {
+    let offset: number | null = 0
+    while (offset !== null) {
+      const chunk: { items: string[]; next: number | null } =
+        await rpc("training.read_reply", { handle, offset })
+      parts.push(...chunk.items)
+      offset = chunk.next
+    }
+    return JSON.parse(parts.join("")) as T
+  } finally {
+    await rpc("training.close_reply", { handle })
+  }
 }
 async function act(action: string, params: object = {}) {
   if (busy.value) return false

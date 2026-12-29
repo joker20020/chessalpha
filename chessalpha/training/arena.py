@@ -28,6 +28,7 @@ def engine_from_paths(home, paths, threads, config=None):
         batch_size=config["inference_batch"] or min(threads, 8),
         batch_us=config["batch_us"],
         inference_gpu=config["inference_gpu"],
+        inference_gpus=config.get("inference_gpus", 1),
         queue_size=config["queue_size"],
     )
 
@@ -144,6 +145,7 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
         # batch than its worker count can consume an entire short move clock.
         evaluation = {
             **config,
+            "inference_gpus": 1,
             "inference_batch": min(config["inference_batch"] or 8, config["eval_threads"]),
         }
         engines = [

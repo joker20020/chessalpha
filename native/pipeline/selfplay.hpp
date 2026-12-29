@@ -113,6 +113,7 @@ class Producer {
     std::string error;
     int live=0,rows=0,truncated=0,reused=0;
     std::atomic<uint64_t> moves{0},simulations{0};
+    std::vector<uint64_t> initial_rows;
     bool stopping() const { return failed || parent.budget.cancelled; }
     void fail(std::string message) {
         std::lock_guard lock(mutex);
@@ -125,6 +126,11 @@ class Producer {
             {"rows",rows},{"truncated",truncated},{"moves",moves.load()},
             {"simulations",simulations.load()},{"policy_id",gen.meta["policy_id"]},
             {"model_id",gen.meta["model_id"]},{"active_games",gen.active},{"threads",gen.cfg.threads}};
+        if (gen.service) {
+            auto rows=gen.service->counts();
+            for (size_t i=0;i<rows.size();++i) rows[i]-=initial_rows[i];
+            parent.detail["inference_rows"]=rows;
+        }
     }
     Json search(Board& board,int seed) {
         auto cfg=gen.cfg;
@@ -234,6 +240,7 @@ class Producer {
 public:
     Producer(Scheduler& scheduler,Task& task,const Generation& g):pool(scheduler),parent(task),gen(g){}
     void run() {
+        if (gen.service) initial_rows=gen.service->counts();
         std::filesystem::create_directories(gen.dir);
         Exclusive guard(gen.dir/".writer");
         auto file=gen.dir/"generation.json";

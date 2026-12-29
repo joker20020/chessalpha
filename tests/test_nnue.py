@@ -525,7 +525,9 @@ class TestNNUE(Files):
         for v in ("chess", "xiangqi"):
             prepare(ROOT / "examples" / (v + ".jsonl"), self.shard, v, depth=1)
             shape = {"nnue_width": 512, "nnue_hidden": 64, "nnue_hidden2": 32}
-            train(self.shard, v, self.ckpt, epochs=1, device="cuda", architecture=shape)
+            _, multi = train(self.shard, v, self.ckpt, epochs=1, device="cuda", architecture=shape,
+                             train_gpus=2)
+            self.assertEqual(multi["train_devices"], list(range(min(2, torch.cuda.device_count()))))
             model, m = train(self.shard, v, self.ckpt, epochs=2, resume=True, device="cuda")
             self.assertEqual(model.architecture, shape)
             self.assertTrue(model.bias.is_cuda)

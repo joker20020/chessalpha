@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from "vue"
-import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload } from "lucide-vue-next"
+import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload, Download } from "lucide-vue-next"
 import ModelExport from "./ModelExport.vue"
 import DatasetBuilder from "./DatasetBuilder.vue"
 import StorageCleanup from "./StorageCleanup.vue"
@@ -45,7 +45,14 @@ type Round = {
   eval_skipped?: boolean
   arena?: { wins: number; draws: number; losses: number; truncated: number }
 }
-type Info = {
+type RoundPage = {
+  rounds: Round[]
+  round_count: number
+  round_page: number
+  round_pages: number
+  through: number | null
+}
+type Info = Partial<RoundPage> & {
   bytes: number
   blocked?: string
   data: {
@@ -62,7 +69,6 @@ type Info = {
     invalid?: number
     id?: string
   }
-  rounds?: Round[]
   options?: Record<string, unknown>
 }
 const props = defineProps<{
@@ -84,7 +90,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   variant: [Variant]
   back: []
-  refresh: [clearedReplay?: boolean]
+  refresh: [clearedReplay?: boolean | string[]]
   importModel: []
   preview: [object]
   test: [MatchTarget]
@@ -171,7 +177,93 @@ const rows = computed(() =>
         .includes(query.value.trim().toLowerCase()),
   ),
 )
-watch([query, tab, filter], () => (page.value = 0))
+const pageRows = computed(() => rows.value.slice(page.value * 12, page.value * 12 + 12))
+const batchLabels = { trash: "移入回收站", purge: "永久删除", restore: "恢复", note: "追加备注", export: "导出模型" }
+type BatchOp = keyof typeof batchLabels
+type BatchResult = {
+  succeeded: number
+  failures: { category: Category; key: string; error: string }[]
+  directory?: string
+}
+const token = (i: Pick<Item, "category" | "key">) => i.category + "." + i.key
+const checked = ref(new Set<string>())
+const chosen = computed(() => rows.value.filter(i => checked.value.has(token(i))))
+const pageCount = computed(() => pageRows.value.filter(i => checked.value.has(token(i))).length)
+const batchOp = ref<BatchOp>()
+const batchNote = ref("")
+const batchProgress = ref("")
+type BatchReport = { op: BatchOp; count: number; errors: string[]; directory?: string; unknown?: number }
+const outcome = ref<BatchReport>()
+const deleteLocked = computed(() => props.modelBusy || (props.locked && chosen.value.some(i => i.category !== "model")))
+function clearBatch() {
+  checked.value.clear()
+  batchOp.value = outcome.value = undefined
+  batchNote.value = ""
+}
+watch([query, tab, filter], () => {
+  page.value = 0
+  clearBatch()
+})
+function togglePage() {
+  const clear = pageCount.value === pageRows.value.length
+  for (const i of pageRows.value) {
+    if (clear) checked.value.delete(token(i))
+    else checked.value.add(token(i))
+  }
+}
+function startBatch(op: BatchOp) {
+  outcome.value = undefined
+  if (op === "export" || op === "restore") applyBatch(op)
+  else batchOp.value = op
+}
+function applyBatch(op: BatchOp) {
+  const targets = chosen.value
+  if (!targets.length || ((op === "trash" || op === "purge") && deleteLocked.value)) return
+  run(async () => {
+    const report: BatchReport = { op, count: 0, errors: [] }
+    const failures = new Set<string>()
+    const removedJobs: string[] = []
+    // Bound IPC payloads even when all pages of a long history are selected.
+    const limit = op === "export" ? 4 : 50
+    try {
+      for (let offset = 0; offset < targets.length; offset += limit) {
+        batchProgress.value = batchLabels[op] + " · " + offset + " / " + targets.length
+        const group = targets.slice(offset, offset + limit)
+        const result = await props.rpc<BatchResult>("training.batch", {
+          variant: props.variant, op, items: group.map(({ key, category }) => ({ key, category })),
+          confirm: batchOp.value === op, note: batchNote.value,
+        })
+        report.count += result.succeeded
+        if (result.directory) report.directory = result.directory
+        for (const failure of result.failures) {
+          const target = group.find(i => token(i) === token(failure))
+          failures.add(token(failure))
+          report.errors.push(tabs[failure.category] + " · " + (target?.name ?? failure.key) + " · " + failure.error)
+        }
+        if (op === "trash" || op === "purge") {
+          for (const i of group) {
+            if (i.category === "job" && !failures.has(token(i))) removedJobs.push(i.key)
+          }
+        }
+      }
+    } catch (e) {
+      report.unknown = targets.length - report.count - failures.size
+      throw e
+    } finally {
+      batchProgress.value = ""
+      clearBatch()
+      try {
+        if (op !== "export") {
+          emit("refresh", removedJobs)
+          await refresh()
+        }
+        checked.value = new Set(rows.value.map(token).filter(t => failures.has(t)))
+      } finally {
+        outcome.value = report
+      }
+    }
+  })
+}
 function back() {
   builder.value = undefined
   item.value = detail.value = undefined
@@ -180,6 +272,7 @@ function back() {
 }
 function choose(t: Category) {
   back()
+  clearBatch()
   filter.value = query.value = ""
   tab.value = t
 }
@@ -196,12 +289,26 @@ async function run(f: () => Promise<void>) {
   }
 }
 const params = () => ({ variant: props.variant, key: item.value?.key, category: item.value?.category })
+const roundTable = ref<HTMLElement>()
+function showRounds(page: number) {
+  run(async () => {
+    const current = detail.value
+    if (!current) return
+    const result = await props.rpc<RoundPage>("training.rounds", {
+      ...params(), page, through: current.through,
+    })
+    Object.assign(current, result)
+    roundTable.value?.scrollTo(0, 0)
+  })
+}
 async function refresh() {
   items.value = await props.rpc<Item[]>("training.inventory", { variant: props.variant })
+  clearBatch()
   page.value = Math.max(0, Math.min(page.value, Math.ceil(rows.value.length / 12) - 1))
 }
 function open(i: Item, deleting = false) {
   run(async () => {
+    batchOp.value = undefined
     const result = await props.rpc<Info>("training.detail", {
       variant: props.variant,
       key: i.key,
@@ -225,7 +332,7 @@ function manage(op: string) {
       confirm: confirm.value,
       release: op === "trash" && item.value?.selected === true,
     })
-    emit("refresh")
+    emit("refresh", item.value?.category === "job" && (op === "trash" || op === "purge") ? [item.value.key] : [])
     back()
     await refresh()
   })
@@ -247,7 +354,7 @@ onMounted(() => run(async () => {
 <template>
   <div class="manager">
     <div class="row">
-      <button id="return-training" @click="emit('back')"><ChevronLeft />返回训练</button>
+      <button id="return-training" :disabled="busy" @click="emit('back')"><ChevronLeft />返回训练</button>
       <select
         id="history-variant"
         :value="variant"
@@ -258,7 +365,7 @@ onMounted(() => run(async () => {
         <option value="xiangqi">中国象棋</option>
         <option value="chess">国际象棋</option>
       </select>
-      <button v-if="tab !== 'storage'" @click="run(refresh)" :disabled="busy || !!item"><RefreshCw />刷新</button>
+      <button v-if="tab !== 'storage'" id="manage-refresh" @click="run(refresh)" :disabled="busy || !!item"><RefreshCw />刷新</button>
     </div>
     <div class="tools8">
       <button
@@ -287,6 +394,7 @@ onMounted(() => run(async () => {
           type="search"
           aria-label="搜索记录"
           placeholder="搜索名称、备注、编号或任务类型"
+          :disabled="busy"
           v-model="query"
         />
         <button v-if="tab === 'model'" id="manage-import-model" :disabled="busy || modelBusy"
@@ -296,7 +404,7 @@ onMounted(() => run(async () => {
           <button id="data-label" class="on" :disabled="locked || busy || !datasets.length"
             @click="build('label')">生成教师评分</button>
         </template>
-        <select v-if="tab === 'job'" v-model="filter" aria-label="任务状态">
+        <select v-if="tab === 'job'" v-model="filter" aria-label="任务状态" :disabled="busy">
           <option value="">全部状态</option>
           <option v-for="(text, k) in states" :key="k" :value="k">{{ text }}</option>
         </select>
@@ -326,11 +434,64 @@ onMounted(() => run(async () => {
       }}</small>
       <small v-else-if="tab === 'job'">点击记录查看每轮结果、复用参数、恢复任务或移入回收站。</small>
       <small v-else-if="tab === 'model'">删除的模型先移入回收站，可在回收站恢复或永久删除。</small>
+      <div v-if="rows.length" class="batch-bar">
+        <div v-if="batchProgress" role="status">{{ batchProgress }}</div>
+        <div v-else-if="batchOp" id="batch-prompt">
+          <strong>{{ batchLabels[batchOp] }} · 已选 {{ chosen.length }} 项</strong>
+          <template v-if="batchOp === 'note'">
+            <textarea id="batch-text" v-model="batchNote" rows="2" maxlength="500"
+              aria-label="追加备注" placeholder="保留原备注，另起一行追加。合计不超过 500 字。" />
+          </template>
+          <small v-else-if="batchOp === 'purge'" class="error">将永久删除所选文件，此操作无法撤销。训练记录包含各轮棋谱、检查点和报告。</small>
+          <small v-else>文件仍会保留，可从回收站恢复。共享示例、已选用模型和未完成任务依赖的项目会跳过。</small>
+          <details>
+            <summary>核对所选项目</summary>
+            <div class="batch-list"><small v-for="i in chosen" :key="token(i)">{{ tabs[i.category] }} · {{ i.name }} · {{ i.key }}</small></div>
+          </details>
+          <div class="line">
+            <button id="batch-cancel" @click="batchOp = undefined">取消</button>
+            <button id="batch-confirm" :class="batchOp === 'note' ? 'on' : 'error'"
+              :disabled="busy || (batchOp === 'note' ? !batchNote.trim() : deleteLocked)"
+              @click="applyBatch(batchOp)">确认{{ batchLabels[batchOp] }}</button>
+          </div>
+        </div>
+        <div v-else class="line">
+          <label><input type="checkbox" id="batch-page" :checked="pageCount === pageRows.length"
+            :indeterminate="pageCount > 0 && pageCount < pageRows.length" :disabled="busy" @change="togglePage" />本页全选</label>
+          <button v-if="rows.length > 12 && chosen.length !== rows.length" id="batch-all"
+            :disabled="busy" @click="checked = new Set(rows.map(token))">全选匹配的 {{ rows.length }} 项</button>
+          <template v-if="chosen.length">
+            <strong id="batch-count">已选 {{ chosen.length }} 项</strong>
+            <button :disabled="busy" @click="clearBatch">清空选择</button>
+            <button v-if="tab === 'model'" id="batch-export" :disabled="busy" @click="startBatch('export')"><Download />批量导出</button>
+            <button v-if="tab === 'trash'" id="batch-restore" :disabled="busy" @click="startBatch('restore')"><RotateCcw />批量恢复</button>
+            <button v-else id="batch-note" :disabled="busy" @click="startBatch('note')"><Pencil />追加备注</button>
+            <button v-if="tab === 'trash'" id="batch-purge" class="error" :disabled="busy || deleteLocked" @click="startBatch('purge')"><Trash2 />永久删除</button>
+            <button v-else id="batch-trash" class="error" :disabled="busy || deleteLocked" @click="startBatch('trash')"><Trash2 />移入回收站</button>
+            <small v-if="deleteLocked">当前无法清理，请先结束训练、导入或安装任务。</small>
+          </template>
+          <small v-else>勾选记录可批量操作</small>
+        </div>
+      </div>
+      <div v-if="outcome" id="batch-result" class="info8" role="status">
+        <strong>{{ batchLabels[outcome.op] }} · 成功 {{ outcome.count }} 项 · 未处理 {{ outcome.errors.length }} 项</strong>
+        <small v-if="outcome.unknown" class="error">批量操作中断，另有 {{ outcome.unknown }} 项结果未确认，请刷新核对。</small>
+        <div v-if="outcome.errors.length" class="batch-list">
+          <small v-for="(message, n) in outcome.errors" :key="n" class="error">{{ message }}</small>
+        </div>
+        <div v-if="outcome.directory" class="line">
+          <small>{{ outcome.directory }}</small>
+          <button :disabled="busy" @click="run(async () => { await rpc('training.open_exports', { variant }) })">打开文件夹</button>
+        </div>
+      </div>
       <div
         class="entry-row"
-        v-for="i in rows.slice(page * 12, page * 12 + 12)"
-        :key="i.category + i.key"
+        v-for="i in pageRows"
+        :key="token(i)"
+        :class="{ marked: checked.has(token(i)) }"
       >
+        <input type="checkbox" class="batch-check" v-model="checked" :value="token(i)"
+          :disabled="busy || !!batchOp" :aria-label="'选择' + tabs[i.category] + ' ' + i.name" />
         <button class="entry" :disabled="busy" @click="open(i)">
           <span>
             <b>{{ i.name }}</b>
@@ -348,7 +509,7 @@ onMounted(() => run(async () => {
       <div class="row" v-if="rows.length > 12">
         <button :disabled="!page" @click="page--">上一页</button>{{ page + 1 }} /
         {{ Math.ceil(rows.length / 12)
-        }}<button :disabled="(page + 1) * 12 >= rows.length" @click="page++">下一页</button>
+        }}<button id="manage-next" :disabled="(page + 1) * 12 >= rows.length" @click="page++">下一页</button>
       </div>
     </template>
     <template v-else-if="detail">
@@ -480,7 +641,20 @@ onMounted(() => run(async () => {
         <button id="open-sample" :disabled="busy" @click="preview">打开复盘</button
         ><small>会替换当前棋盘，请先保存。</small>
       </div>
-      <div v-if="detail.rounds?.length" class="wrap8">
+      <div v-if="detail.round_page && detail.round_pages && detail.round_pages > 1" class="line round-pages">
+        <small>共 {{ detail.round_count }} 轮 · 最新在前</small>
+        <button id="round-prev" :disabled="busy || detail.round_page === 1" @click="showRounds(detail.round_page - 1)">
+          <ChevronLeft />上一页
+        </button>
+        <select id="round-page" aria-label="轮次页码" :disabled="busy" :value="detail.round_page"
+          @change="showRounds(Number(($event.target as HTMLSelectElement).value))">
+          <option v-for="n in detail.round_pages" :key="n" :value="n">第 {{ n }} / {{ detail.round_pages }} 页</option>
+        </select>
+        <button id="round-next" :disabled="busy || detail.round_page === detail.round_pages" @click="showRounds(detail.round_page + 1)">
+          下一页<ChevronRight />
+        </button>
+      </div>
+      <div v-if="detail.rounds?.length" ref="roundTable" class="wrap8">
         <table>
           <thead>
             <tr>
@@ -530,7 +704,7 @@ onMounted(() => run(async () => {
         </table>
       </div>
       <details>
-        <summary>查看完整参数与指标</summary>
+        <summary>{{ detail.round_pages && detail.round_pages > 1 ? "查看任务参数与本页轮次指标" : "查看完整参数与指标" }}</summary>
         <pre>{{ JSON.stringify(detail, null, 2) }}</pre>
       </details>
     </template>
@@ -555,6 +729,23 @@ onMounted(() => run(async () => {
 .line {
   flex-wrap: wrap;
 }
+.batch-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f1f6f3;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  font-size: 13px;
+}
+.batch-bar label { display: inline-flex; align-items: center; cursor: pointer; }
+.manager input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0 3px; accent-color: var(--green); }
+.batch-bar button { padding: 6px 9px; }
+.marked .entry { box-shadow: inset 0 0 0 1px var(--green); background: #f1f6f3; }
+#batch-prompt { display: grid; gap: 8px; }
+.batch-list { max-height: 136px; overflow: auto; }
+#batch-result strong { font-size: 13px; }
 .manager button {
   font-size: 13px;
   padding: 8px 11px;
@@ -611,6 +802,7 @@ onMounted(() => run(async () => {
   padding: 14px;
 }
 .info8 progress { width: 100%; accent-color: var(--green) }
+.round-pages small { margin-right: auto; }
 .wrap8 {
   max-height: 310px;
   overflow: auto;

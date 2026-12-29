@@ -36,6 +36,8 @@ def main():
     fit.add_argument("--lr", type=float, default=0.003)
     fit.add_argument("--beta", type=float, default=0.7)
     fit.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    fit.add_argument("--train-gpu", type=int, default=0)
+    fit.add_argument("--train-gpus", type=int, default=1)
     fit.add_argument("--resume", action="store_true")
     for key in settings.NNUE_KEYS:
         spec = settings.FIELDS[key]

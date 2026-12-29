@@ -8,7 +8,25 @@ from pathlib import Path
 
 import torch
 
+from ..devices import gpu_ids
 from .data import atomic_output
+
+
+def placement(device, first, count):
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cpu":
+        return torch.device("cpu"), []
+    if device != "cuda" or not torch.cuda.is_available():
+        raise ValueError("CUDA unavailable")
+    devices = gpu_ids(first, count, torch.cuda.device_count())
+    return torch.device("cuda", devices[0]), devices
+
+
+def parallel(model, devices):
+    # Gather predictions before applying the global label masks. Only the
+    # unwrapped master owns the optimizer, EMA, checkpoints and export.
+    return torch.nn.DataParallel(model, device_ids=devices) if len(devices) > 1 else model
 
 
 def options(warmup_steps, weight_decay, grad_clip, adam_beta1, adam_beta2, adam_eps):

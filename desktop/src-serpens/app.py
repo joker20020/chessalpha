@@ -1,12 +1,27 @@
 """Serpens IPC adapter. All persisted paths and engine handles stay in Python."""
 
 import atexit
+import json
 import os
 from pathlib import Path
 
 from serpens import App, AppPaths
+from serpens.ipc.protocol import MAX_MESSAGE_BYTES
 
 from chessalpha.app.studio import Studio
+
+
+def training_reply(data, resources):
+    # Match Serpens' ASCII JSON size check, leaving room for the result envelope.
+    encoded = json.dumps(data, ensure_ascii=True, allow_nan=False)
+    limit = MAX_MESSAGE_BYTES - 2048
+    if len(encoded) <= limit:
+        return {"data": data}
+    # Quoting a JSON fragment as a string can double its size. Keep one
+    # document-local snapshot so reading it never reruns a training action.
+    size = limit // 2
+    handle = resources.add(encoded[i:i + size] for i in range(0, len(encoded), size))
+    return {"training_reply": handle}
 
 
 def create_app():
@@ -41,7 +56,15 @@ def create_app():
             )
             action = "snapshot"
         try:
-            return {"data": studio.dispatch(action, params)}
+            if action == "training.read_reply":
+                return {"data": context.resources.page(params["handle"], params["offset"], 1)}
+            if action == "training.close_reply":
+                context.resources.release(params["handle"])
+                return {"data": True}
+            data = studio.dispatch(action, params)
+            if action.startswith("training."):
+                return training_reply(data, context.resources)
+            return {"data": data}
         except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
             return {"error": str(error)}
 

@@ -1,5 +1,6 @@
 """Desktop management contracts use real SQLite records and temporary training roots."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -151,6 +152,11 @@ class Management(unittest.TestCase):
                 self.assertEqual(stage["candidate"], "scratch" if i == 0 else "")
                 self.assertEqual(cfg["fresh_policy"], i == 0)
                 self.assertTrue(cfg["skip_eval"] and cfg["follow_candidate"])
+                self.assertEqual(stage["device"], "cuda")
+                self.assertTrue(cfg["actor_learner"] and cfg["adaptive_warmup"])
+                self.assertEqual((cfg["inference_gpu"], cfg["inference_gpus"]), (0, 0))
+                self.assertEqual((cfg["train_gpu"], cfg["train_gpus"]), (0, 1))
+                self.assertEqual((cfg["inference_batch"], cfg["batch"]), (16, 256))
                 self.assertEqual(cfg["active"] * cfg["workers_per_tree"], 32)
                 if i:
                     prev = stages[i - 1]["fields"]
@@ -162,6 +168,8 @@ class Management(unittest.TestCase):
 
         first = save(stages[0])[0]
         self.assertEqual((first["candidate"], first["selfplay_eval"]), ("scratch", "pure"))
+        self.assertTrue(first["fields"]["actor_learner"])
+        self.assertEqual(first["fields"]["inference_gpus"], 0)
         key = "1" * 32 + "-3"
         other = save({"fields": {}, "selfplay_eval": key, "candidate": ""},
                      id=first["id"], confirm=True)[0]
@@ -203,6 +211,109 @@ class Management(unittest.TestCase):
         change("purge", confirm=True)
         self.assertTrue(source.is_file())
         self.assertFalse((self.home / "datasets" / key).exists())
+
+    def test_long_training_history_is_paged_and_stable_while_training(self):
+        uid = league.create(self.home, "rounds", rounds=1024, bootstrap=True)
+        folder = league.job_dir(self.home, uid)
+        for n in range(1, 207):
+            registry.write(folder / str(n) / "result.json", {
+                "round": n, "games": 8, "rows": 512, "candidate": f"{uid}-{n}",
+                "loss": .5, "replay_sources": [str(i) for i in range(1, n + 1)],
+            })
+        registry.write(folder / "206/replay/manifest.json", {})
+        (folder / "206/train.pt").touch()
+        first = self.call("training.detail", category="job", key=uid)
+        self.assertLess(len(json.dumps(first)), 60 * 1024)
+        self.assertEqual(first["round_count"], 206)
+        self.assertEqual(first["rounds"][0]["round"], 206)
+        self.assertEqual(first["rounds"][0]["checkpoints"], 1)
+        self.assertTrue(first["rounds"][0]["replay"])
+        self.assertEqual(first["options"]["rounds"], 1024)
+        seen = [r["round"] for r in first["rounds"]]
+        (folder / "207").mkdir()
+        for page in range(2, first["round_pages"] + 1):
+            result = self.call("training.rounds", key=uid, page=page, through=206)
+            self.assertLess(len(json.dumps(result)), 60 * 1024)
+            self.assertEqual(result["round_page"], page)
+            seen.extend(r["round"] for r in result["rounds"])
+        self.assertEqual(seen, list(range(206, 0, -1)))
+        latest = self.call("training.rounds", key=uid, page=1)
+        self.assertEqual(latest["rounds"][0]["round"], 207)
+        for invalid in (0, -1, 1.2, True, "1", 99999):
+            with self.assertRaises(ValueError):
+                self.call("training.rounds", key=uid, page=invalid)
+        with self.assertRaises(ValueError):
+            self.call("training.rounds", key="../bad", page=1)
+
+    def batch(self, op, *entries, **params):
+        return self.call("training.batch", op=op,
+                         items=[dict(category=c, key=k) for c, k in entries], **params)
+
+    def test_batch_trash_restore_purge_and_validation(self):
+        jobs = [("job", league.create(self.home, "nnue")) for _ in range(2)]
+        first = league.job_dir(self.home, jobs[0][1])
+        registry.write(self.home / "desktop-job.json", jobs[0][1])
+        for op, entries, confirm in (
+            ("trash", jobs, False), ("purge", jobs, 1), ("trash", jobs * 2, True),
+            ("trash", [*jobs, ("job", "../")], True), ("unknown", jobs, True),
+            ("trash", [], True),
+        ):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                self.batch(op, *entries, confirm=confirm)
+        self.assertFalse((self.home / "library.json").exists())
+        with patch.object(Trainer, "running", True), self.assertRaises(ValueError):
+            self.batch("trash", *jobs, confirm=True)
+        with registry.exclusive(first):
+            result = self.batch("trash", *jobs, confirm=True)
+        self.assertEqual(result["succeeded"], 1)
+        self.assertEqual(result["failures"][0]["key"], jobs[0][1])
+        self.assertTrue(first.is_dir())
+        self.assertEqual(self.batch("restore", *jobs)["succeeded"], 1)
+        self.assertEqual(self.batch("trash", *jobs, confirm=True)["succeeded"], 2)
+        self.assertFalse((self.home / "desktop-job.json").exists())
+        self.batch("restore", jobs[0])
+        result = self.batch("purge", *jobs, confirm=True)
+        self.assertEqual(result["succeeded"], 1)
+        self.assertTrue(first.is_dir())
+        self.assertFalse(league.job_dir(self.home, jobs[1][1]).exists())
+
+    def test_batch_handles_matching_keys_notes_and_dependencies(self):
+        uid = league.create(self.home, "nnue")
+        job, dataset = ("job", uid), ("dataset", uid)
+        registry.write(self.home / "datasets" / uid / "summary.json", {"variant": "chess", "id": uid})
+        registry.write(self.home / "library.json", {"job." + uid: {"name": "训练", "note": "原备注"}})
+        result = self.batch("note", job, dataset, note="验证")
+        self.assertEqual(result["succeeded"], 2)
+        tags = registry.read(self.home / "library.json")
+        self.assertEqual(tags["job." + uid], {"name": "训练", "note": "原备注\n验证"})
+        self.assertEqual(tags["dataset." + uid]["note"], "验证")
+        self.assertEqual(self.batch("note", job, note="a" * 500)["succeeded"], 0)
+        cfg = league.job_dir(self.home, uid) / "config.json"
+        registry.write(cfg, {**registry.read(cfg), "dataset": uid})
+        result = self.batch("trash", job, dataset, confirm=True)
+        self.assertEqual(result["succeeded"], 1)
+        self.assertIn(uid[:8], result["failures"][0]["error"])
+
+    def test_batch_exports_and_never_unselects_models(self):
+        keys = [letter * 32 + "-1" for letter in "ab"]
+        entries = [("model", key) for key in keys]
+        for key in keys:
+            folder = registry.version_dir(self.home, key)
+            file = folder / registry.FILES["nnue"][0]
+            file.parent.mkdir(parents=True)
+            file.write_bytes(key.encode())
+            registry.write(folder / "version.json", {
+                "variant": "chess", "kind": "nnue", "key": key, "sha256": {file.name: registry.digest(file)},
+            })
+        registry.write(self.home / "current.json", {"selected": {"nnue": keys[0], "policy": None}})
+        exported = self.batch("export", *entries)
+        self.assertEqual(exported["succeeded"], 2)
+        self.assertEqual(len(list(Path(exported["directory"]).glob("*.nnue"))), 2)
+        result = self.batch("trash", *entries, confirm=True, release=True)
+        self.assertEqual(result["succeeded"], 1)
+        self.assertEqual(result["failures"][0]["key"], keys[0])
+        self.assertEqual(registry.current(self.home)["selected"]["nnue"], keys[0])
+        self.assertEqual(self.batch("export", *entries)["succeeded"], 1)
 
     def test_history_and_model_guards(self):
         uid = league.create(self.home, "generate", games=1, plies=3, simulations=3, bootstrap=True)

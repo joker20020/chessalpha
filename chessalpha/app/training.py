@@ -243,6 +243,9 @@ class Trainer:
             return registry.read(corpus.locate(home, params["dataset"]) / "endings.json", [])
         if action == "inventory":
             return library.inventory(home, self.folder if self.running else None)
+        if action == "rounds":
+            folder = library.locate(home, "job", params["key"])
+            return library.round_page(folder, params["page"], params.get("through"))
         if action == "detail":
             detail = library.detail(home, params["category"], params["key"])
             if params["category"] == "job":
@@ -258,6 +261,10 @@ class Trainer:
             return detail
         if action == "preview":
             return library.preview(home, params["key"], params["index"])
+        if action == "batch":
+            if params.get("op") in ("trash", "purge") and (self.running or self.installing or self.upload):
+                raise ValueError("请先结束训练、安装或导入任务")
+            return library.batch(home, params, self.root.parent / "exports" / home.name)
         if action == "manage":
             if self.running and params["op"] not in ("edit", "restore"):
                 raise ValueError("请先停止训练任务再清理")

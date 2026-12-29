@@ -44,6 +44,25 @@ void finish(Task& t,unsigned state=CA_DONE) {
     CHECK(!p.tokens && !p.in_commit && !p.outstanding);
 }
 
+void shared_queue() {
+    auto first=std::make_shared<Fixed>(),second=std::make_shared<Fixed>();
+    std::promise<void> running,release;
+    auto gate=release.get_future().share();
+    std::atomic<int> started{0};
+    first->before=second->before=[&](int) {
+        if (++started==2) running.set_value();
+        gate.wait_for(5s);
+    };
+    pv::Batcher batcher({first,second},1,2,0);
+    auto submit=[&] { return batcher.get(pv::Input(3840),1,1,pv::Time::max(),{},false); };
+    auto a=std::async(std::launch::async,submit),b=std::async(std::launch::async,submit);
+    auto both=running.get_future().wait_for(3s);
+    release.set_value();
+    CHECK(both==std::future_status::ready);
+    CHECK(a.get().result.value==.5 && b.get().result.value==.5);
+    CHECK(batcher.counts()==std::vector<uint64_t>({1,1}));
+}
+
 void statistics() {
     Stats e{4,0,2.};
     ++e.i;
@@ -257,6 +276,7 @@ void run(Scheduler& pool,P only) {
     std::cout<<P::variant<<" MCTS gates OK"<<std::endl;
 }
 int main() {
+    shared_queue();
     statistics();
     Scheduler pool(8);
     run(pool,Chess("7k/8/6K1/8/8/8/8/7R b - - 0 1"));

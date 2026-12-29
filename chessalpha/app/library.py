@@ -135,6 +135,39 @@ def inventory(home, active):
     return sorted(result, key=lambda r: r["created"], reverse=True)
 
 
+ROUNDS_PER_PAGE = 20
+
+
+def round_page(folder, page=1, through=None):
+    # Pin the newest round while paging so a live job cannot shift older rows.
+    if type(page) is not int or page < 1:
+        raise ValueError("无效轮次页码")
+    if through is not None and (type(through) is not int or through < 1):
+        raise ValueError("无效轮次范围")
+    paths = sorted(
+        (p for p in folder.iterdir() if p.name.isdecimal() and not p.is_symlink()
+         and p.is_dir() and (through is None or int(p.name) <= through)),
+        key=lambda p: int(p.name), reverse=True,
+    )
+    pages = max(1, (len(paths) + ROUNDS_PER_PAGE - 1) // ROUNDS_PER_PAGE)
+    if page > pages:
+        raise ValueError("轮次页码超出范围，请重新打开记录")
+    start = (page - 1) * ROUNDS_PER_PAGE
+    rounds = []
+    for path in paths[start:start + ROUNDS_PER_PAGE]:
+        summary = read(path / "result.json", {})
+        rounds.append({
+            **summary,
+            "round": int(path.name),
+            "replay": (path / "replay/manifest.json").is_file() and bool(summary.get("games")),
+            "checkpoints": len(list(path.glob("train.pt*"))),
+        })
+    return {
+        "rounds": rounds, "round_count": len(paths), "round_page": page,
+        "round_pages": pages, "through": int(paths[0].name) if paths else None,
+    }
+
+
 def detail(home, category, key):
     folder = locate(home, category, key)
     data = read(folder / KINDS[category][1])
@@ -150,26 +183,12 @@ def detail(home, category, key):
         for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key", "selfplay_eval")
         if k in config
     }
-    rounds = []
-    for path in sorted(
-        (p for p in folder.iterdir() if p.is_dir() and p.name.isdecimal()),
-        key=lambda p: int(p.name),
-    ):
-        summary = read(path / "result.json", {})
-        rounds.append(
-            {
-                **summary,
-                "round": int(path.name),
-                "replay": (path / "replay/manifest.json").is_file() and bool(summary.get("games")),
-                "checkpoints": len(list(path.glob("train.pt*"))),
-            }
-        )
     data.pop("error", None)
     return {
         "bytes": total,
         "data": data,
         "options": options,
-        "rounds": rounds,
+        **round_page(folder),
         "baseline": config["baseline"],
     }
 
@@ -237,6 +256,65 @@ def managed_folder(home, category, key, folder):
     ):
         raise ValueError("共享示例或链接目录不能删除")
     return expected
+
+
+def batch(home, params, directory):
+    """Validate the entire request first. Each distinct target can independently fail."""
+    op, items = params.get("op"), params.get("items")
+    if op not in ("trash", "restore", "purge", "note", "export"):
+        raise ValueError("未知批量操作")
+    if not isinstance(items, list) or not 1 <= len(items) <= 100:
+        raise ValueError("每次请求需要 1–100 条记录")
+    if op in ("trash", "purge") and params.get("confirm") is not True:
+        raise ValueError("请先确认批量删除")
+    note = params.get("note")
+    if op == "note" and (not isinstance(note, str) or not 1 <= len(note.strip()) <= 500):
+        raise ValueError("请填写 1–500 字的备注")
+    targets = {}
+    for row in items:
+        if not isinstance(row, dict):
+            raise ValueError("无效的批量记录")
+        category, key = row.get("category"), row.get("key")
+        if not isinstance(category, str) or category not in KINDS or not isinstance(key, str):
+            raise ValueError("无效的记录类型或编号")
+        if op == "export" and category != "model":
+            raise ValueError("只能批量导出模型")
+        if category == "model":
+            registry.version_dir(home, key)
+        elif not re.fullmatch("[a-f0-9]{32}", key):
+            raise ValueError("无效的记录编号")
+        token = category + "." + key
+        if token in targets:
+            raise ValueError("批量操作中有重复记录")
+        targets[token] = (category, key)
+
+    failures = []
+    with registry.exclusive(home):
+        meta = labels(home)
+        for token, (category, key) in targets.items():
+            try:
+                tag = meta.get(token, {})
+                if bool(tag.get("trash")) != (op in ("restore", "purge")):
+                    raise ValueError("记录的回收站状态已变化，请刷新")
+                if op == "export":
+                    registry.export_model(home, key, directory)
+                elif op == "note":
+                    locate(home, category, key)
+                    combined = "\n".join(filter(None, (tag.get("note"), note.strip())))
+                    if len(combined) > 500:
+                        raise ValueError("追加后备注超过 500 字")
+                    meta[token] = {**tag, "note": combined}
+                else:
+                    # Batch deletion never opts into releasing active models.
+                    change(home, category, key, op, {"confirm": True}, locked=True)
+            except (ValueError, RuntimeError, OSError, KeyError) as exc:
+                failures.append({"category": category, "key": key, "error": str(exc)})
+        if op == "note" and len(failures) < len(targets):
+            write(home / "library.json", meta)
+    result = {"succeeded": len(targets) - len(failures), "failures": failures}
+    if op == "export" and result["succeeded"]:
+        result["directory"] = str(directory)
+    return result
 
 
 def change(home, category, key, op, params, *, locked=False):
