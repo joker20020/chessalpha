@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, onUnmounted, ref, watch } from "vue"
-import { Play, Square } from "lucide-vue-next"
+import { Play, Square, Trash2 } from "lucide-vue-next"
 import type { Variant } from "./model"
 import { dualModes, routes, type Route } from "./routes"
 
@@ -14,6 +14,7 @@ type Row = {
   mean_ms: number | null; mean_requests: number | null; dual_mode?: string
 }
 type Report = {
+  id: string
   state: string; phase: string; error?: string; created: number; completed: number; target: number
   available: number; games: number; sample_id: string; excluded: number; teacher_depth: number
   teacher?: string; results: Row[]; elapsed?: number
@@ -44,6 +45,8 @@ const hasPolicy = computed(() => enabled.value.some(p =>
   p.algorithm !== "ab" && (p.model === "shared" ? shared.value : p.model)))
 const busy = ref(true), error = ref(""), currentJob = ref<Report>()
 const history = ref<Report[]>([]), selected = ref(-1)
+const removal = ref<"delete" | "clear">()
+const notice = ref("")
 const active = computed(() => ["running", "stopping"].includes(currentJob.value?.state ?? ""))
 const report = computed(() => selected.value >= 0 ? history.value[selected.value] : currentJob.value)
 const phases: Record<string, string> = { prepare: "校验数据并抽样", models: "加载模型", search: "逐局面搜索", complete: "验证完成" }
@@ -88,9 +91,30 @@ onMounted(async () => {
   if (alive) await sync("status")
 })
 onUnmounted(() => { alive = false; window.clearTimeout(timer) })
+async function removeHistory() {
+  const action = removal.value
+  if (!action || busy.value || active.value) return
+  const target = history.value[selected.value]
+  if (action === "delete" && !target) return
+  busy.value = true
+  error.value = notice.value = ""
+  try {
+    const params = action === "delete" ? { id: target.id } : { ids: history.value.map(r => r.id) }
+    history.value = await call<Report[]>(action, { ...params, confirm: true })
+    if (currentJob.value?.state === "done") currentJob.value = undefined
+    selected.value = Math.min(selected.value, history.value.length - 1)
+    notice.value = action === "delete" ? "已删除所选验证结果。" : "已清空当前棋种的验证历史。"
+  } catch (e) {
+    error.value = String(e)
+    if (alive) await sync("status")
+  } finally {
+    removal.value = undefined
+    busy.value = false
+  }
+}
 function start() {
-  if (active.value || busy.value || !enabled.value.length || !current.value) return
-  error.value = ""
+  if (active.value || busy.value || removal.value || !enabled.value.length || !current.value) return
+  error.value = notice.value = ""
   busy.value = true
   void sync("start", {
     dataset: dataset.value, scope: scope.value, limit: limit.value, seed: seed.value,
@@ -164,17 +188,39 @@ function start() {
         <small>{{ enabled.length }} 条路线 · 同一批局面 · 不更新模型</small>
         <button type="button" v-if="active" id="validation-stop" :disabled="busy || currentJob?.state === 'stopping'"
           @click="busy = true; sync('stop')"><Square />停止验证</button>
-        <button v-else class="primary" id="validation-start" :disabled="busy || !enabled.length || !current"><Play />开始验证</button>
+        <button v-else class="primary" id="validation-start" :disabled="busy || !!removal || !enabled.length || !current"><Play />开始验证</button>
       </div>
     </form>
     <p v-else>暂无数据集。请先导入棋谱或生成教师评分。</p>
     <small role="alert" v-if="error" class="error">{{ error }}</small>
-    <label v-if="history.length && !active">最近 10 次完成的验证
-      <select id="validation-history" v-model.number="selected">
+    <small v-if="notice" role="status">{{ notice }}</small>
+    <template v-if="history.length && !active">
+      <div class="head">
+        <label for="validation-history">验证历史 · {{ history.length }} / 10</label>
+        <div v-if="!removal" class="history-actions">
+          <button id="validation-delete" :disabled="busy || selected < 0" @click="removal = 'delete'; notice = ''">
+            <Trash2 />删除当前结果
+          </button>
+          <button id="validation-clear" class="error" :disabled="busy" @click="removal = 'clear'; notice = ''">清空历史结果</button>
+        </div>
+      </div>
+      <select id="validation-history" v-model.number="selected" :disabled="busy || !!removal">
         <option v-if="currentJob && currentJob.state !== 'done'" :value="-1">本次任务</option>
-        <option v-for="(r,i) in history" :key="r.created" :value="i">{{ date(r.created) }} · {{ r.config.name }} · {{ r.target }} 局面</option>
+        <option v-for="(r,i) in history" :key="r.id" :value="i">{{ date(r.created) }} · {{ r.config.name }} · {{ r.target }} 局面</option>
       </select>
-    </label>
+      <div v-if="removal" class="history-confirm" role="group" aria-label="确认清理验证历史">
+        <strong v-if="removal === 'delete' && report">删除「{{ report.config.name }}」在 {{ date(report.created) }} 的验证结果？</strong>
+        <strong v-else>清空{{ variant === 'xiangqi' ? '中国象棋' : '国际象棋' }}的全部 {{ history.length }} 条验证结果？</strong>
+        <small>删除后无法恢复。数据集、模型和训练记录会保留。</small>
+        <div class="history-actions">
+          <button id="validation-cancel" :disabled="busy" @click="removal = undefined">取消</button>
+          <button id="validation-confirm" :disabled="busy" @click="removeHistory">
+            {{ removal === 'delete' ? '确认删除' : '确认清空' }}
+          </button>
+        </div>
+      </div>
+    </template>
+    <small v-else-if="!active && !busy && !error" id="validation-empty">暂无已完成的验证结果，当前棋种最多保留最近 10 条。</small>
     <section v-if="report" id="validation-report" :data-state="report.state">
       <div class="head">
         <strong>{{ stateLabel(report) }}</strong>
@@ -214,6 +260,9 @@ function start() {
 fieldset { margin: 0; border: 0; padding: 0; }
 .head, .pick, .budget { display: flex; align-items: center; gap: 8px; }
 .head { justify-content: space-between; flex-wrap: wrap; }
+.history-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.history-confirm { display: grid; gap: 6px; background: #fff5f2; border: 1px solid #eacdc6; padding: 12px; border-radius: 10px; overflow-wrap: anywhere; }
+#validation-confirm { background: #a32e29; color: white; }
 .validation label.device { display: grid; grid-template-columns: auto 70px 1fr; align-items: center; gap: 10px; }
 .params { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 10px; }
 .validation label, small, p { font-size: 13px; color: #50665f; line-height: 1.5; }

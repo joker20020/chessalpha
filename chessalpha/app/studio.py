@@ -307,6 +307,15 @@ class Studio:
                 job = self.validations.get(home)
                 if action == "validation.history":
                     return validation.history(home)
+                if action in ("validation.delete", "validation.clear"):
+                    if job and job.worker.is_alive():
+                        raise ValueError("该棋种正在验证，请先停止或等待完成")
+                    remaining = validation.remove_history(home, action, params)
+                    if job and job.status["state"] == "done" and not any(
+                        r["id"] == job.status["id"] for r in remaining
+                    ):
+                        del self.validations[home]
+                    return remaining
                 if action == "validation.start":
                     if job and job.worker.is_alive():
                         raise ValueError("该棋种正在验证，请先停止或等待完成")

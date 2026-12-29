@@ -70,6 +70,38 @@ class Validation(unittest.TestCase):
         self.assertAlmostEqual(row["teacher_mae"], 0., places=6)
         self.assertEqual(result["teacher_depth"], 1)
 
+    def test_history_removal_is_confirmed_scoped_and_clears_cached_report(self):
+        other = self.home.parent / "xiangqi" / "validations.json"
+        registry.write(other, [{"created": 3}])
+        legacy = {"created": 2, "state": "done"}
+        registry.write(self.home / "validations.json", [legacy])
+        old = self.call("history")[0]["id"]
+        self.finish()
+        latest, previous = self.call("history")
+        self.assertEqual(previous["id"], old)
+        ids = [latest["id"], old]
+        for verb, args in [
+            ("delete", dict(id=old)), ("clear", dict(ids=ids)),
+            ("delete", dict(id="missing", confirm=True)),
+            ("clear", dict(ids=[old], confirm=True)),
+        ]:
+            with self.assertRaises(ValueError):
+                self.call(verb, **args)
+        self.assertEqual(self.call("history"), [latest, previous])
+        self.call("delete", id=old, confirm=True)
+        self.assertEqual(self.call("history"), [latest])
+        self.assertEqual(self.call("status")["state"], "done")
+        self.call("delete", id=latest["id"], confirm=True)
+        self.assertEqual(self.call("history"), [])
+        self.assertEqual(self.call("status"), {"state": "idle"})
+        self.finish()
+        self.finish()
+        self.call("clear", ids=[r["id"] for r in self.call("history")], confirm=True)
+        self.assertEqual(self.call("history"), [])
+        self.assertEqual(self.call("status"), {"state": "idle"})
+        self.assertEqual(registry.read(other), [{"created": 3}])
+        self.assertTrue((corpus.locate(self.home, self.key) / "summary.json").exists())
+
     def test_missing_labels_unknown_outcome_and_bad_options(self):
         for args in ({"inference_gpu": -2}, {"limit": -1}, {"players": []}, {"dataset": "../bad"},
                      {"players": [dict(algorithm="other", budget=4)]},
@@ -125,6 +157,8 @@ class Validation(unittest.TestCase):
     def test_stop_and_no_overlapping_jobs(self):
         cfg = self.config(players=[dict(algorithm="puct", budget=1000000)])
         self.call("start", **cfg)
+        with self.assertRaisesRegex(ValueError, "正在验证"):
+            self.call("clear", ids=[], confirm=True)
         with self.assertRaises(ValueError):
             self.call("start", **cfg)
         self.call("stop")

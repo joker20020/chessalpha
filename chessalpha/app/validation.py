@@ -8,13 +8,35 @@ from copy import deepcopy
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from threading import Event, Lock, Thread
+from uuid import uuid4
 
 from . import checkpoints, library, matches
 from ..training import arena, corpus, league, registry, settings, validation
 
 
 def history(home):
-    return registry.read(home / "validations.json", [])
+    reports = registry.read(home / "validations.json", [])
+    for report in reports:
+        # Original reports only have a creation timestamp. Keep the ID stable
+        # across refreshes without writing anything just to view the history.
+        report.setdefault("id", f"legacy-{report['created']}")
+    return reports
+
+
+def remove_history(home, action, params):
+    if params.get("confirm") is not True:
+        raise ValueError("请先确认删除验证结果")
+    with registry.exclusive(home / ".validation-history"):
+        reports = history(home)
+        ids = [r["id"] for r in reports]
+        if action == "validation.delete" and ids.count(params.get("id")) == 1:
+            reports.pop(ids.index(params["id"]))
+        elif action == "validation.clear" and params.get("ids") == ids:
+            reports.clear()
+        else:
+            raise ValueError("验证历史已变化，请重新核对后再操作")
+        registry.write(home / "validations.json", reports)
+        return reports
 
 
 class Validation:
@@ -70,7 +92,7 @@ class Validation:
                            time_ms=matches.number(params, "time_ms", 0, 60000), inference_gpu=inference_gpu)
         self.stopped = Event()
         self.lock = Lock()
-        self.status = dict(state="running", phase="prepare", config=self.config, completed=0,
+        self.status = dict(id=uuid4().hex, state="running", phase="prepare", config=self.config, completed=0,
                            results=[], excluded=0, created=time.time())
         self.worker = Thread(target=self.run, daemon=True)
 
@@ -149,7 +171,8 @@ class Validation:
                 if self.stopped.is_set():
                     raise InterruptedError
                 report = dict(self.status, state="done", phase="complete", elapsed=time.time()-self.status["created"])
-                registry.write(self.home / "validations.json", [report, *history(self.home)[:9]])
+                with registry.exclusive(self.home / ".validation-history"):
+                    registry.write(self.home / "validations.json", [report, *history(self.home)[:9]])
                 self.status = report
         except InterruptedError:
             self.update(state="stopped")
