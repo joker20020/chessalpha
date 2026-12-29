@@ -8,18 +8,20 @@ from threading import Condition, Event, Thread
 
 from ..training import arena, registry, settings
 from . import checkpoints
-from .library import labels
+from .library import labels, model_catalog
 
 
 def catalog(home):
     tags = labels(home)
     options = []
-    for model in registry.catalog(home)["versions"]:
+    for model in model_catalog(home, tags)["versions"]:
         key = model["key"]
         tag = tags.get("model." + key, {})
         if not tag.get("trash"):
-            name = tag.get("name") or model.get("name") or model["id"]
-            options.append({"key": key, "kind": model["kind"], "name": name,
+            options.append({"key": key, "algorithm": model.get("algorithm"), "kind": model["kind"],
+                            "name": model["display"], "group": model["group"], "selected": model["selected"],
+                            "created": model["created"], "imported": bool(model.get("imported")),
+                            "id": model["id"], "note": tag.get("note", ""),
                             "architecture": model.get("architecture"),
                             "outputs": model.get("outputs") or model.get("validation", {}).get("outputs")})
     return options
@@ -41,6 +43,21 @@ def player(data, available):
         options["depth"] = number(data, "depth", 1, 32)
     if mode != "ab":
         options["simulations"] = number(data, "simulations", 1, 1000000)
+    if mode == "puct":
+        route = data.get("algorithm", "puct")
+        if route not in settings.ALGORITHMS:
+            raise ValueError("搜索路线无效")
+        options["algorithm"] = route
+        for k in settings.ROUTE_KEYS.get(route, ()):
+            spec = settings.FIELDS[k]
+            value = data.get(k, spec["default"])
+            if "choices" in spec:
+                if value not in spec["choices"]:
+                    raise ValueError("双树调度无效")
+            elif ((type(value) is not int if spec["integer"] else type(value) not in (int, float))
+                  or not spec["min"] <= value <= spec["max"]):
+                raise ValueError(spec["label"] + " 超出范围")
+            options[k] = value
     selection = {}
     names = {}
     for kind in ("nnue", "policy"):
@@ -55,7 +72,7 @@ def player(data, available):
             names[kind] = available[key]["name"]
         selection[kind] = key
     if mode == "puct" and selection["policy"] and selection["nnue"]:
-        raise ValueError("纯 PUCT 使用策略网络的价值输出，不使用 NNUE")
+        raise ValueError("独立搜索已使用网络价值输出，请取消 NNUE")
     if selection["nnue"]:
         options["nnue_int8"] = data.get("nnue_int8", True)
         if type(options["nnue_int8"]) is not bool:
@@ -155,10 +172,13 @@ class Match:
             if self.stopped.is_set():
                 raise InterruptedError
             threads = self.config["threads"]
+            config = None
+            if p.get("algorithm", "").startswith("athenan"):
+                config = dict(settings.defaults("policy"), inference_batch=32)
             if self.exports:
-                engine = arena.engine_from_paths(self.home, self.paths[i], threads)
+                engine = arena.engine_from_paths(self.home, self.paths[i], threads, config)
             else:
-                engine = arena.engine(self.home, {k: p[k] for k in ("nnue", "policy")}, threads)
+                engine = arena.engine(self.home, {k: p[k] for k in ("nnue", "policy")}, threads, config)
             self.engines.append(self.resources.enter_context(engine))
         if self.exports:
             self.temp.cleanup()
@@ -264,6 +284,9 @@ class Match:
                 with self.condition:
                     self._ready()
                     stats = self.data["stats"][side]
+                    for k in ("requests", "simulations", "ubfm_expansions", "descent_expansions"):
+                        if k in report:
+                            stats[k] = stats.get(k, 0) + report[k]
                     stats["moves"] += 1
                     stats["elapsed_ms"] += report["elapsed_ms"]
                     stats.update(model_id=report["model_id"], policy_id=report.get("policy_id"))
@@ -279,7 +302,9 @@ class Match:
         options = {k: p[k] for k in ("mode", "depth", "simulations", "nnue_int8") if k in p}
         if p["mode"] != "ab":
             options["bootstrap"] = p["policy"] is None
-            if p["policy"]:
+            if p.get("algorithm", "puct") != "puct":
+                options["fusion"] = {"tree": settings.tree_options(p)}
+            elif p["policy"]:
                 options["fusion"] = {"tree": {k: p[k] for k in ("moves_left_bonus", "draw_bias")}}
         while True:
             with self.condition:

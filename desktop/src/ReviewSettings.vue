@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, ref } from "vue"
 import { Check, RotateCcw } from "lucide-vue-next"
-import { nnueLabel, type NetworkShape, type Snapshot } from "./model"
+import { type NetworkShape, type Snapshot } from "./model"
 
 type Model = { architecture?: NetworkShape; kind: string; key: string; name: string }
 const props = defineProps<{
@@ -41,14 +42,11 @@ function reset() {
   <div class="review-form">
     <p>{{ variant === "chess" ? "国际象棋" : "中国象棋" }} · 双方共用同一套复盘设置。应用后重新计算当前分支的着法评级和胜率曲线，对战设置保持不变。</p>
     <label>复盘模型
-      <select id="review-nnue" v-model="nnue" :disabled="!ready">
+      <ModelSelect :models="models" id="review-nnue" v-model="nnue" :disabled="!ready">
         <option value="classical">基础评估</option>
         <option v-if="game.external_nnue_variants.includes(variant)" value="external">外部 NNUE</option>
         <option v-if="missing" disabled :value="nnue">原模型不可用，请重新选择</option>
-        <option v-for="m in models" :key="m.key" :value="m.key">
-          {{ nnueLabel(m) }} · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split("-")[1] }}
-        </option>
-      </select>
+      </ModelSelect>
     </label>
     <label v-if="nnue !== 'classical'"><input id="review-int8" type="checkbox" v-model="fast" /> 复盘使用 NNUE 隐藏层 INT8 推理</label>
     <p v-if="error" class="error">{{ error }}</p>

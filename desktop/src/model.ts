@@ -34,6 +34,12 @@ type ScoreParts = { network: number; skip: number; psqt: number }
 export type Report = Prediction & {
   mode?: string
   simulations?: number
+  requests?: number
+  solved?: number | null
+  proof_distance?: number
+  ubfm_expansions?: number
+  descent_expansions?: number
+  halving?: number[]
   in_flight?: number
   effective_batch?: number
   b_rate?: number

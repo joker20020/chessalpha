@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, onUnmounted, ref } from "vue"
 import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
+import { routes, minimax, dualModes, singleTree, helpText, type Route } from "./routes"
 import Board from "./Board.vue"
 import NetworkPrediction from "./NetworkPrediction.vue"
-import { nnueLabel, type NetworkShape, type MatchTarget, type Prediction, type Snapshot, type Variant } from "./model"
+import { type NetworkShape, type MatchTarget, type Prediction, type Snapshot, type Variant } from "./model"
 
 const props = defineProps<{
   game: Snapshot
@@ -11,7 +13,7 @@ const props = defineProps<{
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
 const emit = defineEmits<{ preview: [record: object] }>()
-const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "纯 PUCT" }
+const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 四条路线" }
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const phases = {
   preparing: "正在转换检查点",
@@ -22,9 +24,17 @@ const reasons: Record<string, string> = {
   checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
   perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
 }
-type Model = { architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
+type Model = { algorithm?: Route; architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
 type Player = {
   mode: keyof typeof modes
+  algorithm: Route
+  dual_mode: string
+  gumbel_candidates: number
+  gumbel_scale: number
+  descent_ratio: number
+  policy_bonus: number
+  proof_bonus: number
+  uncertainty: number
   policy: string | null
   nnue: string | null
   nnue_int8: boolean
@@ -52,14 +62,15 @@ type Series = {
   wins: number[]
   draws: number
   truncated: number
-  stats: (Prediction & { moves: number; elapsed_ms: number })[]
+  stats: (Prediction & { moves: number; elapsed_ms: number; requests?: number; simulations?: number })[]
   results: { first: number; winner: number | null; reason: string; plies: number }[]
 }
 const letter = (index: number) => index === 0 ? "A" : "B"
 const colour = (v: Variant) => v === "chess" ? "白" : "红"
 const defaults = (mode: Player["mode"]): Player => ({
   mode, policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
-  moves_left_bonus: .03, draw_bias: 0,
+  moves_left_bonus: .03, draw_bias: 0, algorithm: "puct", dual_mode: "parallel",
+  gumbel_candidates: 16, gumbel_scale: 1, descent_ratio: .35, policy_bonus: .35, proof_bonus: .03, uncertainty: .15,
 })
 const form = ref<Series["config"]>({
   variant: props.game.variant, start: "startpos", games: 2, plies: 512, threads: 2,
@@ -78,12 +89,12 @@ const active = computed(() => ["preparing", "running", "paused", "stopping"].inc
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
 const usesNNUE = (p: Player) => p.mode !== "puct" || !p.policy
+const route = (p: Player) => p.mode === "puct" ? p.algorithm : "puct"
 function supports(p: Player, output: string) {
+  if (route(p) !== "puct") return false
   const names = models.value.find(m => m.key === p.policy)?.outputs
   return p.mode !== "ab" && !!p.policy && (!names || names.includes(output))
 }
-const versionName = (name: string, key: string) => key.startsWith("pt:") ? name :
-  name + " · " + key.slice(0, 6) + "-" + key.split("-")[1]
 const selected = computed(() => form.value.players.flatMap(p =>
   [usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy].filter((k): k is string => !!k)))
 const missing = computed(() => selected.value.some(k => !models.value.some(m => m.key === k)))
@@ -92,7 +103,10 @@ const loading = ref(false)
 const target = ref(props.target)
 const identical = computed(() => {
   const compare = (p: Player) => [
-    p.mode, usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
+    p.mode, route(p),
+    route(p) === "gumbel" && [p.gumbel_candidates, p.gumbel_scale],
+    route(p) === "athenan_plus" && [p.dual_mode, !singleTree(p.dual_mode) && p.descent_ratio, p.policy_bonus, p.proof_bonus, p.uncertainty],
+    usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
     p.mode !== "puct" && p.depth, usesNNUE(p) && !!p.nnue && p.nnue_int8,
     supports(p, "moves_left") && p.moves_left_bonus, supports(p, "draw") && p.draw_bias,
   ]
@@ -100,11 +114,12 @@ const identical = computed(() => {
 })
 function describe(p: Player) {
   return [
-    usesNNUE(p) && (p.nnue ? versionName(p.names!.nnue!, p.nnue) : "基础评估"),
+    usesNNUE(p) && (p.nnue ? p.names!.nnue : "基础评估"),
     p.nnue && (p.nnue_int8 ? "INT8" : "FP32"),
-    p.mode !== "ab" && (p.policy ? versionName(p.names!.policy!, p.policy) : "无权重引导"),
+    p.mode !== "ab" && (p.policy ? p.names!.policy : "无权重引导"),
     p.mode !== "puct" && "深度 " + p.depth,
-    p.mode !== "ab" && p.simulations + " 次模拟",
+    p.mode !== "ab" && p.simulations + (minimax(route(p)) ? " 次扩展" : " 次模拟"),
+    route(p) === "athenan_plus" && dualModes[p.dual_mode],
     supports(p, "moves_left") && "步数偏好 " + p.moves_left_bonus,
     supports(p, "draw") && "和棋偏好 " + p.draw_bias,
   ].filter(Boolean).join(" · ")
@@ -149,6 +164,10 @@ async function refreshModels(changeVariant = false) {
         return
       }
       const a = defaults(model.kind === "policy" ? "puct" : "ab")
+      if (model.algorithm && routes[model.algorithm]) {
+        a.algorithm = model.algorithm
+        a.simulations = routes[a.algorithm].budget
+      }
       a[model.kind] = model.key
       form.value.players = [a, defaults("ab")]
       target.value = undefined
@@ -241,6 +260,7 @@ onUnmounted(() => {
     </div>
     <textarea v-if="position === 'custom'" id="match-fen" aria-label="起始 FEN"
       v-model="fen" required rows="2" spellcheck="false" />
+    <small>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
     <div class="contestants">
       <section v-for="(player, i) in form.players" :key="i">
         <div class="row">
@@ -252,24 +272,44 @@ onUnmounted(() => {
             <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
           </select>
         </label>
+        <template v-if="player.mode === 'puct'">
+          <label>算法路线
+            <select :id="'match-route-' + i" v-model="player.algorithm"
+              @change="player.simulations = routes[player.algorithm].budget">
+              <option v-for="(r, key) in routes" :key="key" :value="key">{{ r.name }}</option>
+            </select>
+          </label>
+          <small>{{ routes[player.algorithm].hint }}</small>
+          <details v-if="player.algorithm === 'athenan_plus'">
+            <summary>增强参数 · {{ dualModes[player.dual_mode] }}</summary>
+            <label>双树调度<select v-model="player.dual_mode">
+              <option v-for="(name, key) in dualModes" :key="key" :value="key">{{ name }}</option>
+            </select></label>
+            <small>{{ helpText.dual_mode }}</small>
+            <label v-if="!singleTree(player.dual_mode)" :title="helpText.descent_ratio">Descent 预算占比
+              <input type="number" v-model.number="player.descent_ratio" min="0" max="0.9" step="any" required /></label>
+            <label :title="helpText.policy_bonus">策略引导强度<input type="number" v-model.number="player.policy_bonus" min="0" max="5" step="any" required /></label>
+            <label :title="helpText.proof_bonus">胜负证明引导<input type="number" v-model.number="player.proof_bonus" min="0" max="2" step="any" required /></label>
+            <label :title="helpText.uncertainty">估值变化奖励<input type="number" v-model.number="player.uncertainty" min="0" max="2" step="any" required /></label>
+          </details>
+          <details v-if="player.algorithm === 'gumbel'">
+            <summary>淘汰参数 · {{ player.gumbel_candidates }} 候选</summary>
+            <label :title="helpText.gumbel_candidates">根候选上限<input type="number" v-model.number="player.gumbel_candidates" min="2" max="128" required /></label>
+            <label :title="helpText.gumbel_scale">价值缩放<input type="number" v-model.number="player.gumbel_scale" min=".01" max="10" step="any" required /></label>
+          </details>
+        </template>
         <label v-if="usesNNUE(player)">局面评估
-          <select :id="'match-nnue-' + i" v-model="player.nnue">
+          <ModelSelect :models="models.filter(m => m.kind === 'nnue')" :id="'match-nnue-' + i" v-model="player.nnue">
             <option :value="null">基础评估</option>
-            <option v-for="m in models.filter(m => m.kind === 'nnue')" :key="m.key" :value="m.key">
-              {{ m.job ? "" : nnueLabel(m) + " · " }}{{ versionName(m.name, m.key) }}
-            </option>
-          </select>
+          </ModelSelect>
         </label>
         <label v-if="usesNNUE(player) && player.nnue" class="precision">
           <input type="checkbox" :id="'match-int8-' + i" v-model="player.nnue_int8" />NNUE 隐藏层 INT8 推理
         </label>
         <label v-if="player.mode !== 'ab'">策略与价值
-          <select :id="'match-policy-' + i" v-model="player.policy">
+          <ModelSelect :models="models.filter(m => m.kind === 'policy')" :id="'match-policy-' + i" v-model="player.policy">
             <option :value="null">无权重引导</option>
-            <option v-for="m in models.filter(m => m.kind === 'policy')" :key="m.key" :value="m.key">
-              {{ versionName(m.name, m.key) }}{{ m.outputs?.includes("draw") ? " · WDL" : "" }}{{ m.outputs?.includes("moves_left") ? " · 剩余步数" : "" }}
-            </option>
-          </select>
+          </ModelSelect>
         </label>
         <small v-if="!usesNNUE(player)">纯 PUCT 直接使用策略网络的价值输出。</small>
         <details v-if="supports(player, 'moves_left') || supports(player, 'draw')">
@@ -286,7 +326,7 @@ onUnmounted(() => {
           <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
             <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
           </label>
-          <label v-if="player.mode !== 'ab'">每步模拟上限
+          <label v-if="player.mode !== 'ab'">{{ minimax(route(player)) ? "每步扩展上限" : "每步模拟上限" }}
             <input :id="'match-sims-' + i" type="number" v-model.number="player.simulations" min="1" max="1000000" required />
           </label>
         </div>
@@ -318,7 +358,7 @@ onUnmounted(() => {
   <div v-else-if="series" id="match-live" :data-state="series.state">
     <div class="scoreboard">
       <div v-for="(p, i) in series.config.players" :key="i" :class="{ right: i }">
-        <h3>AI {{ letter(i) }} · {{ modes[p.mode] }}</h3>
+        <h3>AI {{ letter(i) }} · {{ p.mode === "puct" ? routes[p.algorithm].name : modes[p.mode] }}</h3>
         <small :title="describe(p)">{{ describe(p) }}</small>
       </div>
       <strong id="match-score">{{ score }}</strong>
@@ -348,6 +388,8 @@ onUnmounted(() => {
         <div class="row">
           <span v-for="(stat, i) in series.stats" :key="i">
             {{ letter(i) }} 平均用时 {{ stat.moves ? Math.round(stat.elapsed_ms / stat.moves) + " ms" : "—" }}
+            <small v-if="stat.moves && stat.simulations"><br />每步 {{ (stat.simulations / stat.moves).toFixed(1) }}
+              {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次网络估值</small>
           </span>
         </div>
         <NetworkPrediction v-for="(stat, i) in series.stats" :key="i" :prediction="stat"

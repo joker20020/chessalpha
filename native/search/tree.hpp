@@ -1,5 +1,5 @@
 #pragma once
-#include "fusion.hpp"
+#include "gumbel.hpp"
 
 namespace ca::mcts {
 enum class Point { Reserved, Collision, Inference, Tactical, Admission, Admitted, Committed, Review };
@@ -60,6 +60,8 @@ struct Tree {
     Progress& progress;
     const Config& cfg;
     Node root;
+    Gumbel gumbel;
+    int limit=cfg.simulations;
     pv::Time deadline;
     std::atomic<uint64_t> serial{0};
     std::mutex arena_mutex;
@@ -97,9 +99,9 @@ struct Tree {
     }
     bool ticket() {
         std::unique_lock lock(root.mutex);
-        wait(root,lock,[&]{return !accepting || progress.completed>=cfg.simulations ||
-            progress.completed+progress.outstanding<cfg.simulations;});
-        if (!accepting || stopped() || progress.completed>=cfg.simulations) return false;
+        wait(root,lock,[&]{return !accepting || progress.completed>=limit ||
+            progress.completed+progress.outstanding<limit;});
+        if (!accepting || stopped() || progress.completed>=limit) return false;
         ++progress.outstanding;
         return true;
     }
@@ -160,7 +162,8 @@ public:
     }
     // All calls below that read or reserve an edge hold its parent's lock.
     Edge& reserve(Node& n) {
-        auto& e=TreePolicy::select(n.edges,tree.cfg,n.value,n.moves_left,n.draw,steps.size());
+        auto& e=tree.cfg.algorithm=="gumbel"?tree.gumbel.select(n,tree.cfg,steps.empty()):
+            TreePolicy::select(n.edges,tree.cfg,n.value,n.moves_left,n.draw,steps.size());
         if (!e.child) e.child=tree.allocate();
         steps.emplace_back(&n,&e);
         ++e.i;

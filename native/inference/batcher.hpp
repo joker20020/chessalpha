@@ -136,6 +136,34 @@ public:
         });
     }
 #endif
+    // Enqueue siblings together. Even when the queue is smaller than a
+    // legal move list, device workers can drain it while the caller waits.
+    std::vector<Delivery> siblings(Batch inputs,uint64_t generation,Time deadline,
+                                   std::stop_token stop,bool play) {
+        std::vector<Ptr> pending;
+        std::stop_callback wake(stop,[this]{changed.notify_all();});
+        std::unique_lock lock(mutex);
+        auto wait=[&](auto ready) {
+            if (deadline==Time::max()) changed.wait(lock,stop,ready);
+            else changed.wait_until(lock,stop,deadline,ready);
+            if (closing || stop.stop_requested() || Clock::now()>=deadline) throw Interrupted{};
+        };
+        for (auto& input:inputs) {
+            wait([&]{return closing || queue.size()<capacity;});
+            auto r=std::make_shared<Request>(Request{generation,pending.size(),std::move(input),
+                                                Clock::now(),deadline,stop,play,false,{},{}});
+            pending.push_back(r);
+            queue.push_back(r);
+            changed.notify_all();
+        }
+        std::vector<Delivery> results;
+        for (auto& r:pending) {
+            wait([&]{return closing || r->done;});
+            if (r->error) std::rethrow_exception(r->error);
+            results.push_back(std::move(r->delivery));
+        }
+        return results;
+    }
     Delivery get(Input input,uint64_t generation,uint64_t token,Time deadline,
                  std::stop_token stop,bool play) {
         auto r=std::make_shared<Request>(Request{generation,token,std::move(input),Clock::now(),

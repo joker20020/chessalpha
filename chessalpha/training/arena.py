@@ -146,7 +146,8 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
         evaluation = {
             **config,
             "inference_gpus": 1,
-            "inference_batch": min(config["inference_batch"] or 8, config["eval_threads"]),
+            "inference_batch": (config["inference_batch"] or 32) if config.get("algorithm", "").startswith("athenan")
+                               else min(config["inference_batch"] or 8, config["eval_threads"]),
         }
         engines = [
             stack.enter_context(engine(home, s, config["eval_threads"], evaluation))

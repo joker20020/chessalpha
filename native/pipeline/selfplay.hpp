@@ -180,6 +180,17 @@ class Producer {
                         {"q",report.at("root_q")},{"draw",report.at("root_draw")},
                         {"b_triggers",report.at("b_triggers")},{"d_nodes",report.at("d_nodes")},
                         {"in_flight",report.at("in_flight")}});
+                    if (gen.cfg.algorithm!="puct") {
+                        auto& step=steps.back();
+                        step["policy"]=Json::array();
+                        for (auto& e:report.at("visits"))
+                            step["policy"].push_back({e.at("action"),e.at("pi")});
+                        if (gen.cfg.minimax()) {
+                            step["main_expansions"]=report.at("simulations").get<int>()-
+                                (report.at("ubfm_expansions")>0?report.at("descent_expansions").get<int>():0);
+                            if (report.contains("tree_samples")) step["tree_samples"]=report.at("tree_samples");
+                        }
+                    }
                     p.make(m);
                     result=p.adjudicate(p.legal());
                     return;
@@ -225,7 +236,7 @@ class Producer {
         else decode<Chess>(game,gen.meta);
         if (write) publish(shard(gen.dir,index),data);
         committed.emplace(index,entry(game,data));
-        rows+=int(game.at("steps").size());
+        rows+=committed.at(index).at("rows").get<int>();
         truncated+=game.at("result")=="*";
         progress();
     }

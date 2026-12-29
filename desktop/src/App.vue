@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { routes, minimax, type Route } from "./routes"
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
 import { invoke } from "@serpens-app/api/core"
 import { listen } from "@serpens-app/api/event"
@@ -110,7 +111,9 @@ const engine = computed(() => {
   return !selected || selected === "auto" ? hasPolicy.value ? "hybrid" : "ab" : selected
 })
 const engines = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "PUCT" }
+const route = computed(() => (engine.value === "puct" ? config.value.algorithm || "puct" : "puct") as Route)
 const engineLabel = computed(() => {
+  if (engine.value === "puct") return routes[route.value].short
   if (engine.value !== "hybrid") return engines[engine.value]
   if (config.value.ab_nodes === 0) return "MCTS · 无 AB"
   return config.value.root_verify === false ? "MCTS · B" : engines.hybrid
@@ -575,8 +578,12 @@ onUnmounted(() => {
         <NnueDetails v-if="game.nnue?.breakdown && (engine === 'ab' || config.bootstrap || (engine === 'hybrid' && config.ab_nodes !== 0))"
           :data="game.nnue" :fast="config.nnue_int8 !== false" />
         <div v-if="report?.mode" class="tree-stats" id="tree-stats" :title="report.policy_id">
-          <span>模拟 {{ report.simulations }} · 在途 {{ report.in_flight }}</span>
-          <span>批量 {{ report.effective_batch?.toFixed(1) }} · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</span>
+          <span>{{ minimax(route) ? "扩展" : "模拟" }} {{ report.simulations }} · 估值 {{ report.requests }}</span>
+          <span>批量 {{ report.effective_batch?.toFixed(1) }}<template v-if="report.mode === 'hybrid'"> · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</template></span>
+          <div v-if="report.halving">根候选 {{ report.halving.join(" → ") }}</div>
+          <div v-if="report.ubfm_expansions != null">UBFM {{ report.ubfm_expansions }} · Descent {{ report.descent_expansions }}
+            <template v-if="report.solved != null"> · 已证{{ ["负", "和", "胜"][report.solved + 1] }} · {{ report.proof_distance }} 手</template>
+          </div>
           <div v-if="report.mode === 'hybrid'">
             D · {{ report.d_depth }} 层 · {{ decisions[report.d_reason ?? ''] ?? '搜索中' }}
             <template v-if="report.d_reason === 'stable_lead'">{{ report.champion }} → {{ report.bestmove }}</template>

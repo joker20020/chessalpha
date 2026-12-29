@@ -27,6 +27,7 @@ FIELDS["nnue_int8"] = {
     "group": "Alpha-Beta 搜索", "modes": ("ab", "hybrid", "puct"),
     "label": "NNUE 隐藏层 INT8 加速", "default": True,
 }
+include(("algorithm", *settings.ROUTE_KEYS["gumbel"], *settings.ROUTE_KEYS["athenan_plus"]), "puct")
 BASIC = {"depth", "time_ms", "threads", "mode", "simulations", "bootstrap"}
 
 
@@ -45,7 +46,10 @@ def validate(config):
             raise ValueError(f"搜索参数 {key} 超出范围")
     for key in config.keys() & FIELDS.keys():
         spec, value = FIELDS[key], config[key]
-        if "min" not in spec:
+        if "choices" in spec:
+            if value not in spec["choices"]:
+                raise ValueError(spec["label"] + " 无效")
+        elif "min" not in spec:
             if type(value) is not bool:
                 raise ValueError(spec["label"] + " 必须为开关")
         elif (
@@ -77,11 +81,13 @@ def options(config, has_policy):
         opts["fusion"] = {"tree": settings.tree_options(values)}
         opts["parallel"] = {k: values[k] for k in ("virtual_loss", "virtual_visits")}
     else:
+        values["algorithm"] = "puct"
         verify = values["root_verify"] and values["ab_nodes"] > 0
         values.update(seed=42, eval_verify=verify, verify_depth=config["depth"])
         opts.update(settings.search(values, evaluation=True))
         if not verify:
             opts["fusion"]["final"] = {"strategy": "visits"}
     # A user-selected zero overrides the native play default.
-    opts["fusion"].setdefault("tree", {})["moves_left_bonus"] = values["moves_left_bonus"]
+    if values["algorithm"] == "puct":
+        opts["fusion"].setdefault("tree", {})["moves_left_bonus"] = values["moves_left_bonus"]
     return opts

@@ -24,6 +24,52 @@ class Management(unittest.TestCase):
             action, {"version": self.studio.version, "variant": "chess", **p}
         )
 
+    def test_model_inventory_identifies_imports_and_original_ids(self):
+        for number, imported in enumerate((False, True), 1):
+            key = "a" * 32 + f"-{number}"
+            registry.write(registry.version_dir(self.home, key) / "version.json", dict(
+                key=key, id=f"policy-{number}", name="named", kind="policy",
+                variant="chess", created=number, metrics={}, imported=imported,
+            ))
+        rows = self.call("training.inventory")
+        self.assertEqual([(r["id"], r["imported"]) for r in rows],
+                         [("policy-2", True), ("policy-1", False)])
+        self.assertIn("外部导入", rows[0]["group"])
+        self.assertIn("named", rows[0]["display"])
+
+    def test_model_labels_distinguish_rounds_jobs_and_renames(self):
+        first, second = "a" * 32, "a" * 6 + "b" * 26
+        registry.write(self.home / "jobs" / first / "config.json", dict(kind="rounds"))
+        registry.write(self.home / "library.json", {
+            "job." + first: {"name": "长训"},
+            "model." + first + "-9": {"name": "候选"},
+            "model." + second + "-9": {"name": "候选"},
+        })
+        registry.write(self.home / "current.json", dict(selected=dict(policy=first + "-9", nnue=None)))
+        for uid, number in [(first, 9), (first, 10), (second, 9)]:
+            key = f"{uid}-{number}"
+            registry.write(registry.version_dir(self.home, key) / "version.json", dict(
+                key=key, id="ca-pv-v1-old", kind="policy", variant="chess", created=number, metrics={},
+                architecture=dict(model_channels=128, model_blocks=10, se_ratio=8),
+            ))
+        options = self.call("match.models")
+        names = {m["key"]: m["name"] for m in options}
+        self.assertEqual(len(set(names.values())), 3)
+        self.assertTrue(next(m for m in options if m["selected"])["group"].startswith("长训"))
+        for fragment in ("候选", "第9轮", "PUCT", "128×10"):
+            self.assertIn(fragment, names[first + "-9"])
+        self.assertNotIn("PUCT", names[second + "-9"])
+        self.assertEqual(names, {m["key"]: m["display"] for m in self.call("training.inventory")})
+        self.assertEqual(names, {m["key"]: m["display"] for m in self.call("training.status")["versions"]})
+        self.assertNotIn("display", registry.catalog(self.home)["versions"][0])
+        self.call("training.manage", category="model", key=first + "-9", op="edit", name="", note="留作对比")
+        row = next(m for m in self.call("training.inventory") if m["key"] == first + "-9")
+        self.assertEqual(row["alias"], "")
+        self.assertEqual(row["note"], "留作对比")
+        self.assertNotIn("候选", row["display"])
+        self.assertIn("第9轮", row["display"])
+        self.assertTrue(row["selected"])
+
     def test_source_desktop_shares_project_runs_with_cli(self):
         project = self.root / "source"
         with patch.object(league, "ROOT", project):

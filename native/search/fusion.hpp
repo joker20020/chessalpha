@@ -5,7 +5,16 @@
 #include <random>
 
 namespace ca::mcts {
+using Dispatch=std::function<void(int,std::function<void(int)>)>;
+template<class P>
+double normalized(int cp) { return std::tanh(cp/(P::W==9?600.:400.)); }
+
 using Json=nlohmann::json;
+inline const char* selfplay_decision(std::string_view algorithm) {
+    if (algorithm=="gumbel") return "sequential_halving";
+    if (algorithm=="athenan" || algorithm=="athenan_plus") return "safe_sample";
+    return "visit_sample";
+}
 inline void require(bool ok,const std::string& field) {
     if (!ok) throw std::invalid_argument("invalid or unsupported "+field);
 }
@@ -47,6 +56,10 @@ struct Config {
     double moves_left_bonus=0,draw_bias=0;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
     bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true;
+    std::string algorithm="puct",dual_mode="parallel";
+    int candidates=16,tree_samples=4;
+    double gumbel_scale=1.,policy_bonus=.35,proof_bonus=.03,descent_ratio=.35,uncertainty=.15;
+    bool minimax() const {return algorithm=="athenan" || algorithm=="athenan_plus";}
     Json plan;
 
     static Config parse(const Json& j,int max,bool network) {
@@ -94,7 +107,35 @@ struct Config {
             if (std::string_view(slot)=="leaf" && c.tactical)
                 keys(part,"fusion.leaf",{"strategy","nodes","depth","mix","disagreement","on_check","on_capture","on_threat","on_disagreement"});
             else if (std::string_view(slot)=="tree") {
-                keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction","moves_left_bonus","draw_bias"});
+                keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction","moves_left_bonus","draw_bias",
+                    "gumbel_candidates","gumbel_scale","dual_mode","tree_samples","policy_bonus",
+                    "descent_ratio","uncertainty","proof_bonus"});
+                c.algorithm=part.value("strategy","puct");
+                if (c.algorithm!="puct") {
+                    require(!c.tactical && (c.minimax() || c.algorithm=="gumbel"),"fusion.tree.strategy");
+                    c.noise=0;
+                    auto& tree=f[slot];
+                    if (c.minimax()) {
+                        c.tree_samples=param(part,"tree_samples",4,0,16);
+                        tree["tree_samples"]=c.tree_samples;
+                        if (c.algorithm=="athenan_plus") {
+                            c.dual_mode=part.value("dual_mode","parallel");
+                            require(c.dual_mode=="parallel" || c.dual_mode=="serial" || c.dual_mode=="adaptive" ||
+                                    c.dual_mode=="ubfm" || c.dual_mode=="descent","dual_mode");
+                            c.proof_bonus=param(part,"proof_bonus",.03,0.,2.);
+                            c.policy_bonus=param(part,"policy_bonus",.35,0.,5.);
+                            c.descent_ratio=param(part,"descent_ratio",.35,0.,.9);
+                            c.uncertainty=param(part,"uncertainty",.15,0.,2.);
+                            tree.update({{"dual_mode",c.dual_mode},{"policy_bonus",c.policy_bonus},{"proof_bonus",c.proof_bonus},
+                                {"descent_ratio",c.descent_ratio},{"uncertainty",c.uncertainty}});
+                        }
+                    } else {
+                        c.candidates=param(part,"gumbel_candidates",16,2,128);
+                        c.gumbel_scale=param(part,"gumbel_scale",1.,.01,10.);
+                        tree.update({{"gumbel_candidates",c.candidates},{"gumbel_scale",c.gumbel_scale}});
+                    }
+                    continue;
+                }
                 c.cpuct_factor=param(part,"cpuct_factor",0.,0.,100.);
                 c.cpuct_base=param(part,"cpuct_base",19652.,1.,1.e8);
                 c.fpu_reduction=param(part,"fpu_reduction",0.,0.,2.);
@@ -117,10 +158,11 @@ struct Config {
         c.on_threat=leaf.value("on_threat",true);
         c.on_disagreement=leaf.value("on_disagreement",true);
         auto final=f.value("final",Json::object());
-        auto choice=final.value("strategy",c.self?"visit_sample":
-                                (profile=="play" && c.tactical?"root_verify":"visits"));
+        const auto decision=c.self?selfplay_decision(c.algorithm):
+            c.minimax()?"safe":c.algorithm=="gumbel"?"sequential_halving":"visits";
+        auto choice=final.value("strategy",profile=="play" && c.tactical?"root_verify":decision);
         c.verify=choice=="root_verify";
-        require(c.self?choice=="visit_sample":choice=="visits" || (c.verify && c.tactical),"fusion.final.strategy");
+        require(choice==decision || (!c.self && c.verify && c.tactical),"fusion.final.strategy");
         if (c.verify) {
             keys(final,"fusion.final",{"strategy","depth","reserve","margin","top_k"});
             c.depth=param(final,"depth",param(j,"depth",4,1,32),1,32);

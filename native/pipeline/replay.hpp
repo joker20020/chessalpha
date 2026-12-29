@@ -1,5 +1,6 @@
 #pragma once
 #include "notation.hpp"
+#include "../search/fusion.hpp"
 #include "../include/chessalpha.h"
 #include <nlohmann/json.hpp>
 #include <random>
@@ -31,9 +32,13 @@ inline Json unpack(const std::string& data) {
     return Json::parse(data.begin()+16,data.end());
 }
 inline Json entry(const Json& game,const std::string& data) {
-    return {{"id",game.at("id")},{"index",game.at("index")},{"rows",game.at("steps").size()},
+    size_t extra=0;
+    for (auto& step:game.at("steps")) if (step.contains("tree_samples")) extra+=step.at("tree_samples").size();
+    Json info={{"id",game.at("id")},{"index",game.at("index")},{"rows",game.at("steps").size()+extra},
             {"result",game.at("result")},{"reason",game.at("reason")},
             {"bytes",data.size()},{"crc",checksum(data)}};
+    if (extra) info["internal"]=extra;
+    return info;
 }
 inline File shard(const File& dir,int index) {
     return dir/("game-"+std::to_string(index)+".capv");
@@ -58,12 +63,16 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
     int index=game.at("index").get<int>();
     const auto& steps=game.at("steps");
     auto result=game.at("result").get<std::string>();
+    auto& tree=meta.at("plan").at("fusion").at("tree");
+    auto route=tree.at("strategy").get<std::string>();
+    bool minimax=route=="athenan" || route=="athenan_plus";
+    check(minimax || route=="puct" || route=="gumbel");
     check(game.at("meta")==meta && meta.at("schema")==1 && meta.at("encoding")==1 &&
           meta.at("rules")==P::rules && meta.at("variant")==P::variant &&
           meta.at("plan").at("profile")=="selfplay" && (meta.at("plan").at("mode")=="hybrid" ||
            (meta.at("plan").at("mode")=="puct" && meta.at("plan").at("bootstrap")==false)) &&
           meta.at("plan").at("exploration")==true && meta.at("generator")=="ca-selfplay-v1" &&
-          meta.at("plan").at("fusion").at("final").at("strategy")=="visit_sample" &&
+          meta.at("plan").at("fusion").at("final").at("strategy")==mcts::selfplay_decision(route) &&
           meta.at("plan").at("fusion").at("leaf").at("strategy")==(meta.at("plan").at("mode")=="hybrid"?"tactical_leaf":"network") &&
           index>=0 && index<meta.at("games").get<int>() &&
           game.at("id")==meta.at("run").get<std::string>()+"-"+std::to_string(index) &&
@@ -96,6 +105,13 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
         std::unordered_set<int> unique;
         uint64_t sum=0;
         auto total=step.at("simulations").get<uint64_t>();
+        if (minimax) {
+            auto main=step.at("main_expansions").get<uint64_t>();
+            check(main>0 && main<=total);
+            // Each child is evaluated once at root expansion, then once
+            // per additional main-tree expansion on its line.
+            total=legal.size()+main-1;
+        }
         for (auto& pair:step.at("visits")) {
             check(pair.is_array() && pair.size()==2 && pair[0].is_number_unsigned() &&
                   pair[0]<=(P::W==9?8099:4183) && pair[1].is_number_unsigned() &&
@@ -109,6 +125,48 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
         }
         auto action=step.at("action").get<int>();
         check(sum==total && unique.count(action));
+        if (route!="puct") {
+            auto& pi=step.at("policy");
+            check(pi.is_array() && pi.size()==row.legal.size());
+            double mass=0;
+            row.policy.clear();
+            for (size_t k=0;k<pi.size();++k) {
+                auto& pair=pi.at(k);
+                check(pair.is_array() && pair.size()==2 && pair.at(0)==row.legal[k]);
+                auto weight=pair.at(1).get<double>();
+                check(weight>=0 && weight<=1);
+                mass+=weight;
+                row.policy.emplace_back(row.legal[k],float(weight));
+            }
+            check(std::abs(mass-1)<1e-6);
+        }
+        if (step.contains("tree_samples")) {
+            auto& samples=step.at("tree_samples");
+            check(minimax && samples.is_array() && samples.size()<=16 && samples.size()<=tree.at("tree_samples"));
+            for (auto& sample:samples) {
+                check(sample.is_array() && sample.size()==3 && sample[0].is_array() &&
+                      !sample[0].empty() && sample[0].size()<=64);
+                auto branch=p.fork();
+                for (auto& id:sample[0]) {
+                    auto moves=branch.legal();
+                    check(!branch.adjudicate(moves).over() && id.is_number_unsigned() && id<8100);
+                    branch.make(pv::decode<P>(id.get<int>(),branch.state().black,moves));
+                }
+                auto moves=branch.legal();
+                check(!branch.adjudicate(moves).over());
+                Row internal{};
+                internal.remaining=-1; // value-only, no observed outcome, policy or duration
+                internal.q=sample[1].get<float>();
+                internal.draw=sample[2].get<float>();
+                check(std::abs(internal.q)<=1 && (internal.draw==-1 || (internal.draw>=0 &&
+                      std::abs(internal.q)+internal.draw<=1.00001f)));
+                if (rows) {
+                    for (auto m:moves) internal.legal.push_back(pv::action<P>(m,branch.state().black));
+                    internal.input=pv::planes(branch);
+                    rows->push_back(std::move(internal));
+                }
+            }
+        }
         auto move=pv::decode<P>(action,black,legal);
         check(step.at("move")==P::text(move));
         if (rows) {
@@ -221,7 +279,7 @@ public:
             size_t rows=0,truncated=0,index=0;
             for (auto& info:manifest.at("games")) {
                 check(info.at("index")==index++ && info.at("rows").is_number_unsigned() &&
-                      info.at("rows")>0 && info.at("rows")<=2048 &&
+                      info.at("rows")>0 && info.at("rows")<=2048*17 &&
                       ids.insert(info.at("id").get<std::string>()).second);
                 rows+=info.at("rows").get<size_t>();
                 truncated+=info.at("result")=="*";

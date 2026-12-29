@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ..bindings import Runtime
 from ..training import registry
-from . import checkpoints, matches, search
+from . import checkpoints, matches, search, validation
 from .records import Records
 from .review import Review
 from .training import Trainer
@@ -25,6 +25,7 @@ class Studio:
         self.lock = RLock()
         self.trainer = Trainer(db, project_runs=project_runs)
         self.match = None
+        self.validations = {}
         self.default_models = {
             v: file
             for v in ("chess", "xiangqi")
@@ -301,6 +302,22 @@ class Studio:
                 raise RuntimeError("session closed")
             if action == "search.parameters":
                 return search.FIELDS
+            if action.startswith("validation."):
+                home = registry.namespace(self.trainer.root, params["variant"])
+                job = self.validations.get(home)
+                if action == "validation.history":
+                    return validation.history(home)
+                if action == "validation.start":
+                    if job and job.worker.is_alive():
+                        raise ValueError("该棋种正在验证，请先停止或等待完成")
+                    job = validation.Validation(home, params, self.trainer.interpreter)
+                    job.worker.start()
+                    self.validations[home] = job
+                elif action == "validation.stop" and job:
+                    job.stop()
+                elif action != "validation.status":
+                    raise ValueError("没有可操作的验证任务")
+                return job.snapshot() if job else {"state": "idle"}
             if action == "match.models":
                 home = registry.namespace(self.trainer.root, params["variant"])
                 rows = matches.catalog(home)
@@ -406,6 +423,8 @@ class Studio:
             self.review.cancel()
             self._invalidate()
             workers = list(self.watchers)
+        for validation_job in self.validations.values():
+            validation_job.close()
         self.review.close()
         for worker in workers:
             worker.join()

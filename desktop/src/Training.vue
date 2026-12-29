@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModelSelect from "./ModelSelect.vue"
 import { nextTick, computed, onMounted, onUnmounted, ref, watch } from "vue"
 import {
   Play,
@@ -10,15 +11,23 @@ import {
   SlidersHorizontal,
   ArrowRight,
   ChevronLeft,
+  ChevronRight,
 } from "lucide-vue-next"
+import { routes, dualModes, minimax, relevant, helpText, type Route } from "./routes"
 import DataManager from "./DataManager.vue"
 import TeacherSelect from "./TeacherSelect.vue"
 import ModelExport from "./ModelExport.vue"
+import ModelFilters from "./ModelFilters.vue"
+import { useModelFilters } from "./modelFilters"
 import Presets from "./Presets.vue"
-import { nnueLabel, nnueFeatures, type MatchTarget, type Variant } from "./model"
+import { nnueFeatures, type MatchTarget, type Variant } from "./model"
 
 type Model = {
+  display?: string
+  group?: string
   name?: string
+  note?: string
+  algorithm?: Route
   key: string
   kind: "policy" | "nnue"
   id: string
@@ -64,7 +73,9 @@ type Job = {
   truncated_rate?: number
   policy_id?: string
   selfplay_eval?: string
+  algorithm?: Route
   model_id?: string
+  internal_rows?: number
   q_rows?: number
   pruned_models?: number
   retention_warning?: string
@@ -121,7 +132,7 @@ const names = { xiangqi: "中国象棋", chess: "国际象棋" }
 const tasks = { nnue: "局面评估", policy: "策略与价值", generate: "只生成棋谱", rounds: "自博弈训练" }
 const help = {
   nnue: "推荐入门。用棋谱训练 NNUE，让引擎判断哪一方占优。",
-  policy: "学习下一步走法和胜负。实战棋谱模仿棋手，自博弈数据学习搜索的访问比例。",
+  policy: "学习下一步走法和胜负。实战棋谱模仿棋手，自博弈数据学习搜索策略与价值。",
   generate: "让 AI 自己下棋，保存对局与搜索分布。完成后可选择「策略与价值」训练。",
   rounds: "每轮依次下棋、训练策略网络并校验导出的模型。可选择是否进行配对评测。",
 }
@@ -145,6 +156,22 @@ const phases: Record<string, string> = {
 }
 const kind = ref<keyof typeof tasks>("nnue")
 const info = ref<Status>()
+const modelQuery = ref("")
+const { category: modelCategory, source: modelSource, rows: filteredModels, counts: modelCounts, reset: resetFilters } =
+  useModelFilters(computed(() => (info.value?.versions ?? []).map(m => ({
+    ...m, selected: info.value?.selected[m.kind] === m.key,
+  }))), modelQuery)
+const modelPage = ref(1)
+const modelPageSize = ref(6)
+const modelPages = computed(() => Math.max(1, Math.ceil(filteredModels.value.length / modelPageSize.value)))
+const modelOffset = computed(() => (modelPage.value - 1) * modelPageSize.value)
+const pageModels = computed(() => filteredModels.value.slice(modelOffset.value, modelOffset.value + modelPageSize.value))
+watch([modelCategory, modelSource, modelQuery, modelPageSize], () => { modelPage.value = 1 })
+watch(modelPages, pages => { modelPage.value = Math.min(pages, modelPage.value) })
+function resetModels() {
+  resetFilters()
+  modelPage.value = 1
+}
 const job = computed(() => info.value?.job)
 function inferenceUsage(devices?: number[], rows?: number[]) {
   return devices?.map((id, i) => `GPU ${id} · ${(rows?.[i] ?? 0).toLocaleString()} 次`).join("，")
@@ -187,6 +214,7 @@ type Form = Record<string, number | boolean | string>
 type Field = {
   group: string
   modes: string[]
+  choices?: string[]
   label: string
   min?: number
   max?: number
@@ -201,6 +229,7 @@ type PresetData = {
   stage?: number
 }
 type Schema = {
+  algorithm_presets: (PresetData & { id: string; name: string })[]
   px0: Form
   px0_stages: (PresetData & { id: string; name: string })[]
   quick: Record<string, Form>
@@ -210,7 +239,7 @@ type Schema = {
 const schema = ref<Schema>()
 const px0Stages = computed(() => {
   if (kind.value !== "rounds") return
-  const presets = schema.value?.px0_stages
+  const presets = schema.value && [...schema.value.px0_stages, ...schema.value.algorithm_presets]
   if (info.value?.component !== "cpu") return presets
   return presets?.map(preset => ({
     ...preset,
@@ -228,15 +257,36 @@ const evaluator = computed({
   get: () => evaluators.value[formKey.value] ?? "current",
   set: (value: string) => { evaluators.value[formKey.value] = value },
 })
-const pure = computed(() => generating.value && evaluator.value === "pure")
+const route = computed(() => (fields.value.algorithm || "puct") as Route)
+const pure = computed(() => route.value !== "puct" || (generating.value && evaluator.value === "pure"))
+const routePreset = computed(() => px0Stages.value?.find(p => p.fields.algorithm === route.value))
+const focusedHelp = ref("")
+function chooseRoute(key: Route) {
+  if (key === route.value) return
+  focusedHelp.value = ""
+  stages.value[formKey.value] = 0
+  const preset: Form | undefined = px0Stages.value?.find(p => p.fields.algorithm === key)?.fields
+  const f = fields.value
+  f.algorithm = key
+  f.simulations = routes[key].budget
+  f.eval_simulations = routes[key].budget
+  f.tactical_simulations = routes[key].budget * 2
+  if (key !== "puct") evaluator.value = "pure"
+  if (preset) for (const k of ["q_ratio", "policy_weight", "moves_weight", "tree_weight", "tree_samples"])
+    f[k] = preset[k]
+  if (key === "athenan_plus" && +f.workers_per_tree === 1 && +f.threads >= +f.active * 2)
+    f.workers_per_tree = 2
+}
 const nnues = computed(() => info.value?.versions.filter(m => m.kind === "nnue") ?? [])
+const currentPolicy = computed(() => info.value?.versions.find(m => m.key === info.value?.selected.policy)?.display ?? "策略与价值")
 const currentEvaluator = computed(() => {
   const key = info.value?.selected.nnue
-  return key ? "NNUE " + key.slice(0, 6) + "-" + key.split("-")[1] : "基础评估"
+  return key ? nnues.value.find(m => m.key === key)?.display ?? "NNUE" : "基础评估"
 })
 const stages = ref<Record<string, number>>({})
 function px0Preset() {
   stages.value[formKey.value] = 0
+  chooseRoute("puct")
   Object.assign(fields.value, schema.value!.px0)
 }
 function policyHeads(shape: Form, published = false, outputs?: string[]) {
@@ -361,6 +411,9 @@ const notes: Record<string, string> = {
   "NNUE 标注": "深度为 0 时只用胜负和。深度大于 0 时用 Alpha-Beta 标注，默认教师使用基础评估。多线程按棋局并行，恢复任务时复用已标注的棋局。",
   并行与批推理:
     "GPU 从起始编号连续分配。卡数填 0 使用剩余全部可见显卡，只有一张时自动使用单卡。训练批大小为各卡合计。",
+  "Gumbel 搜索": "候选先按先验与随机扰动排序，逐轮分配模拟并淘汰约一半。评测保持确定性排序。",
+  增强搜索: "引导项只影响扩展顺序。胜负证明按实际终局和全部合法后续推导。",
+  树内学习: "把搜索过的内部局面补充到回放中，学习其极大极小值。未展开的网络估值不作为独立样本。",
   "MCTS 搜索": "虚访问与虚损失帮助并行线程探索不同分支。根噪声和温度仅用于自博弈。步数偏好鼓励快赢、延缓失败。和棋偏好为正时倾向求和，为负时倾向避和。缺少对应 ONNX 输出时自动忽略。",
   "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
   "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
@@ -402,6 +455,7 @@ function editNNUE() {
   }
 }
 function applyPreset(data: PresetData) {
+  focusedHelp.value = ""
   previousSE.delete(formKey.value)
   stages.value[formKey.value] = data.stage ?? 0
   if (generating.value) {
@@ -415,6 +469,7 @@ function applyPreset(data: PresetData) {
   teacherKey.value = data.fields.use_teacher ? info.value?.selected.nnue ?? "" : ""
 }
 function resetForm(quick = false) {
+  focusedHelp.value = ""
   previousSE.delete(formKey.value)
   stages.value[formKey.value] = 0
   if (!schema.value) return
@@ -438,6 +493,10 @@ const applicable = computed(() =>
   Object.entries(schema.value?.fields ?? {}).filter(
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
+      relevant(route.value, spec.group, key, fields.value.dual_mode) &&
+      !(spec.group === "树内学习" && kind.value !== "policy" && !minimax(route.value)) &&
+      !(route.value === "athenan" && kind.value === "rounds" &&
+        ["q_ratio", "policy_weight", "moves_weight", "tree_weight"].includes(key)) &&
       !(key === "nnue_int8" && !nnueInference.value) &&
       !(pure.value && ["B 战术融合", "Alpha-Beta 搜索", "D 根节点复核"].includes(spec.group)) &&
       !(key === "moves_weight" && !network.value?.moves_left) &&
@@ -457,7 +516,7 @@ const applicable = computed(() =>
 const groups = computed(() => {
   const sections: Record<string, Record<string, Field>> = {}
   for (const [key, spec] of applicable.value) {
-    if (spec.group === "基本参数" || ["nnue_pikafish", "se_ratio", "fresh_policy"].includes(key)) continue
+    if (spec.group === "基本参数" || (key === "dual_mode" && generating.value) || ["nnue_pikafish", "se_ratio", "fresh_policy"].includes(key)) continue
     if (selected.value?.shard && fields.value.relabel && ["depth", "label_games", "beta"].includes(key)) continue
     ;(sections[spec.group] ??= {})[key] = spec
   }
@@ -508,7 +567,7 @@ const problem = computed(() => {
       if (!matches) return "强化和精调需要上一阶段的 Px0 128×10 策略模型。请在「初始策略」选择对应候选。"
     }
     const span = f.adaptive_warmup ? +f.rounds : Math.min(+f.rounds, +f.replay_rounds || +f.rounds)
-    const max = +f.games * +f.plies * span
+    const max = +f.games * +f.plies * span * (minimax(route.value) ? 1 + Math.min(+f.tree_samples, +f.simulations - 1) : 1)
     if (+f.warmup_samples > Math.min(max, +f.replay_capacity || max))
       return "回放预热数量超过回放容量或计划能生成的最多局面数。"
   }
@@ -615,6 +674,7 @@ async function request(action = "status", args: object = {}) {
   }
 }
 function change() {
+  resetModels()
   candidate.value = ""
   teacherKey.value = ""
   openPlay.value = false
@@ -673,7 +733,7 @@ async function reuse(type: string, options: Record<string, unknown>) {
   await nextTick()
   const fields: Form = {}
   for (const [key, value] of Object.entries(options)) {
-    if (schema.value?.fields[key] && (typeof value === "number" || typeof value === "boolean"))
+    if (schema.value?.fields[key] && (typeof value === "number" || typeof value === "boolean" || (typeof value === "string" && schema.value.fields[key].choices?.includes(value))))
       fields[key] = value
   }
   applyPreset({
@@ -754,7 +814,10 @@ async function add(f?: File, dataset = false) {
       const limit = dataset && !/\.cashard$/i.test(f.name) ? importLimit.value : 0
       const result = await call<{ uid?: string; key?: string }>("finish", { token, limit })
       waiting = result.uid ?? ""
-      if (result.key) manager.value = false
+      if (result.key) {
+        resetModels()
+        manager.value = false
+      }
     }
   } catch (e) {
     if (dataset) fileError.value = String(e)
@@ -794,6 +857,7 @@ onUnmounted(() => {
     :locked="!!locked"
     :model-busy="!!modelBusy"
     :model-only="modelOnly"
+    :gpu-available="info?.component === 'cuda' || info?.component === 'dev'"
     :open-play="openPlay"
     :job="job"
     :stopping="info?.stopping"
@@ -945,45 +1009,59 @@ onUnmounted(() => {
         <small v-if="source === 'true'">使用棋谱库中{{ names[variant] }}的已保存主线。</small>
         <small v-else-if="source === 'false'">内置示例仅供试跑。正式训练请选择实战数据。</small>
         <small v-else-if="source === 'history'">使用所选历史轮次的自博弈分片。</small>
-        <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，按实际搜索比例学习。</small>
+        <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，读取已保存的搜索目标。</small>
         <small v-else-if="!selected">可导入实战棋谱，或先用「只生成棋谱」生成自博弈数据。</small>
       </div>
-      <div class="fields" v-else>
-        <label
+      <section v-if="generating" class="route-panel">
+        <div class="row">
+          <strong>搜索路线</strong>
+          <button v-if="routePreset" id="route-preset" class="source-action"
+            title="替换当前表单、设备和初始模型选择。不会启动任务。"
+            @click="applyPreset(routePreset)">载入本路线起步预设 · 从零训练</button>
+        </div>
+        <div class="route-tabs" role="group" aria-label="搜索路线">
+          <button v-for="(item, key) in routes" :key="key" :id="'route-' + key"
+            :aria-pressed="route === key" @click="chooseRoute(key)">
+            {{ item.name }}
+          </button>
+        </div>
+        <small>{{ routes[route].hint }}
+          <template v-if="minimax(route)">每次扩展评估一个节点的全部合法后续，不能直接与模拟次数比较。</template>
+        </small>
+        <label v-if="route === 'athenan_plus'">双树调度
+          <select id="param-dual_mode" v-model="fields.dual_mode">
+            <option v-for="(text, key) in dualModes" :key="key" :value="key">{{ text }}</option>
+          </select>
+          <small v-if="fields.dual_mode === 'parallel' && (+fields.workers_per_tree || Math.floor(+fields.threads / +fields.active)) < 2">当前每局仅 1 条线程，将串行执行。并行需要每树至少 2 条线程。</small>
+          <small v-else>{{ helpText.dual_mode }}</small>
+        </label>
+      </section>
+      <div class="fields" v-if="generating">
+        <label title="每轮生成一批对局，自博弈训练还会用回放更新模型。"
           >自博弈轮数<input id="train-rounds" v-model.number="fields.rounds" type="number" min="1"
         /></label>
         <label
-          >每轮局数<input id="train-games" v-model.number="fields.games" type="number" min="1"
+          title="每轮生成的对局数，更多对局可以提高开局和中盘覆盖率。">每轮局数<input id="train-games" v-model.number="fields.games" type="number" min="1"
         /></label>
         <label
-          >每步模拟<input id="train-sims" v-model.number="fields.simulations" type="number" min="1"
+          :title="minimax(route) ? '每步可展开的节点总数，包含根节点和两棵树。' : '每步从根出发的搜索次数，更多模拟需要更多时间。'">{{ minimax(route) ? "每步扩展" : "每步模拟" }}<input id="train-sims" v-model.number="fields.simulations" type="number" min="1"
         /></label>
         <label
-          >每局半回合上限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
+          title="单方走一步算一个半回合，超过上限记为截断。">每局半回合上限<input id="train-plies" v-model.number="fields.plies" type="number" min="1"
         /></label>
       </div>
       <div class="player-select" v-if="kind !== 'nnue'">
-        <label>初始策略<select id="initial-policy" v-model="candidate">
-            <option value="">当前版本{{ info?.selected.policy ? "" : "（暂无策略权重）" }}</option>
+        <label>初始策略<ModelSelect :models="info?.versions.filter(m => m.kind === 'policy') ?? []" :selected="info?.selected.policy" follow="" id="initial-policy" v-model="candidate">
+            <option value="">{{ info?.selected.policy ? "跟随当前选用 · " + currentPolicy : "当前版本（暂无策略权重）" }}</option>
             <option v-if="generating" value="scratch">从零开始 · 不用已有策略</option>
-            <option
-              v-for="m in info?.versions.filter((m) => m.kind === 'policy')"
-              :key="m.key"
-              :value="m.key"
-            >
-              {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}{{ m.imported ? "（仅推理）" : "" }}
-            </option>
-          </select>
+          </ModelSelect>
         </label>
         <label v-if="generating">自博弈评估
-          <select id="selfplay-eval" v-model="evaluator">
+          <ModelSelect :models="nnues" :selected="info?.selected.nnue" follow="current" id="selfplay-eval" v-model="evaluator" :disabled="route !== 'puct'">
             <option value="current">跟随当前选用 · {{ currentEvaluator }}</option>
             <option value="classical">基础评估 · 无需 NNUE</option>
-            <option value="pure">纯 PUCT · 仅策略价值网络</option>
-            <option v-for="m in nnues" :key="m.key" :value="m.key">
-              {{ nnueLabel(m) }} · {{ m.name || m.id }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}
-            </option>
-          </select>
+            <option value="pure">仅策略价值网络 · 无 AB</option>
+          </ModelSelect>
         </label>
       </div>
       <small v-if="generating">
@@ -1113,6 +1191,12 @@ onUnmounted(() => {
             placeholder="留空使用标准开局"
           />
         </label>
+        <label v-if="kind === 'policy' && !fields.skip_eval">评测搜索路线
+          <select v-model="fields.algorithm">
+            <option v-for="(item, key) in routes" :key="key" :value="key">{{ item.name }}</option>
+          </select>
+        </label>
+        <small class="param-tip" role="status">{{ focusedHelp || "悬停或选中参数可查看用途。" }}</small>
         <details
           v-for="(group, name) in groups"
           :key="name"
@@ -1120,7 +1204,7 @@ onUnmounted(() => {
           :open="name === '更新与回放' || name === 'NNUE 网络结构' || name === '模型保留'"
         >
           <summary>
-            {{ name }} <small>{{ Object.keys(group).length }} 项</small>
+            {{ name === "MCTS 搜索" && route !== "puct" ? "搜索预算与采样" : name }} <small>{{ Object.keys(group).length }} 项</small>
           </summary>
           <template v-if="name === 'NNUE 网络结构' && fields.nnue_pikafish">
             <p>按双方剩余子力选择一个输出头。三档预设均使用两层 32 维隐藏层，可继续调整。</p>
@@ -1131,6 +1215,7 @@ onUnmounted(() => {
               </button>
             </div>
           </template>
+          <p v-else-if="name === 'MCTS 搜索' && route !== 'puct'">温度仅用于开局探索，评测始终关闭探索。内存预算按每局计算。</p>
           <p v-else>{{ notes[name] }}</p>
           <template v-if="name === '并行与批推理' && generating">
             <p>并发局数 × 每树线程不能超过搜索线程数。推理 GPU 填 -1 使用 CPU，填 0 从第一张卡开始。GPU 推理需要 CUDA 版 ONNX Runtime，配对评测只用起始卡。</p>
@@ -1151,11 +1236,18 @@ onUnmounted(() => {
           <p v-if="name === '更新与回放' && variant === 'chess'">
             左右镜像仅用于双方均已失去王车易位权的局面，升变和吃过路兵会同步翻转。
           </p>
+          <label v-if="name === '增强搜索' && !generating">双树调度
+            <select v-model="fields.dual_mode">
+              <option v-for="(text, key) in dualModes" :key="key" :value="key">{{ text }}</option>
+            </select>
+          </label>
           <div class="fields" :class="{ 'pika-fields': name === 'NNUE 网络结构' && fields.nnue_pikafish }">
             <template v-for="(spec, key) in group" :key="key">
-              <label v-if="spec.min != null" :title="key + ' · ' + spec.min + ' – ' + spec.max">
-                {{ spec.label }}
+              <label v-if="spec.min != null" :title="helpText[key] || spec.label"
+                @focusin="focusedHelp = helpText[key] || spec.label" @mouseenter="focusedHelp = helpText[key] || spec.label">
+                {{ minimax(route) ? spec.label.replace("模拟", "扩展") : spec.label }}
                 <input
+                  :aria-description="helpText[key]"
                   :id="ids[key] || 'param-' + key"
                   v-model.number="fields[key]"
                   type="number"
@@ -1169,7 +1261,8 @@ onUnmounted(() => {
           </div>
           <div class="flags">
             <template v-for="(spec, key) in group" :key="key">
-              <label v-if="spec.min == null && key !== 'use_teacher'" :title="key"
+              <label v-if="spec.min == null && !spec.choices && key !== 'use_teacher'" :title="helpText[key] || spec.label"
+                @focusin="focusedHelp = helpText[key] || spec.label" @mouseenter="focusedHelp = helpText[key] || spec.label"
                 ><input :id="'param-' + key" type="checkbox" v-model="fields[key]" />{{
                   spec.label
                 }}</label
@@ -1320,8 +1413,9 @@ onUnmounted(() => {
         </template>
       </div>
       <small v-if="job.policy_id">生成策略 {{ job.policy_id }}
-        <template v-if="job.selfplay_eval === 'pure'"> · 纯 PUCT</template>
+        <template v-if="job.selfplay_eval === 'pure'"> · {{ routes[job.algorithm || "puct"].name }}</template>
         <template v-else-if="job.model_id"> · {{ job.model_id === "classical-v1" ? "基础评估" : "NNUE " + job.model_id }}</template>
+        <template v-if="job.internal_rows"> · 本轮树内样本 {{ job.internal_rows.toLocaleString() }} 个</template>
         <template v-if="job.q_rows"> · Q 标签 {{ job.q_rows.toLocaleString() }} 个</template>
       </small>
       <small v-if="job.pruned_models">本任务已清理 {{ job.pruned_models }} 个过期候选模型，轮次记录仍可查看。</small>
@@ -1346,29 +1440,60 @@ onUnmounted(() => {
       策略模型和 NNUE 可各选一个版本，改选或取消后新开一局生效。
       仅导入可信的{{ names[variant] }} ONNX 或 CA-NNUE 文件（最大 512 MiB）。
     </small>
-    <div v-for="m in info?.versions" :key="m.key" class="row version" :data-kind="m.kind">
+    <template v-if="info?.versions.length">
+      <ModelFilters prefix="models" :counts="modelCounts"
+        v-model:category="modelCategory" v-model:source="modelSource" />
+      <div class="model-toolbar">
+        <input id="models-query" type="search" v-model="modelQuery"
+          aria-label="搜索模型" placeholder="搜索名称、编号、算法或备注" />
+        <small role="status" v-if="filteredModels.length">
+          {{ modelOffset + 1 }}–{{ modelOffset + pageModels.length }} / {{ filteredModels.length }}
+        </small>
+        <select v-if="filteredModels.length > 6 || modelPageSize !== 6" v-model="modelPageSize"
+          aria-label="每页模型数" id="models-size">
+          <option v-for="size in [6, 12, 24]" :key="size" :value="size">{{ size }} 个/页</option>
+        </select>
+        <div class="model-pager" v-if="modelPages > 1" role="navigation" aria-label="模型分页">
+          <button id="models-prev" aria-label="上一页" :disabled="modelPage === 1" @click="modelPage--"><ChevronLeft /></button>
+          <select id="models-page" aria-label="跳至模型页" v-model="modelPage">
+            <option v-for="n in modelPages" :key="n" :value="n">{{ n }} / {{ modelPages }}</option>
+          </select>
+          <button id="models-next" aria-label="下一页" :disabled="modelPage === modelPages" @click="modelPage++"><ChevronRight /></button>
+        </div>
+      </div>
+      <div v-if="!filteredModels.length" class="row">
+        <small>没有符合条件的模型</small>
+        <button id="models-reset" @click="resetModels">清除筛选</button>
+      </div>
+    </template>
+    <small v-else-if="info">暂无模型，可导入模型或在训练完成后选用。</small>
+    <div v-for="m in pageModels" :key="m.key" class="row version" :class="{ active: m.selected }" :data-kind="m.kind">
       <div>
-        <strong>{{ label(m) }}{{ !m.imported && m.kind === 'policy' ? ' · 第 ' + m.key.split('-')[1] + ' 轮' : '' }}</strong
-        >　{{ new Date(m.created * 1000).toLocaleString()
-        }}<small>{{ m.name || m.id }}
+        <strong :title="m.id">{{ m.display || m.name || m.id }}</strong>
+        <small>{{ label(m) }}
+          <template v-if="m.algorithm && !m.display"> · {{ routes[m.algorithm]?.name }}</template>
+          <template v-if="!m.display && !m.imported && m.kind === 'policy'"> · 第 {{ m.key.split('-')[1] }} 轮</template>
           <template v-if="m.imported"> · 外部模型 · 仅推理</template>
+          · {{ new Date(m.created * 1000).toLocaleString() }}
+        </small>
+        <small>
           <template v-if="m.kind === 'nnue'">
-            · {{ m.architecture ? nnueShape(m.architecture) : "512 → 32 → 1" }}
+            {{ m.architecture ? nnueShape(m.architecture) : "512 → 32 → 1" }}
             <template v-if="m.architecture?.nnue_pikafish && nnueFeatures(m.architecture)">
               · {{ nnueFeatures(m.architecture) }}
             </template>
           </template>
           <template v-else-if="m.architecture">
-            · {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块 · {{ !m.architecture.model_blocks ? "无残差块" : m.architecture.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ policyHeads(m.architecture, true, m.validation?.outputs) }}
+            {{ m.architecture.model_channels }} 通道 · {{ m.architecture.model_blocks }} 块 · {{ !m.architecture.model_blocks ? "无残差块" : m.architecture.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ policyHeads(m.architecture, true, m.validation?.outputs) }}
           </template>
           <template v-else-if="m.outputs">
-            · {{ m.outputs.includes("draw") ? "胜和负 WDL" : "标量价值" }}{{ m.outputs.includes("moves_left") ? " · 剩余步数" : "" }}
+            {{ m.outputs.includes("draw") ? "胜和负 WDL" : "标量价值" }}{{ m.outputs.includes("moves_left") ? " · 剩余步数" : "" }}
           </template>
           <template v-if="m.validation"> · 误差 {{ m.validation.max_error.toExponential(2) }}</template>
           <template v-if="m.validation?.int8_max_error != null"> · INT8 误差 {{ m.validation.int8_max_error.toExponential(2) }}</template>
         </small>
       </div>
-      <span v-if="info?.selected[m.kind] === m.key">
+      <span v-if="m.selected">
         <Check />已选用
         <button class="unselect-model" :disabled="pending" @click="request('unselect', { key: m.key })">
           取消选用
@@ -1555,6 +1680,29 @@ summary {
 .advanced:not([open]) {
   display: none;
 }
+.route-panel {
+  display: grid;
+  gap: 9px;
+  border-radius: 12px;
+  padding: 13px 14px;
+  background: #eff6f1;
+}
+.route-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(144px, 1fr));
+  gap: 5px;
+}
+.route-tabs button { padding: 9px 5px; font-size: 13px; justify-content: center; }
+.route-tabs [aria-pressed="true"] { background: var(--green); color: white; }
+.lab .param-tip {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 12px;
+  background: #eff6f1;
+  color: #215840;
+  border-radius: 8px;
+}
 .advanced[open] {
   display: grid;
   gap: 12px;
@@ -1624,11 +1772,27 @@ summary {
   font-size: 17px;
   font-variant-numeric: tabular-nums;
 }
+.model-toolbar, .model-pager {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+.model-toolbar input { flex: 1 1 200px; min-width: 0; }
+.model-toolbar select { width: auto; }
+.model-toolbar button, .model-toolbar select, .model-toolbar input, .version :deep(button) {
+  font-size: 13px;
+  padding: 7px 9px;
+}
 .version {
   flex-wrap: wrap;
+  gap: 8px;
   overflow-wrap: anywhere;
 }
-.version > div:first-child { flex: 1 1 195px; min-width: 0; }
+.version > div:first-child { flex: 1 1 280px; min-width: 0; }
+.version.active > div:first-child { flex-basis: 100%; }
+.version.active span { margin-right: auto; }
 .version small {
   display: block;
   margin-top: 4px;

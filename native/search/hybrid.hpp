@@ -1,11 +1,8 @@
 #pragma once
 #include "tree.hpp"
+#include "athenan.hpp"
 
 namespace ca::mcts {
-using Dispatch=std::function<void(int,std::function<void(int)>)>;
-template<class P>
-double normalized(int cp) { return std::tanh(cp/(P::W==9?600.:400.)); }
-
 template<class P>
 struct LeafEvaluator {
     Tree& tree;
@@ -106,13 +103,18 @@ inline bool valid_sample(const Json& report) {
         (report.at("mode")!="hybrid" && report.at("mode")!="puct") || report.at("stop_reason")=="cancelled" ||
         report.at("simulations")<=0 ||
         report.at("in_flight")!=0 || report.at("tokens")!=0 || report.at("committing")!=0 ||
-        report.at("d_nodes")!=0 || report.at("plan").at("fusion").at("final").at("strategy")!="visit_sample")
+        report.at("d_nodes")!=0 || report.at("plan").at("fusion").at("final").at("strategy")!=
+        selfplay_decision(report.at("plan").at("fusion").at("tree").at("strategy").get<std::string>()))
         return false;
     uint64_t count=0;
     for (auto& e:report.at("visits")) {
         if (e.at("i")!=0 || !e.at("n").is_number_integer() || e.at("n")<0) return false;
         count+=e.at("n").get<uint64_t>();
     }
+    auto strategy=report.at("plan").at("fusion").at("tree").at("strategy");
+    if (strategy=="athenan" || strategy=="athenan_plus")
+        return count>0 && report.at("simulations").get<int>()==
+            report.at("ubfm_expansions").get<int>()+report.at("descent_expansions").get<int>();
     return report.at("simulations")==count;
 }
 
@@ -255,6 +257,21 @@ class SearchCoordinator {
             output["depth"]=state.d_depth.load();
         }
     }
+    void halve() {
+        auto& g=tree.gumbel;
+        g.start(tree.root,cfg,rng,cfg.self && position.ply()<size_t(cfg.temperature_plies) && cfg.temperature>0);
+        while (!tree.stopped() && state.completed<cfg.simulations) {
+            int k=int(g.active.size()),left=cfg.simulations-state.completed;
+            int rounds=std::max(1,int(std::ceil(std::log2(k))));
+            // Freeze the candidate set while workers are active. In-flight
+            // reservations count toward balancing but never toward ranking.
+            int quota=k==1?left:std::min(left,k*std::max(1,left/(k*rounds)));
+            tree.limit=state.completed+quota;
+            dispatch(std::min(cfg.threads,quota),[&](int){explore();});
+            if (k>1) g.rank(tree.root,cfg,state.completed==cfg.simulations?1:(k+1)/2);
+        }
+        output["halving"]=g.rounds;
+    }
     void decide() {
         auto& edges=tree.root.edges;
         std::vector<size_t> order;
@@ -282,8 +299,14 @@ class SearchCoordinator {
         if (tree.root.moves_left>=0 && remaining>=0)
             output["searched"]["moves_left"]=remaining/state.completed;
         auto choice=order.front();
+        if (cfg.algorithm=="gumbel") {
+            auto pi=Gumbel::policy(tree.root,cfg);
+            for (size_t i=0;i<pi.size();++i) output["visits"][i]["pi"]=pi[i];
+            auto winner=tree.gumbel.active.front();
+            if (edges[winner].n) choice=winner;
+        }
         output["champion"]=P::text(edges[choice].move);
-        if (cfg.self) choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
+        if (cfg.self && cfg.algorithm=="puct") choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
         auto& edge=edges[choice];
         double q=edge.w/edge.n;
         output["bestmove"]=P::text(edge.move);
@@ -310,6 +333,12 @@ public:
         if (end.over()) {
             output["stop_reason"]=end.reason;
             output["score"]=terminal_score(end,position.state().black,0);
+        } else if (cfg.minimax()) {
+            Athenan<P>(position,tree).run(output,dispatch);
+            if (!state.completed && !cfg.self && !state.aborted) {
+                output["bestmove"]=P::text(moves.front());
+                output["pv"]=Json::array({P::text(moves.front())});
+            }
         } else {
             try {
                 LeafEvaluator<P> eval(tree,budget);
@@ -317,7 +346,8 @@ public:
                 root.value=eval.expand(position,moves,++tree.serial,root.edges,root.draw,root.moves_left,&rng,&output);
                 output["network_value"]=root.value;
                 root.expanded=true;
-                dispatch(cfg.threads,[&](int){ explore(); });
+                if (cfg.algorithm=="gumbel") halve();
+                else dispatch(cfg.threads,[&](int){ explore(); });
             } catch (Interrupted&) {
                 if (!tree.stopped()) throw;
             }

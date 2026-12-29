@@ -62,7 +62,7 @@ def create_app():
                 context.resources.release(params["handle"])
                 return {"data": True}
             data = studio.dispatch(action, params)
-            if action.startswith("training."):
+            if action.startswith(("training.", "validation.")) or action == "match.models":
                 return training_reply(data, context.resources)
             return {"data": data}
         except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:

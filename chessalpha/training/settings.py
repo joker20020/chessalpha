@@ -255,6 +255,26 @@ group(
     ("min_score", "置信区间下界须超过", 0.5, 0.5, 1.0),
 )
 
+ALGORITHMS = ("puct", "gumbel", "athenan", "athenan_plus")
+DUAL_MODES = ("ubfm", "descent", "serial", "parallel", "adaptive")
+FIELDS["algorithm"] = dict(group="基本参数", modes=TREE, label="搜索路线", default="puct", choices=ALGORITHMS)
+FIELDS["dual_mode"] = dict(group="增强搜索", modes=TREE, label="双树调度", default="parallel", choices=DUAL_MODES)
+group("Gumbel 搜索", TREE,
+      ("gumbel_candidates", "根候选上限", 16, 2, 128),
+      ("gumbel_scale", "价值缩放", 1., 0.01, 10.))
+group("增强搜索", TREE,
+      ("descent_ratio", "Descent 预算占比", .35, 0., .9),
+      ("proof_bonus", "胜负证明引导", .03, 0., 2.),
+      ("policy_bonus", "策略引导强度", .35, 0., 5.),
+      ("uncertainty", "估值变化奖励", .15, 0., 2.))
+group("树内学习", PLAY, ("tree_samples", "每步内部样本上限", 4, 0, 16))
+group("树内学习", POLICY, ("tree_weight", "内部价值损失权重", .25, 0., 5.))
+ROUTE_KEYS = {
+    "gumbel": ("gumbel_candidates", "gumbel_scale"),
+    "athenan": (),
+    "athenan_plus": ("dual_mode", "descent_ratio", "policy_bonus", "proof_bonus", "uncertainty"),
+}
+
 AB_KEYS = tuple(k for k, f in FIELDS.items() if f["group"] == "Alpha-Beta 搜索")
 OPTIMIZER = (
     "train_gpu",
@@ -322,7 +342,10 @@ def normalize(kind, options):
     cfg.update(options)
     for k, f in FIELDS.items():
         val = cfg[k]
-        if "min" not in f:
+        if "choices" in f:
+            if val not in f["choices"]:
+                raise ValueError(f["label"] + " 无效")
+        elif "min" not in f:
             if type(val) is not bool:
                 raise ValueError(f["label"] + " 必须为开关")
         elif (
@@ -331,6 +354,13 @@ def normalize(kind, options):
             or not math.isfinite(val)
         ):
             raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
+    route = cfg["algorithm"]
+    if kind in TREE and route != "puct":
+        cfg["selfplay_eval"] = "pure"
+        if "q_ratio" not in options:
+            cfg["q_ratio"] = 0.5 if route == "athenan_plus" else 0.25
+        if route == "athenan" and kind == "rounds":
+            cfg.update(policy_weight=0., q_ratio=1., moves_weight=0., tree_weight=1.)
     if kind == "nnue" and cfg["nnue_pikafish"]:
         if "nnue_width" not in options:
             cfg["nnue_width"] = 512
@@ -357,7 +387,8 @@ def normalize(kind, options):
         if cfg["candidate"] is not None:
             raise ValueError("NNUE 模型编号无效")
     choice = cfg["selfplay_eval"]
-    if not isinstance(choice, str) or not choice or (kind not in PLAY and choice != "current"):
+    pure_eval = kind == "policy" and route != "puct" and choice == "pure"
+    if not isinstance(choice, str) or not choice or (kind not in PLAY and choice != "current" and not pure_eval):
         raise ValueError("自博弈评估器无效")
     if kind in PLAY:
         if "active" not in options:
@@ -381,6 +412,8 @@ def normalize(kind, options):
     if kind == "rounds":
         window = cfg["rounds"] if cfg["adaptive_warmup"] else cfg["replay_rounds"] or cfg["rounds"]
         cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])
+        if route.startswith("athenan"):
+            cap *= 1 + min(cfg["tree_samples"], cfg["simulations"] - 1)
         if cfg["warmup_samples"] > min(cap, cfg["replay_capacity"] or cap):
             raise ValueError("回放预热数量超过当前容量或轮数可产生的最大局面数")
     if kind in POLICY and cfg["skip_eval"]:
@@ -391,6 +424,12 @@ def normalize(kind, options):
 
 
 def tree_options(cfg):
+    route = cfg.get("algorithm", "puct")
+    if route != "puct":
+        options = {"strategy": route, **{k: cfg.get(k, FIELDS[k]["default"]) for k in ROUTE_KEYS[route]}}
+        if route.startswith("athenan") and "tree_samples" in cfg:
+            options["tree_samples"] = cfg["tree_samples"]
+        return options
     options = {}
     if cfg.get("cpuct_factor") or cfg.get("fpu_reduction"):
         options.update({k: cfg[k] for k in ("cpuct_factor", "cpuct_base", "fpu_reduction")})

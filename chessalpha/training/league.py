@@ -208,10 +208,11 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             del net
     progress(
         phase="generate",
-        selfplay_eval=cfg.get("selfplay_eval", "current"),
+        selfplay_eval=cfg.get("selfplay_eval", "current"), algorithm=cfg["algorithm"],
         policy_id=expected["policy"],
         model_id=expected["nnue"],
         target=cfg["games"],
+        internal_rows=0,
         games=0,
         rows=0,
     )
@@ -269,10 +270,11 @@ def generate(home, folder, selection, key, cfg, progress, stop):
 def statistics(manifest):
     rows = manifest["rows"]
     count = len(manifest["games"])
-    known = sum(g["rows"] for g in manifest["games"] if g["result"] != "*")
+    known = sum(g["rows"] - g.get("internal", 0) for g in manifest["games"] if g["result"] != "*")
     return {
         "rows": rows,
         "games": count,
+        "internal_rows": sum(g.get("internal", 0) for g in manifest["games"]),
         "valid_rate": known / rows,
         "truncated_rate": manifest["truncated"] / count,
         "policy_id": manifest["meta"]["policy_id"],
@@ -403,6 +405,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             shuffle_rows=cfg["shuffle_rows"],
             replay_capacity=cfg["replay_capacity"] if cfg["kind"] == "rounds" else 0,
             lr_decay=cfg["lr_decay"],
+            tree_weight=cfg["tree_weight"],
             policy_weight=cfg["policy_weight"],
             value_weight=cfg["value_weight"],
             q_ratio=cfg["q_ratio"],
@@ -430,6 +433,8 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
         "dataset": cfg.get("dataset"),
         "sha256": {file: digest(out / file) for file in FILES[kind]},
     }
+    if cfg["kind"] == "rounds":
+        info["algorithm"] = cfg["algorithm"]
     info["architecture"] = net.architecture
     write(out / "version.json", info)
     return info
@@ -768,7 +773,9 @@ def main():
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     for k, f in settings.FIELDS.items():
         spec = {"default": argparse.SUPPRESS, "help": f["label"].replace("%", "%%")}
-        if "min" in f:
+        if "choices" in f:
+            spec.update(choices=f["choices"])
+        elif "min" in f:
             spec.update(type=int if f["integer"] else float)
         else:
             spec.update(action=argparse.BooleanOptionalAction)

@@ -1,15 +1,26 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from "vue"
 import { ChevronLeft, RefreshCw, Trash2, RotateCcw, Pencil, ChevronRight, Upload, Download } from "lucide-vue-next"
+import { routes, type Route } from "./routes"
 import ModelExport from "./ModelExport.vue"
+import ModelFilters from "./ModelFilters.vue"
+import { useModelFilters } from "./modelFilters"
 import DatasetBuilder from "./DatasetBuilder.vue"
+import DatasetValidation from "./DatasetValidation.vue"
 import StorageCleanup from "./StorageCleanup.vue"
-import type { MatchTarget, Variant } from "./model"
+import type { MatchTarget, NetworkShape, Variant } from "./model"
 
-const tabs = { job: "训练记录", dataset: "数据集", model: "模型", trash: "回收站", storage: "存储清理" }
+const tabs = { job: "训练记录", dataset: "数据集", validation: "算法验证", model: "模型", trash: "回收站", storage: "存储清理" }
 type Category = keyof typeof tabs
 type Item = {
   category: Category
+  id?: string
+  display?: string
+  alias?: string
+  group?: string
+  imported?: boolean
+  architecture?: NetworkShape
+  algorithm?: Route
   can_export_moves?: boolean
   key: string
   name: string
@@ -83,6 +94,7 @@ const props = defineProps<{
     truncated?: number; cached?: number
   }
   stopping?: boolean
+  gpuAvailable: boolean
   modelOnly: boolean
   openPlay?: boolean
   rpc: <T>(action: string, p: object) => Promise<T>
@@ -104,6 +116,10 @@ const builder = ref<"play" | "label">()
 const source = ref("")
 const dataJob = computed(() => props.job && ["nnue_play", "label"].includes(props.job.kind) ? props.job : undefined)
 const datasets = computed(() => items.value.filter(i => i.category === "dataset" && !i.trash))
+function validateDataset(key = "") {
+  choose("validation")
+  source.value = key
+}
 function build(mode: "play" | "label", key = "") {
   back()
   source.value = key
@@ -154,6 +170,8 @@ const states: Record<string, string> = {
 function desc(i: Item) {
   return [
     i.kind ? kinds[i.kind] : tabs[i.category],
+    i.algorithm && routes[i.algorithm]?.name,
+    i.imported && "外部导入",
     i.state && states[i.state],
     i.shared && "共享",
     i.teacher_depth && !i.name.includes("深度 ") ? (i.teacher === "classical-v1" ? "基础评估" : "NNUE") + " · 深度 " + i.teacher_depth : "",
@@ -166,7 +184,9 @@ function desc(i: Item) {
     .filter(Boolean)
     .join(" · ")
 }
-const rows = computed(() =>
+const { category: modelCategory, source: modelSource, counts: modelCounts, rows: filteredModels, reset: resetModels } =
+  useModelFilters(computed(() => items.value.filter(i => i.category === "model" && !i.trash)), query)
+const rows = computed(() => tab.value === "model" ? filteredModels.value :
   items.value.filter(
     (i) =>
       (tab.value === "trash" ? i.trash : i.category === tab.value && !i.trash) &&
@@ -200,7 +220,7 @@ function clearBatch() {
   batchOp.value = outcome.value = undefined
   batchNote.value = ""
 }
-watch([query, tab, filter], () => {
+watch([query, tab, filter, modelCategory, modelSource], () => {
   page.value = 0
   clearBatch()
 })
@@ -238,7 +258,7 @@ function applyBatch(op: BatchOp) {
         for (const failure of result.failures) {
           const target = group.find(i => token(i) === token(failure))
           failures.add(token(failure))
-          report.errors.push(tabs[failure.category] + " · " + (target?.name ?? failure.key) + " · " + failure.error)
+          report.errors.push(tabs[failure.category] + " · " + (target?.display ?? target?.name ?? failure.key) + " · " + failure.error)
         }
         if (op === "trash" || op === "purge") {
           for (const i of group) {
@@ -271,9 +291,11 @@ function back() {
   error.value = ""
 }
 function choose(t: Category) {
+  source.value = ""
   back()
   clearBatch()
-  filter.value = query.value = ""
+  filter.value = ""
+  resetModels()
   tab.value = t
 }
 async function run(f: () => Promise<void>) {
@@ -318,7 +340,7 @@ function open(i: Item, deleting = false) {
     detail.value = result
     confirm.value = deleting
     note.value = i.note
-    name.value = i.name
+    name.value = i.alias ?? i.name
     index.value = 1
   })
 }
@@ -376,30 +398,35 @@ onMounted(() => run(async () => {
         :class="{ on: tab === id }"
         @click="choose(id)"
       >
-        {{ name }}<template v-if="id !== 'storage'"> ·
+        {{ name }}<template v-if="id !== 'storage' && id !== 'validation'"> ·
           {{ items.filter((i) => (id === "trash" ? i.trash : !i.trash && i.category === id)).length }}
         </template>
       </button>
     </div>
     <small v-if="error" class="error">{{ error }}</small>
     <small v-if="tab === 'dataset' && uploadError" class="error">{{ uploadError }}</small>
-    <StorageCleanup v-if="tab === 'storage'" :variant="variant" :rpc="rpc"
+    <DatasetValidation v-if="tab === 'validation'" :datasets="datasets" :variant="variant"
+      :rpc="rpc" :source="source" :gpu-available="gpuAvailable" :models="items.filter(i => i.category === 'model' && !i.trash)" />
+    <StorageCleanup v-else-if="tab === 'storage'" :variant="variant" :rpc="rpc"
       :locked="modelBusy || busy" @cleaned="emit('refresh', $event); run(refresh)" />
     <DatasetBuilder v-else-if="builder" :playing="builder === 'play'" :source="source"
       :models="items.filter(i => i.category === 'model' && !i.trash)" :datasets="datasets"
       :locked="locked || busy" @back="back" @start="(kind, options) => emit('startData', kind, options)" />
     <template v-else-if="!item">
+      <ModelFilters v-if="tab === 'model'" prefix="catalog" :counts="modelCounts" :disabled="busy"
+        v-model:category="modelCategory" v-model:source="modelSource" />
       <div class="line">
         <input
           type="search"
           aria-label="搜索记录"
-          placeholder="搜索名称、备注、编号或任务类型"
+          :placeholder="tab === 'model' ? '搜索名称、编号、算法或备注' : '搜索名称、备注、编号或任务类型'"
           :disabled="busy"
           v-model="query"
         />
         <button v-if="tab === 'model'" id="manage-import-model" :disabled="busy || modelBusy"
           @click="emit('importModel')"><Upload />导入模型</button>
         <template v-if="tab === 'dataset'">
+          <button id="data-validation" :disabled="busy || !datasets.length" @click="validateDataset()">算法验证</button>
           <button id="data-play" :disabled="locked || busy" @click="build('play')">NNUE 自博弈</button>
           <button id="data-label" class="on" :disabled="locked || busy || !datasets.length"
             @click="build('label')">生成教师评分</button>
@@ -429,7 +456,11 @@ onMounted(() => run(async () => {
       <small v-if="upload != null">正在导入模型 {{ upload }}%</small>
       <small v-else-if="tab === 'model' && uploadError" class="error">{{ uploadError }}</small>
       <small v-if="tab === 'trash'">移入回收站的文件仍占磁盘空间。永久删除前请核对内容。</small>
-      <small v-if="!rows.length">{{
+      <div v-if="!rows.length && !busy && tab === 'model' && (query || modelCategory !== 'all' || modelSource !== 'all')" class="row">
+        <small>没有符合条件的模型</small>
+        <button @click="resetModels">清除筛选</button>
+      </div>
+      <small v-else-if="!rows.length">{{
         busy ? "正在加载…" : "当前棋种没有匹配记录，可切换棋种或清除筛选。"
       }}</small>
       <small v-else-if="tab === 'job'">点击记录查看每轮结果、复用参数、恢复任务或移入回收站。</small>
@@ -446,7 +477,7 @@ onMounted(() => run(async () => {
           <small v-else>文件仍会保留，可从回收站恢复。共享示例、已选用模型和未完成任务依赖的项目会跳过。</small>
           <details>
             <summary>核对所选项目</summary>
-            <div class="batch-list"><small v-for="i in chosen" :key="token(i)">{{ tabs[i.category] }} · {{ i.name }} · {{ i.key }}</small></div>
+            <div class="batch-list"><small v-for="i in chosen" :key="token(i)">{{ tabs[i.category] }} · {{ i.display || i.name }} · {{ i.key }}</small></div>
           </details>
           <div class="line">
             <button id="batch-cancel" @click="batchOp = undefined">取消</button>
@@ -491,10 +522,10 @@ onMounted(() => run(async () => {
         :class="{ marked: checked.has(token(i)) }"
       >
         <input type="checkbox" class="batch-check" v-model="checked" :value="token(i)"
-          :disabled="busy || !!batchOp" :aria-label="'选择' + tabs[i.category] + ' ' + i.name" />
+          :disabled="busy || !!batchOp" :aria-label="'选择' + tabs[i.category] + ' ' + (i.display || i.name)" />
         <button class="entry" :disabled="busy" @click="open(i)">
           <span>
-            <b>{{ i.name }}</b>
+            <b>{{ i.display || i.name }}</b>
             <small>{{ desc(i) }}</small>
             <small v-if="i.note">{{ i.note }}</small>
           </span>
@@ -502,7 +533,7 @@ onMounted(() => run(async () => {
           <b class="manage-link">详情与管理</b><ChevronRight />
         </button>
         <button v-if="tab === 'model'" class="delete-model error" :disabled="busy"
-          :aria-label="'删除模型 ' + i.name" @click="open(i, true)">
+          :aria-label="'删除模型 ' + (i.display || i.name)" @click="open(i, true)">
           <Trash2 />删除
         </button>
       </div>
@@ -518,7 +549,7 @@ onMounted(() => run(async () => {
         ><small>{{ size(detail.bytes) }} · {{ item.key }}</small>
       </div>
       <div class="info8">
-        <strong>{{ item.name }}</strong>
+        <strong>{{ item.display || item.name }}</strong>
         <small>{{ desc(item) }} · {{ new Date(item.created * 1000).toLocaleString() }}</small>
         <small v-if="item.note">{{ item.note }}</small>
         <p v-if="detail.data.error" class="error">{{ detail.data.error }}</p>
@@ -538,7 +569,10 @@ onMounted(() => run(async () => {
         >
       </div>
       <div v-if="editing" class="info8">
-        <input id="manage-name" maxlength="100" v-model="name" aria-label="名称" /><textarea
+        <input id="manage-name" maxlength="100" v-model="name" aria-label="名称"
+          :placeholder="item.category === 'model' ? '自定义名称，留空使用自动名称' : '名称'" />
+        <small v-if="item.category === 'model'">自定义名称会显示在所有模型选择框中。清空名称和备注后，该版本将失去这两项自动清理保护。</small>
+        <textarea
           v-model="note"
           maxlength="500"
           placeholder="备注"
@@ -546,13 +580,13 @@ onMounted(() => run(async () => {
         />
         <div class="line">
           <button @click="editing = false">取消</button
-          ><button id="manage-save" class="on" :disabled="!name.trim() || busy" @click="manage('edit')">
+          ><button id="manage-save" class="on" :disabled="(item.category !== 'model' && !name.trim()) || busy" @click="manage('edit')">
             保存修改
           </button>
         </div>
       </div>
       <div v-else-if="confirm && !item.trash" class="info8" id="model-trash-confirm">
-        <strong>将「{{ item.name }}」移入回收站？</strong>
+        <strong>将「{{ item.display || item.name }}」移入回收站？</strong>
         <small v-if="detail.blocked" class="error">{{ detail.blocked }}</small>
         <small v-else-if="itemLocked">当前面板忙碌，请稍后再试。</small>
         <template v-else>
@@ -566,7 +600,7 @@ onMounted(() => run(async () => {
         </div>
       </div>
       <div v-else-if="confirm" class="info8">
-        <p class="error">永久删除「{{ item.name }}」及其文件？此操作无法撤销。</p>
+        <p class="error">永久删除「{{ item.display || item.name }}」及其文件？此操作无法撤销。</p>
         <small v-if="item.category === 'job'"
           >将一并删除各轮自博弈棋谱、检查点和评测报告。独立数据集和导出的模型会保留。</small
         >
@@ -608,6 +642,8 @@ onMounted(() => run(async () => {
         >
           复用参数
         </button>
+        <button v-if="item.category === 'dataset'" id="detail-validation"
+          @click="validateDataset(item.key)">用此数据集验证算法</button>
         <button v-if="item.category === 'dataset'" id="detail-label"
           :disabled="locked" @click="build('label', item.key)">生成教师评分</button>
         <button

@@ -200,6 +200,7 @@ class Trainer:
                 "fields": settings.FIELDS,
                 "px0": presets.PX0,
                 "px0_stages": presets.px0_stages(),
+                "algorithm_presets": presets.algorithm_presets(),
                 "defaults": {k: settings.defaults(k) for k in settings.ALL},
                 "quick": {k: settings.quick(k) for k in settings.ALL},
             }

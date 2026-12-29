@@ -29,8 +29,72 @@ def labels(home):
     return read(home / "library.json", {})
 
 
-def visible(home, meta):
+ROUTE_NAMES = {"puct": "PUCT", "gumbel": "Gumbel", "athenan": "Athénan", "athenan_plus": "Athénan+"}
+
+
+def network_title(kind, shape):
+    if kind == "nnue":
+        title = "Pikafish" if shape.get("nnue_pikafish") else "NNUE"
+        widths = [shape.get(key) for key in ("nnue_width", "nnue_hidden", "nnue_hidden2")]
+        if widths[0] and widths[1]:
+            title += " " + "→".join(str(w) for w in widths if w)
+        if shape.get("nnue_heads", 1) > 1:
+            title += f" · {shape['nnue_heads']}头"
+        return title
+    if not shape.get("model_channels") or "model_blocks" not in shape:
+        return ""
+    block = "SE" if shape.get("se_ratio") else "ResNet"
+    if not shape["model_blocks"]:
+        return f"{shape['model_channels']}通道 · 无残差块"
+    return f"{block} {shape['model_channels']}×{shape['model_blocks']}"
+
+
+def model_catalog(home, meta, *, include_trash=False):
+    """Decorate fresh catalog rows only. Never persist a generated name as a user rename."""
     catalog = registry.catalog(home)
+    versions = catalog["versions"]
+    uids = {v["key"].partition("-")[0] for v in versions}
+    width = 8
+    while width < 32 and len({uid[:width] for uid in uids}) < len(uids):
+        width += 2
+    configs = {}
+    for m in versions:
+        key = m["key"]
+        tag = meta.get("model." + key, {})
+        if tag.get("trash") and not include_trash:
+            continue
+        uid, _, number = key.partition("-")
+        short = "#" + uid[:width]
+        alias = tag.get("name") or m.get("name")
+        shape = network_title(m["kind"], m.get("architecture") or {})
+        if m.get("imported"):
+            group = "外部导入"
+            parts = [alias or m["id"], short, shape]
+        else:
+            # Old self-play manifests predate the algorithm field. Only infer PUCT
+            # when the original job confirms this was a self-play run.
+            if m["kind"] == "policy" and not m.get("algorithm") and re.fullmatch("[0-9a-f]{32}", uid):
+                if uid not in configs:
+                    try:
+                        configs[uid] = read(league.job_dir(home, uid) / "config.json", {})
+                    except (OSError, ValueError):
+                        configs[uid] = {}
+                cfg = configs[uid]
+                if isinstance(cfg, dict) and cfg.get("kind") == "rounds":
+                    m["algorithm"] = cfg.get("algorithm", "puct")
+            route = ROUTE_NAMES.get(m.get("algorithm"))
+            task = meta.get("job." + uid, {}).get("name")
+            family = "NNUE" if m["kind"] == "nnue" else route or "策略与价值"
+            group = " · ".join(filter(None, (task, family, short)))
+            stage = f"第{number}轮" if route or number != "1" else ""
+            parts = [alias, stage, route, shape or ("" if route else family), short]
+        m.update(display=" · ".join(filter(None, parts)), group=group,
+                 selected=key in catalog["selected"].values())
+    return catalog
+
+
+def visible(home, meta):
+    catalog = model_catalog(home, meta)
     for category, rows, key in (
         ("model", catalog["versions"], "key"),
         ("dataset", corpus.datasets(home), "id"),
@@ -66,7 +130,7 @@ def jobs(home):
 
 def inventory(home, active):
     meta = labels(home)
-    catalog = registry.catalog(home)
+    catalog = model_catalog(home, meta, include_trash=True)
     result = []
 
     def add(category, key, title, created, **data):
@@ -100,6 +164,7 @@ def inventory(home, active):
             file.stat().st_mtime,
             kind=kind,
             state=state,
+            algorithm=status.get("algorithm"),
             rows=status.get("rows", status.get("train_rows")),
             loss=status.get("loss"),
             round=status.get("round"),
@@ -126,11 +191,18 @@ def inventory(home, active):
             v.get("name") or v["id"],
             v["created"],
             kind=v["kind"],
+            id=v["id"],
+            alias=meta.get("model." + key, {}).get("name", ""),
+            display=v["display"],
+            group=v["group"],
+            outputs=v.get("outputs") or v.get("validation", {}).get("outputs"),
+            imported=bool(v.get("imported")),
             architecture=v.get("architecture"),
+            algorithm=v.get("algorithm"),
             can_export_moves=bool(v.get("architecture", {}).get("moves_left") and
                                   "moves_left" not in v.get("validation", {}).get("outputs", [])),
             loss=v["metrics"].get("loss"),
-            selected=key in catalog["selected"].values(),
+            selected=v["selected"],
         )
     return sorted(result, key=lambda r: r["created"], reverse=True)
 
@@ -324,16 +396,21 @@ def change(home, category, key, op, params, *, locked=False):
         token = category + "." + key
         tag = meta.setdefault(token, {})
         if op == "edit":
-            name = params.get("name", "")
+            name = params.get("name")
             note = params.get("note", "")
             if (
                 not isinstance(name, str)
-                or not 1 <= len(name.strip()) <= 100
+                or len(name.strip()) > 100
+                or (category != "model" and not name.strip())
                 or not isinstance(note, str)
                 or len(note) > 500
             ):
-                raise ValueError("名称需为 1–100 字，备注最多 500 字")
-            tag.update(name=name.strip(), note=note.strip())
+                raise ValueError("名称最多 100 字，仅模型名称可留空，备注最多 500 字")
+            if name.strip():
+                tag["name"] = name.strip()
+            else:
+                tag.pop("name", None)
+            tag["note"] = note.strip()
         elif op == "restore":
             tag["trash"] = False
         elif op in ("trash", "purge"):

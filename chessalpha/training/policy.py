@@ -157,15 +157,16 @@ def load_weights(variant, path):
 
 def loss(
     outputs, mask, policy, value, value_valid, *,
-    policy_weight=1.0, value_weight=1.0, extra=None, q_ratio=0.0, moves_weight=0.0,
+    policy_weight=1.0, value_weight=1.0, extra=None, q_ratio=0.0, moves_weight=0.0, tree_weight=0.25,
 ):
     logits, pred = outputs[:2]
     mask = mask.bool()
+    internal = extra[:, 2] < 0 if extra is not None else torch.zeros_like(policy[:, 0], dtype=torch.bool)
     if (
         not mask.any(dim=1).all()
         or (policy[~mask] != 0).any()
         or (policy < 0).any()
-        or not torch.allclose(policy.sum(1), torch.ones_like(policy[:, 0]))
+        or not torch.allclose(policy.sum(1), (~internal).to(policy.dtype))
     ):
         raise ValueError("invalid policy targets")
     log_prob = logits.masked_fill(~mask, -torch.inf).log_softmax(dim=1).masked_fill(~mask, 0)
@@ -176,7 +177,7 @@ def loss(
     else:
         q, draw, remaining = extra.unbind(1)
     # Old replays have no Q. Truncated self-play may still supply a search target.
-    has_q = (q.abs() <= 1) & (q_ratio > 0)
+    has_q = (q.abs() <= 1) & (internal | (q_ratio > 0))
     alpha = torch.where(has_q, torch.where(valid, float(q_ratio), 1.0), 0.0)
     q = q.clamp(-1, 1)
     if pred.ndim == 2 and pred.size(-1) == 3:
@@ -194,8 +195,9 @@ def loss(
     def masked_mean(values, mask):
         return (values * mask).sum() / mask.sum().clamp_min(1)
 
-    total = -policy_weight * (policy * log_prob).sum(1).mean()
-    total = total + value_weight * masked_mean(error, valid | has_q)
+    total = -policy_weight * masked_mean((policy * log_prob).sum(1), ~internal)
+    total = total + value_weight * (masked_mean(error, (valid | has_q) & ~internal)
+                                    + tree_weight * masked_mean(error, internal & has_q))
     if len(outputs) == 3 and moves_weight:
         distance = nn.functional.smooth_l1_loss(outputs[2].flatten(), remaining / PLY_SCALE, reduction="none")
         total = total + moves_weight * masked_mean(distance, valid & (remaining > 0))

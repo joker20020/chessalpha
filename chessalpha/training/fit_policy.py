@@ -81,6 +81,7 @@ def train(
     policy_weight=1.0,
     value_weight=1.0,
     q_ratio=0.0,
+    tree_weight=0.25,
     moves_weight=0.1,
     ema_decay=0.0,
     lr_decay=0.96,
@@ -96,6 +97,7 @@ def train(
         or not math.isfinite(lr)
         or lr <= 0
         or not 0 < lr_decay <= 1
+        or not 0 <= tree_weight <= 5
         or not 0 <= q_ratio <= 1
         or not 0 <= moves_weight <= 100
         or not 0 <= ema_decay < 1
@@ -117,6 +119,7 @@ def train(
         "policy_weight": policy_weight,
         "value_weight": value_weight,
         "q_ratio": q_ratio,
+        "tree_weight": tree_weight,
         "moves_weight": moves_weight,
         "ema_decay": ema_decay,
         "lr_decay": lr_decay,
@@ -158,6 +161,7 @@ def train(
                 "policy_weight": 1.0,
                 "value_weight": 1.0,
                 "q_ratio": 0.0,
+                "tree_weight": 0.25,
                 "moves_weight": 0.1,
                 "ema_decay": 0.0,
                 "lr_decay": 0.96,
@@ -214,8 +218,8 @@ def train(
             }
         )
 
-    needs_extra = bool(q_ratio or net.remaining is not None)
-    tensors = buffers(variant, batch, device == "cuda", extra=needs_extra)
+    # Negative remaining distance identifies internal, value-only tree samples.
+    tensors = buffers(variant, batch, device == "cuda", extra=True)
     with Runtime() as runtime:
         while steps < updates_per_round if updates_per_round else epoch < epochs:
             if stop():
@@ -234,14 +238,17 @@ def train(
             ) as source:
                 net.train()
                 while n := source.read_into(*tensors):
-                    x, mask, pi, z, known, *extras = (t[:n].to(target, non_blocking=True) for t in tensors)
-                    extra = extras[0] if extras else None
-                    searched = int((tensors[5][:n, 0].abs() <= 1).sum()) if q_ratio else 0
-                    if policy_weight == 0 and not searched and not known.any():
+                    internal = tensors[5][:n, 2] < 0
+                    learn_q = (internal & (tree_weight > 0)) | (~internal & (q_ratio > 0))
+                    searched = int(((tensors[5][:n, 0].abs() <= 1) & learn_q).sum())
+                    if not (policy_weight and not internal.all()) and not (
+                        value_weight and (searched or tensors[4][:n].any())
+                    ):
                         if stop():
                             save(source.cursor())
                             raise InterruptedError
                         continue
+                    x, mask, pi, z, known, extra = (t[:n].to(target, non_blocking=True) for t in tensors)
                     if mirror:
                         # The checkpoint already saves the RNG for this device.
                         selected = torch.rand(n, device=target) < 0.5
@@ -260,6 +267,7 @@ def train(
                         value_weight=value_weight,
                         extra=extra,
                         q_ratio=q_ratio,
+                        tree_weight=tree_weight,
                         moves_weight=moves_weight,
                     )
                     number = error.item()

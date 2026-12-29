@@ -45,6 +45,32 @@ def px0_stages():
     return stages
 
 
+def algorithm_presets():
+    entries = []
+    for route, name, budget, workers, q, samples in (
+        ("gumbel", "Gumbel AlphaZero · 16 候选", 128, 1, .25, 0),
+        ("athenan", "Athénan · Descent 训练", 16, 1, 1., 8),
+        ("athenan_plus", "Athénan+ · 双树并行", 24, 2, .5, 4),
+    ):
+        preset = px0_stages()[0]
+        minimax = route != "gumbel"
+        unit = "扩展" if minimax else "模拟"
+        preset.update(id=route, name=f"{name} · {budget} {unit}")
+        preset["fields"].update(
+            algorithm=route, simulations=budget, workers_per_tree=workers,
+            active=16 if minimax else 32, inference_batch=64 if minimax else 16,
+            queue_size=256 if minimax else 64, eval_simulations=budget,
+            tactical_simulations=budget * 2, eval_threads=workers,
+            q_ratio=q, tree_samples=samples, warmup_samples=16384,
+            tree_weight=1. if route == "athenan" else .25,
+            policy_weight=0. if route == "athenan" else 1.,
+            moves_weight=0. if route == "athenan" else .1,
+            moves_left=route != "athenan", wdl=route != "athenan",
+        )
+        entries.append(preset)
+    return entries
+
+
 def play_options(home, data):
     result = {}
     for key, modes in (("candidate", ("", "scratch")),

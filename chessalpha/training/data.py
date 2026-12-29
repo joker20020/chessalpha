@@ -80,14 +80,19 @@ def shard_records(path, variant, limit, *, index=None):
     with Path(path).open("rb") as f:
         base = f.seek(0, 2) - header["body_size"]
         for entry in train + valid:
-            f.seek(base + entry["offset"])
-            size, = struct.unpack("<I", f.read(4))
-            if size != entry["size"] or not 0 < size <= 64 * 1024**2:
-                raise ValueError("invalid training shard record")
-            raw = f.read(size)
-            if len(raw) != size or zlib.crc32(raw) != entry["crc"]:
-                raise ValueError("invalid training shard checksum")
-            yield dict(json.loads(raw), variant=variant, rules=header["rules"], split=entry["split"])
+            yield shard_entry(f, base, entry, header)
+
+
+def shard_entry(stream, base, entry, header):
+    """Random access for a sampled game, with the same checks as sequential replay."""
+    stream.seek(base + entry["offset"])
+    size, = struct.unpack("<I", stream.read(4))
+    if size != entry["size"] or not 0 < size <= 64 * 1024**2:
+        raise ValueError("invalid training shard record")
+    raw = stream.read(size)
+    if len(raw) != size or zlib.crc32(raw) != entry["crc"]:
+        raise ValueError("invalid training shard checksum")
+    return dict(json.loads(raw), variant=header["variant"], rules=header["rules"], split=entry["split"])
 
 
 def records(path, variant):

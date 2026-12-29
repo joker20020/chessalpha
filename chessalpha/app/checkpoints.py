@@ -31,6 +31,10 @@ def catalog(home):
                 or cfg.get("kind") not in ("nnue", "policy", "rounds")):
             continue
         kind = "nnue" if cfg["kind"] == "nnue" else "policy"
+        route = cfg.get("algorithm", "puct") if cfg["kind"] == "rounds" else None
+        task = tags.get("job." + job.name, {}).get("name")
+        family = library.ROUTE_NAMES.get(route) or ("NNUE" if kind == "nnue" else "策略与价值")
+        group = " · ".join(filter(None, ("检查点", task, family, "#" + job.name[:8])))
         for folder in job.iterdir():
             if not re.fullmatch(r"[1-9][0-9]{0,3}", folder.name) or not retention.plain(folder, directory=True):
                 continue
@@ -49,7 +53,10 @@ def catalog(home):
                 title = f"第 {folder.name} 轮 · " + (f"第 {int(step)} 步" if step else f"本轮最新 {saved}")
                 key = f"pt:{job.name}:{folder.name}:{step or 'latest'}:{identity(info)}"
                 model = dict(key=key, kind=kind, job=job.name, round=int(folder.name),
-                             name=f"检查点 · {title} · {job.name[:6]}")
+                             created=info.st_mtime, group=group,
+                             name=f"检查点 · {title} · {family} · #{job.name[:8]}")
+                if route:
+                    model["algorithm"] = route
                 rows.append((step is not None, -info.st_mtime_ns, path, model))
     return {m["key"]: (p, m) for _, _, p, m in sorted(rows)}
 

@@ -1,13 +1,15 @@
 <script setup lang="ts">
+import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, ref } from "vue"
+import { routes, minimax, dualModes, relevant, helpText, type Route } from "./routes"
 import { Check, RotateCcw, SlidersHorizontal } from "lucide-vue-next"
-import { nnueLabel, type NetworkShape, type Config, type Snapshot } from "./model"
+import { type NetworkShape, type Config, type Snapshot } from "./model"
 
 type Field = {
   modes: string[]
   group: string
   label: string
-  default: number | boolean
+  default: number | boolean | string
   min?: number
   max?: number
   integer?: boolean
@@ -36,6 +38,7 @@ const initialNNUE = props.game.versions[variant]?.nnue ??
   (props.game.model_id === "classical-v1" ? "classical" : "external")
 const nnue = ref(initialNNUE)
 const engine = computed(() => config.value.mode === "auto" ? (hasPolicy.value ? "hybrid" : "ab") : config.value.mode!)
+const route = computed(() => (engine.value === "puct" ? config.value.algorithm ?? "puct" : "puct") as Route)
 const bootstrap = computed(() => config.value.mode !== "auto" && config.value.bootstrap)
 const usesNNUE = computed(() => engine.value !== "puct" || bootstrap.value)
 const defaults = () => Object.fromEntries(Object.entries(fields.value).map(([k, f]) => [k, f.default]))
@@ -68,6 +71,7 @@ const requires: Record<string, string> = {
 const groups = computed(() => {
   const result: Record<string, Record<string, Field>> = {}
   for (const [k, f] of Object.entries(fields.value)) {
+    if (k === "algorithm" || k === "dual_mode" || !relevant(route.value, f.group, k, config.value.dual_mode)) continue
     if (k === "nnue_int8" && (!usesNNUE.value || nnue.value === "classical")) continue
     if (k === "moves_left_bonus" || k === "draw_bias") {
       if (!hasPolicy.value || bootstrap.value) continue
@@ -125,7 +129,17 @@ function apply() {
           <option value="auto">自动 · {{ hasPolicy ? "融合 MCTS" : "Alpha-Beta" }}</option>
           <option value="ab">Alpha-Beta</option>
           <option value="hybrid">融合 MCTS</option>
-          <option value="puct">纯 PUCT</option>
+          <option value="puct">独立算法 · 四条路线</option>
+        </select>
+      </label>
+      <label v-if="engine === 'puct'">算法路线
+        <select id="search-route" v-model="config.algorithm" @change="config.simulations = routes[route].budget">
+          <option v-for="(r, key) in routes" :key="key" :value="key">{{ r.name }}</option>
+        </select>
+      </label>
+      <label v-if="route === 'athenan_plus'" :title="helpText.dual_mode">双树调度
+        <select v-model="config.dual_mode">
+          <option v-for="(name, key) in dualModes" :key="key" :value="key">{{ name }}</option>
         </select>
       </label>
       <label v-if="engine !== 'ab' && config.mode !== 'auto'">叶评估
@@ -135,30 +149,27 @@ function apply() {
         </select>
       </label>
       <label v-if="config.mode !== 'ab' && !bootstrap">本局策略价值网络
-        <select id="search-policy" v-model="policy">
+        <ModelSelect :models="policies" id="search-policy" v-model="policy">
           <option v-if="!initialPolicy" value="">未加载策略模型</option>
           <option v-if="game.external_policy_variants.includes(variant)" value="external">外部 ONNX</option>
           <option v-if="game.versions[variant]?.policy && !policies.some(m => m.key === initialPolicy)"
             :value="initialPolicy">已加载的 ONNX</option>
-          <option v-for="m in policies" :key="m.key" :value="m.key">
-            {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}{{ m.outputs?.includes('draw') ? ' · WDL' : '' }}{{ m.outputs?.includes('moves_left') ? ' · 剩余步数' : '' }}
-          </option>
-        </select>
+        </ModelSelect>
       </label>
       <label v-if="usesNNUE">本局局面评估
-        <select id="search-nnue" v-model="nnue">
+        <ModelSelect :models="models" id="search-nnue" v-model="nnue">
           <option value="classical">基础评估</option>
           <option v-if="game.external_nnue_variants.includes(variant)" value="external">外部 NNUE</option>
           <option v-if="game.versions[variant]?.nnue && !models.some(m => m.key === initialNNUE)"
             :value="initialNNUE">已加载的 NNUE</option>
-          <option v-for="m in models" :key="m.key" :value="m.key">{{ nnueLabel(m) }} · {{ m.name }} · {{ m.key.slice(0, 6) }}-{{ m.key.split('-')[1] }}</option>
-        </select>
+        </ModelSelect>
       </label>
     </div>
+    <small v-if="engine === 'puct'">{{ routes[route].hint }}</small>
     <small>切换模型仅影响当前对局。新开局使用「训练与模型」中选用的版本。</small>
     <div class="grid">
       <label>每步限时（毫秒）<input id="limit" type="number" min="1" max="60000" step="1" v-model.number="config.time_ms" /></label>
-      <label v-if="engine !== 'ab'">每步模拟上限
+      <label v-if="engine !== 'ab'">{{ minimax(route) ? "每步扩展上限" : "每步模拟上限" }}
         <input id="simulations" type="number" min="1" max="1000000" v-model.number="config.simulations" />
       </label>
       <label v-if="engine === 'ab' || (engine === 'hybrid' && config.root_verify && config.ab_nodes)">
@@ -178,17 +189,17 @@ function apply() {
     <template v-if="expanded">
       <section v-for="(group, title) in groups" :key="title">
         <strong>{{ title }}</strong>
-        <small>{{ hints[title] }}</small>
+        <small v-if="route === 'puct'">{{ hints[title] }}</small>
         <div class="flags">
           <template v-for="(f, k) in group" :key="k">
-            <label v-if="f.min == null">
+            <label v-if="f.min == null" :title="helpText[k]">
               <input :id="'search-' + k" type="checkbox" v-model="config[k]" />{{ f.label }}
             </label>
           </template>
         </div>
         <div class="grid">
           <template v-for="(f, k) in group" :key="k">
-            <label v-if="f.min != null">{{ f.label }}
+            <label v-if="f.min != null" :title="helpText[k]">{{ f.label }}
               <input :id="'search-' + k" type="number" :min="f.min" :max="f.max"
                 :step="f.integer ? 1 : 'any'" v-model.number="config[k]" />
             </label>
