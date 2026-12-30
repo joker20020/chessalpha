@@ -67,17 +67,21 @@ struct Tree {
     std::mutex arena_mutex;
     std::deque<Node> nodes;
     size_t bytes=sizeof(Node);
+    size_t peak_bytes=0;
+    int recycles=0;
     std::atomic<bool> full{false};
     bool accepting=true;
     explicit Tree(Progress& state,pv::Time until):progress(state),cfg(state.config),deadline(until){}
     bool stopped() const {
-        return progress.stop.stop_requested() || Clock::now()>=deadline;
+        return full || progress.stop.stop_requested() || Clock::now()>=deadline;
     }
     void check() const {if (stopped()) throw Interrupted{};}
     void charge(size_t amount) {
         if (bytes+amount>size_t(cfg.tree_mb)*1024*1024) {
             full=true;
-            progress.stop.request_stop();
+            // A time-only bootstrap tree can release its descendants after
+            // dispatch drains. Keep the external cancellation token intact.
+            if (limit) progress.stop.request_stop();
             throw Interrupted{};
         }
         bytes+=amount;
@@ -99,9 +103,12 @@ struct Tree {
     }
     bool ticket() {
         std::unique_lock lock(root.mutex);
-        wait(root,lock,[&]{return !accepting || progress.completed>=limit ||
-            progress.completed+progress.outstanding<limit;});
-        if (!accepting || stopped() || progress.completed>=limit) return false;
+        if (limit) {
+            wait(root,lock,[&]{return !accepting || progress.completed>=limit ||
+                progress.completed+progress.outstanding<limit;});
+            if (progress.completed>=limit) return false;
+        }
+        if (!accepting || stopped()) return false;
         ++progress.outstanding;
         return true;
     }
@@ -113,6 +120,19 @@ struct Tree {
         for (auto& e:root.edges) sum+=e.n;
         return !progress.outstanding && !progress.in_commit && !progress.tokens &&
                sum==progress.completed && valid(root) && std::all_of(nodes.begin(),nodes.end(),valid);
+    }
+    bool recycle() {
+        // Only called by the coordinator after all workers have returned.
+        // Root edge visits and values cover the entire move, across all rounds.
+        if (limit || !full || progress.stop.stop_requested() || Clock::now()>=deadline) return false;
+        if (!clean()) throw std::logic_error("incomplete tree drain before recycling");
+        peak_bytes=std::max(peak_bytes,bytes);
+        for (auto& edge:root.edges) edge.child=nullptr;
+        nodes.clear();
+        bytes=sizeof(Node)+root.edges.size()*sizeof(Edge);
+        ++recycles;
+        full=false;
+        return !stopped();
     }
 };
 

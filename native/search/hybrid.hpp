@@ -347,7 +347,11 @@ public:
                 output["network_value"]=root.value;
                 root.expanded=true;
                 if (cfg.algorithm=="gumbel") halve();
-                else dispatch(cfg.threads,[&](int){ explore(); });
+                else {
+                    do {
+                        dispatch(cfg.threads,[&](int){ explore(); });
+                    } while (tree.recycle());
+                }
             } catch (Interrupted&) {
                 if (!tree.stopped()) throw;
             }
@@ -355,9 +359,10 @@ public:
             tree.accepting=false;
             if (!tree.clean()) throw std::logic_error("incomplete tree drain");
             state.phase="frozen";
-            output["stop_reason"]=state.aborted?"cancelled":tree.full?"memory":
-                                state.completed>=cfg.simulations?"simulations":"time";
-            output["tree_bytes"]=tree.bytes;
+            output["stop_reason"]=state.aborted?"cancelled":cfg.simulations && tree.full?"memory":
+                                cfg.simulations && state.completed>=cfg.simulations?"simulations":"time";
+            output["tree_bytes"]=std::max(tree.peak_bytes,tree.bytes);
+            if (!cfg.simulations) output["tree_recycles"]=tree.recycles;
             decide();
             if (!state.completed && !cfg.self && !state.aborted) {
                 output["bestmove"]=P::text(moves.front());

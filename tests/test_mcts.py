@@ -76,6 +76,28 @@ class SearchTests(unittest.TestCase):
         self.assertEqual((result["in_flight"], result["tokens"], result["committing"]), (0, 0, 0))
         self.assertEqual(result["bestmove"], result["pv"][0])
 
+    def test_time_only_bootstrap_puct(self):
+        options = dict(mode="puct", profile="eval", bootstrap=True, simulations=0, time_ms=40, threads=4)
+        for variant in VARIANTS:
+            with self.r.game(variant) as game:
+                result = run(game, **options, tree_mb=1)
+                self.assertEqual(result["stop_reason"], "time")
+                self.assertLessEqual(result["tree_bytes"], 1024 * 1024)
+                self.assertGreater(result["tree_recycles"], 0)
+                self.assertEqual(result["plan"]["threads"], 4)
+                self.assertEqual(result["plan"]["simulations"], 0)
+                self.assertGreater(result["simulations"], 0)
+                self.check_result(result, result["simulations"])
+                for bad in (dict(time_ms=0), dict(profile="selfplay"), dict(mode="hybrid"),
+                            dict(fusion={"tree": {"strategy": "gumbel"}}),
+                            dict(fusion={"tree": {"strategy": "athenan"}})):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        game.search(**(options | bad))
+                with game.search(**(options | dict(time_ms=5000))) as job:
+                    job.cancel()
+                    self.assertTrue(job.wait(3000))
+                    self.assertEqual(job.poll()["state"], "cancelled")
+
     def test_budget_matrix(self):
         for v in VARIANTS:
             with self.r.game(v) as game:

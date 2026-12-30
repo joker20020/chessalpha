@@ -84,7 +84,7 @@ struct Config {
         c.search=alpha_beta(j);
         c.temperature_plies=param(j,"temperature_plies",20,0,2048);
         require(c.self || !j.contains("temperature_plies"),"temperature_plies");
-        c.simulations=param(limits,"simulations",256,1,10000000);
+        c.simulations=param(limits,"simulations",256,0,10000000);
         c.ab=param(limits,"ab_nodes",100000,0,1000000000);
         c.ms=param(limits,"time_ms",0,0,3600000);
         c.tree_mb=param(limits,"tree_mb",128,1,4096);
@@ -147,6 +147,10 @@ struct Config {
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
             f[slot]["strategy"]=name;
         }
+        // Zero explicitly selects time-only bootstrap PUCT. Training and the
+        // other tree strategies require a positive simulation budget.
+        require(c.simulations>0 || (c.ms>0 && profile=="eval" && c.bootstrap &&
+                !c.tactical && c.algorithm=="puct"),"simulations");
         auto& leaf=f["leaf"];
         c.leaf_nodes=param(leaf,"nodes",512,1,10000000);
         c.leaf_depth=param(leaf,"depth",2,1,32);
