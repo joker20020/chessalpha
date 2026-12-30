@@ -12,6 +12,8 @@ from ..training import arena, registry, settings
 from . import checkpoints
 from .library import labels, model_catalog
 
+BASELINES = ("random", "fast_mcts")
+
 
 def catalog(home):
     tags = labels(home)
@@ -37,12 +39,16 @@ def number(data, key, low, high):
 
 
 def player(data, available):
-    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", "random"):
+    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", *BASELINES):
         raise ValueError("请选择搜索方式")
     mode = data["mode"]
-    if mode == "random":
+    if mode in BASELINES:
         if any(data.get(k) is not None for k in ("nnue", "policy")):
-            raise ValueError("随机走子不使用模型")
+            raise ValueError("基线不使用模型")
+        if mode == "fast_mcts":
+            budget = number(data, "simulations", 1, 512) if "simulations" in data else 128
+            return dict(mode=mode, simulations=budget, threads=1, time_ms=10,
+                        nnue=None, policy=None, names={})
         seed = number(data, "seed", 0, 2**31 - 1) if "seed" in data else SystemRandom().randrange(2**31)
         return dict(mode=mode, seed=seed, nnue=None, policy=None, names={})
     options = {"mode": mode}
@@ -106,7 +112,7 @@ class Match:
         players = params.get("players")
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
-        searches = [p for p in players if isinstance(p, dict) and p.get("mode") != "random"]
+        searches = [p for p in players if isinstance(p, dict) and p.get("mode") not in BASELINES]
         available = {m["key"]: m for m in catalog(self.home)} if searches else {}
         needs_export = any(
             isinstance(p.get(k), str) and p[k].startswith("pt:")
@@ -181,7 +187,7 @@ class Match:
                 raise InterruptedError
             if p["mode"] == "random":
                 continue
-            threads = self.config["threads"]
+            threads = p.get("threads", self.config["threads"])
             config = None
             if p.get("algorithm", "").startswith("athenan"):
                 config = dict(settings.defaults("policy"), inference_batch=32)
@@ -328,7 +334,13 @@ class Match:
     def _choose(self, game, side):
         p = self.config["players"][side]
         options = {k: p[k] for k in ("mode", "depth", "simulations", "nnue_int8") if k in p}
-        if p["mode"] != "ab":
+        fast = p["mode"] == "fast_mcts"
+        if fast:
+            # Uniform priors, classical leaf values and no tactical AB or root review.
+            # Start unvisited moves near the parent value even in lopsided positions.
+            options.update(mode="puct", profile="eval", bootstrap=True, ab_nodes=0, tree_mb=8,
+                           fusion={"tree": {"fpu_reduction": 0.05}})
+        elif p["mode"] != "ab":
             options["bootstrap"] = p["policy"] is None
             if p.get("algorithm", "puct") != "puct":
                 options["fusion"] = {"tree": settings.tree_options(p)}
@@ -337,15 +349,24 @@ class Match:
         while True:
             with self.condition:
                 self._ready()
-            with game.search(
-                threads=self.config["threads"], time_ms=self.config["time_ms"], **options
-            ) as job:
+            started = perf_counter()
+            with game.search(threads=p.get("threads", self.config["threads"]),
+                             time_ms=p.get("time_ms", self.config["time_ms"]), **options) as job:
                 while not job.wait(40):
                     with self.condition:
                         if self.data["state"] != "running":
                             break  # Closing the job cancels it. Resume restarts this turn.
                 else:
-                    return job.poll()
+                    report = job.poll()
+                    if fast:
+                        # At small budgets the most visited moves often tie. For equal
+                        # counts, ordering by the value sum is equivalent to mean Q.
+                        if report.get("simulations") and report.get("visits"):
+                            best = max(report["visits"], key=lambda edge: (edge["n"], edge["w"]))
+                            report["bestmove"] = best["move"]
+                    # Use the same sub-millisecond wall clock for both contestants.
+                    report["elapsed_ms"] = (perf_counter() - started) * 1000
+                    return report
 
     def _finish(self, first, board, moves):
         result = board["result"]

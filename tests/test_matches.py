@@ -196,6 +196,54 @@ class Matches(unittest.TestCase):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 self.start(players=[dict(mode="random", **params), dict(mode="ab", depth=1)])
 
+    def test_fast_mcts_is_weight_free_and_uses_its_own_limits(self):
+        from chessalpha.bindings import Game
+        original = Game.search
+        plans = []
+
+        def observe(game, **options):
+            plans.append(options)
+            return original(game, **options)
+
+        for variant in arena.TACTICS:
+            for side in (0, 1):
+                players = [dict(mode="random", seed=42)]
+                players.insert(side, dict(mode="fast_mcts", simulations=64))
+                with patch.object(Game, "search", observe):
+                    self.start(variant=variant, players=players, games=4, plies=4)
+                    result = self.finish()
+                stats = result["stats"][side]
+                self.assertEqual(stats["moves"], 8)
+                self.assertGreater(stats["simulations"], 0)
+                self.assertLessEqual(stats["simulations"], 64 * stats["moves"])
+                self.assertEqual(stats["requests"], 0)
+                self.assertEqual(stats["model_id"], "classical-v1")
+                self.assertEqual(stats["policy_id"], "bootstrap")
+                self.assertEqual([g["first"] for g in result["results"]], [0, 1, 0, 1])
+        self.assertEqual(len(plans), 32)
+        for options in plans:
+            self.assertEqual(options["mode"], "puct")
+            self.assertTrue(options["bootstrap"])
+            self.assertEqual((options["threads"], options["time_ms"], options["simulations"]), (1, 10, 64))
+            self.assertEqual(options["ab_nodes"], 0)
+
+    def test_fast_mcts_handles_tied_visits_and_keeps_opponent_settings(self):
+        for variant, fen in arena.TACTICS.items():
+            self.start(variant=variant, start=fen, plies=1, threads=2, time_ms=500,
+                       players=[dict(mode="fast_mcts"), dict(mode="ab", depth=2)])
+            result = self.finish()
+            self.assertEqual(result["wins"], [1, 1])
+            self.assertEqual(result["config"]["players"][0]["simulations"], 128)
+            self.assertEqual(result["config"]["threads"], 2)
+            self.assertEqual(result["config"]["time_ms"], 500)
+            self.assertEqual(self.call("record", index=0)["cursor"], 1)
+
+    def test_fast_mcts_rejects_weights_and_invalid_budgets(self):
+        for options in (dict(nnue="x"), dict(policy="pt:old"), dict(simulations=True),
+                        dict(simulations=0), dict(simulations=513)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.start(players=[dict(mode="fast_mcts", **options), dict(mode="random")])
+
     def test_stop_pause_concurrent_start_and_close(self):
         self.start(plies=512, time_ms=4000, players=[dict(mode="ab", depth=24)] * 2)
         self.assertEqual(self.call("pause")["state"], "paused")
