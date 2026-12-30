@@ -98,6 +98,20 @@ class SearchTests(unittest.TestCase):
                     self.assertTrue(job.wait(3000))
                     self.assertEqual(job.poll()["state"], "cancelled")
 
+    def test_timed_bootstrap_budget_survives_tree_recycling(self):
+        options = dict(mode="puct", profile="eval", bootstrap=True, time_ms=2000, threads=4, tree_mb=1)
+        for variant in VARIANTS:
+            with self.r.game(variant) as game:
+                result = run(game, **options, simulations=4096)
+                self.assertEqual(result["stop_reason"], "simulations")
+                self.assertGreater(result["tree_recycles"], 0)
+                self.check_result(result, 4096)
+                large = run(game, **(options | dict(time_ms=30, simulations=2**32)))
+                self.assertEqual(large["plan"]["simulations"], 2**32)
+                self.assertEqual(large["stop_reason"], "time")
+                with self.assertRaises(ValueError):
+                    game.search(**(options | dict(profile="play", simulations=10_000_001)))
+
     def test_budget_matrix(self):
         for v in VARIANTS:
             with self.r.game(v) as game:

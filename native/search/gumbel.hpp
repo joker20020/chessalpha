@@ -53,7 +53,7 @@ struct Gumbel {
         std::iota(active.begin(),active.end(),0);
         std::extreme_value_distribution<double> gumbel;
         for (size_t i=0;i<active.size();++i) noise.push_back(explore?c.temperature*gumbel(rng):0.);
-        rank(root,c,std::min(active.size(),size_t(std::min(c.candidates,c.simulations))));
+        rank(root,c,std::min(active.size(),size_t(std::min<int64_t>(c.candidates,c.simulations))));
     }
     template<class Node>
     auto& select(Node& node,const Config& c,bool root) const {

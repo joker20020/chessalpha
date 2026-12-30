@@ -38,6 +38,18 @@ def number(data, key, low, high):
     return value
 
 
+def baseline_budget(value):
+    """Keep long decimal inputs exact when the desktop reloads the configuration."""
+    if value is None or value == "":
+        return 0
+    if type(value) is int:
+        value = str(value)
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+        raise ValueError("模拟次数须为非负整数，留空表示不限")
+    digits = value.lstrip("0") or "0"
+    return int(digits) if len(digits) < 16 else digits
+
+
 def player(data, available):
     if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", *BASELINES):
         raise ValueError("请选择搜索方式")
@@ -46,7 +58,11 @@ def player(data, available):
         if any(data.get(k) is not None for k in ("nnue", "policy")):
             raise ValueError("基线不使用模型")
         if mode == "fast_mcts":
-            return dict(mode=mode, nnue=None, policy=None, names={})
+            config = dict(mode=mode, nnue=None, policy=None, names={})
+            budget = baseline_budget(data.get("simulations"))
+            if budget:
+                config["simulations"] = budget
+            return config
         seed = number(data, "seed", 0, 2**31 - 1) if "seed" in data else SystemRandom().randrange(2**31)
         return dict(mode=mode, seed=seed, nnue=None, policy=None, names={})
     options = {"mode": mode}
@@ -337,7 +353,12 @@ class Match:
         if fast:
             # Uniform priors, classical leaf values and no tactical AB or root review.
             # Start unvisited moves near the parent value even in lopsided positions.
-            options.update(mode="puct", profile="eval", bootstrap=True, ab_nodes=0, simulations=0,
+            # Counts beyond the engine's int64 range cannot be reached within
+            # one move's deadline. Use time-only search rather than truncating.
+            count = p.get("simulations", 0)
+            if isinstance(count, str):
+                count = int(count) if len(count) <= 19 and int(count) < 2**63 else 0
+            options.update(mode="puct", profile="eval", bootstrap=True, ab_nodes=0, simulations=count,
                            fusion={"tree": {"fpu_reduction": 0.05}})
         elif p["mode"] != "ab":
             options["bootstrap"] = p["policy"] is None

@@ -61,7 +61,7 @@ struct Tree {
     const Config& cfg;
     Node root;
     Gumbel gumbel;
-    int limit=cfg.simulations;
+    int64_t limit=cfg.simulations;
     pv::Time deadline;
     std::atomic<uint64_t> serial{0};
     std::mutex arena_mutex;
@@ -79,9 +79,9 @@ struct Tree {
     void charge(size_t amount) {
         if (bytes+amount>size_t(cfg.tree_mb)*1024*1024) {
             full=true;
-            // A time-only bootstrap tree can release its descendants after
+            // A timed bootstrap tree can release its descendants after
             // dispatch drains. Keep the external cancellation token intact.
-            if (limit) progress.stop.request_stop();
+            if (!cfg.recycle_tree) progress.stop.request_stop();
             throw Interrupted{};
         }
         bytes+=amount;
@@ -104,8 +104,8 @@ struct Tree {
     bool ticket() {
         std::unique_lock lock(root.mutex);
         if (limit) {
-            wait(root,lock,[&]{return !accepting || progress.completed>=limit ||
-                progress.completed+progress.outstanding<limit;});
+            wait(root,lock,[&]{return !accepting || full || progress.completed>=limit ||
+                int64_t(progress.completed.load())+progress.outstanding<limit;});
             if (progress.completed>=limit) return false;
         }
         if (!accepting || stopped()) return false;
@@ -124,7 +124,7 @@ struct Tree {
     bool recycle() {
         // Only called by the coordinator after all workers have returned.
         // Root edge visits and values cover the entire move, across all rounds.
-        if (limit || !full || progress.stop.stop_requested() || Clock::now()>=deadline) return false;
+        if (!cfg.recycle_tree || !full || progress.stop.stop_requested() || Clock::now()>=deadline) return false;
         if (!clean()) throw std::logic_error("incomplete tree drain before recycling");
         peak_bytes=std::max(peak_bytes,bytes);
         for (auto& edge:root.edges) edge.child=nullptr;

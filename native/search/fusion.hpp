@@ -2,6 +2,7 @@
 #include "../inference/batcher.hpp"
 #include "alpha_beta.hpp"
 #include <nlohmann/json.hpp>
+#include <limits>
 #include <random>
 
 namespace ca::mcts {
@@ -50,12 +51,13 @@ struct Config {
     int temperature_plies=20;
     double disagreement=.35;
     bool on_check=true,on_capture=true,on_threat=true,on_disagreement=true;
-    int threads=1,simulations=256,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
+    int64_t simulations=256;
+    int threads=1,ms=0,ab=100000,leaf_nodes=512,leaf_depth=2,
         depth=4,top=3,seed=42,tree_mb=128;
     double cpuct_factor=0,cpuct_base=19652,fpu_reduction=0;
     double moves_left_bonus=0,draw_bias=0;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
-    bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true;
+    bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true,recycle_tree=false;
     std::string algorithm="puct",dual_mode="parallel";
     int candidates=16,tree_samples=4;
     double gumbel_scale=1.,policy_bonus=.35,proof_bonus=.03,descent_ratio=.35,uncertainty=.15;
@@ -84,7 +86,6 @@ struct Config {
         c.search=alpha_beta(j);
         c.temperature_plies=param(j,"temperature_plies",20,0,2048);
         require(c.self || !j.contains("temperature_plies"),"temperature_plies");
-        c.simulations=param(limits,"simulations",256,0,10000000);
         c.ab=param(limits,"ab_nodes",100000,0,1000000000);
         c.ms=param(limits,"time_ms",0,0,3600000);
         c.tree_mb=param(limits,"tree_mb",128,1,4096);
@@ -147,10 +148,12 @@ struct Config {
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
             f[slot]["strategy"]=name;
         }
-        // Zero explicitly selects time-only bootstrap PUCT. Training and the
-        // other tree strategies require a positive simulation budget.
-        require(c.simulations>0 || (c.ms>0 && profile=="eval" && c.bootstrap &&
-                !c.tactical && c.algorithm=="puct"),"simulations");
+        // Timed bootstrap PUCT can run to the deadline (zero) or a user count.
+        // Other strategies still require their original bounded budget.
+        c.recycle_tree=c.ms>0 && profile=="eval" && c.bootstrap && !c.tactical && c.algorithm=="puct";
+        c.simulations=c.recycle_tree
+            ? param<int64_t>(limits,"simulations",256,0,std::numeric_limits<int64_t>::max())
+            : param(limits,"simulations",256,1,10000000);
         auto& leaf=f["leaf"];
         c.leaf_nodes=param(leaf,"nodes",512,1,10000000);
         c.leaf_depth=param(leaf,"depth",2,1,32);

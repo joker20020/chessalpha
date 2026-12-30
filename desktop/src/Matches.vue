@@ -45,7 +45,7 @@ type Player = {
   moves_left_bonus: number
   draw_bias: number
   depth: number
-  simulations: number
+  simulations: number | string
   names?: { policy?: string; nnue?: string }
 }
 type Series = {
@@ -81,6 +81,9 @@ const form = ref<Series["config"]>({
   time_ms: 250, players: [defaults("ab"), defaults("hybrid")],
 })
 const models = ref<Model[]>([])
+// Keep the optional baseline count independent of the other routes' defaults.
+const fastSimulations = ref(["", ""])
+const fastBudget = (index: number) => fastSimulations.value[index].replace(/^0+/, "")
 const position = ref("standard")
 const fen = ref(props.game.fen)
 const series = ref<Series>()
@@ -110,7 +113,7 @@ const loading = ref(false)
 const target = ref(props.target)
 const identical = computed(() => {
   if (form.value.players.some(p => p.mode === "random")) return false
-  const compare = (p: Player) => p.mode === "fast_mcts" ? [p.mode] : [
+  const compare = (p: Player, index: number) => p.mode === "fast_mcts" ? [p.mode, fastBudget(index)] : [
     p.mode, route(p),
     route(p) === "gumbel" && [p.gumbel_candidates, p.gumbel_scale],
     route(p) === "athenan_plus" && [p.dual_mode, !singleTree(p.dual_mode) && p.descent_ratio, p.policy_bonus, p.proof_bonus, p.uncertainty],
@@ -118,11 +121,11 @@ const identical = computed(() => {
     p.mode !== "puct" && p.depth, usesNNUE(p) && !!p.nnue && p.nnue_int8,
     supports(p, "moves_left") && p.moves_left_bonus, supports(p, "draw") && p.draw_bias,
   ]
-  return JSON.stringify(compare(form.value.players[0])) === JSON.stringify(compare(form.value.players[1]))
+  return JSON.stringify(compare(form.value.players[0], 0)) === JSON.stringify(compare(form.value.players[1], 1))
 })
 function describe(p: Player) {
   if (p.mode === "random") return "等概率抽取合法着法 · 种子 " + p.seed
-  if (p.mode === "fast_mcts") return "基础评估 · 按时限搜索 · 不限模拟次数"
+  if (p.mode === "fast_mcts") return "基础评估 · " + (p.simulations ? p.simulations + " 次模拟上限" : "不限模拟次数")
   return [
     usesNNUE(p) && (p.nnue ? p.names!.nnue : "基础评估"),
     p.nnue && (p.nnue_int8 ? "INT8" : "FP32"),
@@ -143,9 +146,10 @@ async function configure() {
   if (target.value) {
     form.value.variant = target.value.variant
   } else if (cfg) {
+    fastSimulations.value = cfg.players.map(p => p.mode === "fast_mcts" && p.simulations ? String(p.simulations) : "")
     form.value = {
       ...cfg,
-      players: cfg.players.map(p => ({ ...defaults(p.mode), ...p })),
+      players: cfg.players.map(p => p.mode === "fast_mcts" ? defaults(p.mode) : { ...defaults(p.mode), ...p }),
     }
     position.value = cfg.start === "startpos" ? "standard" : "custom"
     if (position.value === "custom") fen.value = cfg.start
@@ -221,9 +225,9 @@ function start() {
   if (busy.value || loading.value || target.value || missing.value) return
   const start = position.value === "standard" ? "startpos"
     : position.value === "current" ? props.game.fen : fen.value.trim()
-  const players = form.value.players.map(p => {
+  const players = form.value.players.map((p, i) => {
     if (p.mode === "random") return { mode: p.mode, seed: p.seed === "" ? undefined : p.seed }
-    if (p.mode === "fast_mcts") return { mode: p.mode }
+    if (p.mode === "fast_mcts") return { mode: p.mode, simulations: fastBudget(i) || undefined }
     return { ...p, nnue: usesNNUE(p) ? p.nnue : null, policy: usesPolicy(p) ? p.policy : null }
   })
   void action("start", { ...form.value, start, players })
@@ -293,7 +297,11 @@ onUnmounted(() => {
         </template>
         <template v-else-if="player.mode === 'fast_mcts'">
           <small>各着法初始概率相同，用基础评估判断局面，按访问次数选招。无需模型。</small>
-          <small>使用下方的每步搜索限时和线程数，不限模拟次数。</small>
+          <label>每步模拟次数（可选）
+            <input :id="'match-fast-' + i" type="text" inputmode="numeric" pattern="[0-9]*"
+              v-model.trim="fastSimulations[i]" placeholder="留空不限次数" title="请输入非负整数，留空或填 0 表示不限次数" />
+          </label>
+          <small>留空或填 0 时只按时间搜索。填写正整数后，达到次数或每步限时就走子。所有线程合计计数。</small>
         </template>
         <template v-else-if="player.mode === 'puct'">
           <label>算法路线

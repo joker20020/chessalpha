@@ -208,7 +208,7 @@ class Matches(unittest.TestCase):
         for variant in arena.TACTICS:
             for side in (0, 1):
                 players = [dict(mode="random", seed=42)]
-                players.insert(side, dict(mode="fast_mcts", simulations=64))
+                players.insert(side, dict(mode="fast_mcts"))
                 with patch.object(Game, "search", observe):
                     self.start(variant=variant, players=players, games=4, plies=4, threads=3, time_ms=20)
                     result = self.finish()
@@ -227,6 +227,21 @@ class Matches(unittest.TestCase):
             self.assertEqual((options["threads"], options["time_ms"], options["simulations"]), (3, 20, 0))
             self.assertEqual(options["ab_nodes"], 0)
 
+    def test_fast_mcts_accepts_independent_optional_budgets(self):
+        players = [dict(mode="fast_mcts", simulations=n) for n in (64, "2048")]
+        self.start(players=players, threads=4, time_ms=500)
+        result = self.finish()
+        for n, stats, config in zip((64, 2048), result["stats"], result["config"]["players"]):
+            self.assertEqual(config["simulations"], n)
+            self.assertEqual(stats["simulations"], n * stats["moves"])
+        for n in (10_000_001, 2**32, "9007199254740993", "1" + "0"*40):
+            self.start(plies=1, games=1, time_ms=20, threads=2,
+                       players=[dict(mode="fast_mcts", simulations=n), dict(mode="random")])
+            result = self.finish()
+            self.assertEqual(str(result["config"]["players"][0]["simulations"]), str(n))
+            self.assertGreater(result["stats"][0]["simulations"], 0)
+            self.assertLess(result["stats"][0]["simulations"], int(n))
+
     def test_fast_mcts_exceeds_previous_cap_and_shares_limits_with_opponent(self):
         for variant, fen in arena.TACTICS.items():
             self.start(variant=variant, start=fen, plies=1, threads=2, time_ms=100,
@@ -239,7 +254,8 @@ class Matches(unittest.TestCase):
             self.assertEqual(self.call("record", index=0)["cursor"], 1)
 
     def test_fast_mcts_rejects_weights_and_invalid_shared_limits(self):
-        for options in (dict(nnue="x"), dict(policy="pt:old")):
+        for options in (dict(nnue="x"), dict(policy="pt:old"), dict(simulations=-1),
+                        dict(simulations=True), dict(simulations=1.2), dict(simulations="1.5")):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.start(players=[dict(mode="fast_mcts", **options), dict(mode="random")])
         for options in (dict(time_ms=0), dict(threads=0)):

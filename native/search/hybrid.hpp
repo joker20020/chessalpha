@@ -359,10 +359,10 @@ public:
             tree.accepting=false;
             if (!tree.clean()) throw std::logic_error("incomplete tree drain");
             state.phase="frozen";
-            output["stop_reason"]=state.aborted?"cancelled":cfg.simulations && tree.full?"memory":
+            output["stop_reason"]=state.aborted?"cancelled":!cfg.recycle_tree && tree.full?"memory":
                                 cfg.simulations && state.completed>=cfg.simulations?"simulations":"time";
             output["tree_bytes"]=std::max(tree.peak_bytes,tree.bytes);
-            if (!cfg.simulations) output["tree_recycles"]=tree.recycles;
+            if (cfg.recycle_tree) output["tree_recycles"]=tree.recycles;
             decide();
             if (!state.completed && !cfg.self && !state.aborted) {
                 output["bestmove"]=P::text(moves.front());
