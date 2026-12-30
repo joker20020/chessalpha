@@ -13,7 +13,7 @@ const props = defineProps<{
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
 const emit = defineEmits<{ preview: [record: object] }>()
-const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 四条路线" }
+const modes = { ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 四条路线", random: "随机走子 · 基线" }
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
 const phases = {
   preparing: "正在转换检查点",
@@ -27,6 +27,7 @@ const reasons: Record<string, string> = {
 type Model = { algorithm?: Route; architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
 type Player = {
   mode: keyof typeof modes
+  seed: number | ""
   algorithm: Route
   dual_mode: string
   gumbel_candidates: number
@@ -68,7 +69,7 @@ type Series = {
 const letter = (index: number) => index === 0 ? "A" : "B"
 const colour = (v: Variant) => v === "chess" ? "白" : "红"
 const defaults = (mode: Player["mode"]): Player => ({
-  mode, policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
+  mode, seed: "", policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
   moves_left_bonus: .03, draw_bias: 0, algorithm: "puct", dual_mode: "parallel",
   gumbel_candidates: 16, gumbel_scale: 1, descent_ratio: .35, policy_bonus: .35, proof_bonus: .03, uncertainty: .15,
 })
@@ -88,20 +89,23 @@ const review = ref<number>()
 const active = computed(() => ["preparing", "running", "paused", "stopping"].includes(series.value?.state ?? ""))
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
-const usesNNUE = (p: Player) => p.mode !== "puct" || !p.policy
+const hasSearch = (players: Player[]) => players.some(p => p.mode !== "random")
+const usesPolicy = (p: Player) => p.mode === "hybrid" || p.mode === "puct"
+const usesNNUE = (p: Player) => p.mode !== "random" && (p.mode !== "puct" || !p.policy)
 const route = (p: Player) => p.mode === "puct" ? p.algorithm : "puct"
 function supports(p: Player, output: string) {
   if (route(p) !== "puct") return false
   const names = models.value.find(m => m.key === p.policy)?.outputs
-  return p.mode !== "ab" && !!p.policy && (!names || names.includes(output))
+  return usesPolicy(p) && !!p.policy && (!names || names.includes(output))
 }
 const selected = computed(() => form.value.players.flatMap(p =>
-  [usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy].filter((k): k is string => !!k)))
+  [usesNNUE(p) && p.nnue, usesPolicy(p) && p.policy].filter((k): k is string => !!k)))
 const missing = computed(() => selected.value.some(k => !models.value.some(m => m.key === k)))
 const converting = computed(() => selected.value.some(k => k.startsWith("pt:")))
 const loading = ref(false)
 const target = ref(props.target)
 const identical = computed(() => {
+  if (form.value.players.some(p => p.mode === "random")) return false
   const compare = (p: Player) => [
     p.mode, route(p),
     route(p) === "gumbel" && [p.gumbel_candidates, p.gumbel_scale],
@@ -113,6 +117,7 @@ const identical = computed(() => {
   return JSON.stringify(compare(form.value.players[0])) === JSON.stringify(compare(form.value.players[1]))
 })
 function describe(p: Player) {
+  if (p.mode === "random") return "等概率抽取合法着法 · 种子 " + p.seed
   return [
     usesNNUE(p) && (p.nnue ? p.names!.nnue : "基础评估"),
     p.nnue && (p.nnue_int8 ? "INT8" : "FP32"),
@@ -211,10 +216,12 @@ function start() {
   if (busy.value || loading.value || target.value || missing.value) return
   const start = position.value === "standard" ? "startpos"
     : position.value === "current" ? props.game.fen : fen.value.trim()
-  const players = form.value.players.map(p => ({
+  const players = form.value.players.map(p => p.mode === "random" ? {
+    mode: p.mode, seed: p.seed === "" ? undefined : p.seed,
+  } : ({
     ...p,
     nnue: usesNNUE(p) ? p.nnue : null,
-    policy: p.mode === "ab" ? null : p.policy,
+    policy: usesPolicy(p) ? p.policy : null,
   }))
   void action("start", { ...form.value, start, players })
 }
@@ -260,7 +267,8 @@ onUnmounted(() => {
     </div>
     <textarea v-if="position === 'custom'" id="match-fen" aria-label="起始 FEN"
       v-model="fen" required rows="2" spellcheck="false" />
-    <small>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
+    <small v-if="form.players.some(p => p.mode === 'random')">随机基线适合检查基本棋力。建议多局换边，并关注达到步限的截断局数。</small>
+    <small v-else>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
     <div class="contestants">
       <section v-for="(player, i) in form.players" :key="i">
         <div class="row">
@@ -272,6 +280,14 @@ onUnmounted(() => {
             <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
           </select>
         </label>
+        <template v-if="player.mode === 'random'">
+          <small>每步从所有合法着法中等概率抽取，不使用模型或搜索。</small>
+          <label>随机种子（可选）
+            <input :id="'match-seed-' + i" type="number" v-model.number="player.seed"
+              min="0" max="2147483647" step="1" placeholder="留空自动生成" />
+          </label>
+          <small>固定种子可在相同局次、执色和局面序列下重复抽样。每局独立抽样。</small>
+        </template>
         <template v-if="player.mode === 'puct'">
           <label>算法路线
             <select :id="'match-route-' + i" v-model="player.algorithm"
@@ -306,12 +322,12 @@ onUnmounted(() => {
         <label v-if="usesNNUE(player) && player.nnue" class="precision">
           <input type="checkbox" :id="'match-int8-' + i" v-model="player.nnue_int8" />NNUE 隐藏层 INT8 推理
         </label>
-        <label v-if="player.mode !== 'ab'">策略与价值
+        <label v-if="usesPolicy(player)">策略与价值
           <ModelSelect :models="models.filter(m => m.kind === 'policy')" :id="'match-policy-' + i" v-model="player.policy">
             <option :value="null">无权重引导</option>
           </ModelSelect>
         </label>
-        <small v-if="!usesNNUE(player)">纯 PUCT 直接使用策略网络的价值输出。</small>
+        <small v-if="player.mode === 'puct' && player.policy">独立搜索直接使用策略网络的价值输出。</small>
         <details v-if="supports(player, 'moves_left') || supports(player, 'draw')">
           <summary>ONNX 搜索偏好</summary>
           <label v-if="supports(player, 'moves_left')">剩余步数偏好 · 0 关闭
@@ -322,7 +338,7 @@ onUnmounted(() => {
           </label>
           <small>只在模型有对应输出时生效。步数偏好越大，优势时越追求快赢，劣势时越倾向延长抵抗。</small>
         </details>
-        <div class="row">
+        <div class="row" v-if="player.mode !== 'random'">
           <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
             <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
           </label>
@@ -333,8 +349,10 @@ onUnmounted(() => {
       </section>
     </div>
     <div class="row">
-      <label>双方每步限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
-      <label>每方搜索线程<input type="number" v-model.number="form.threads" min="1" max="8" required /></label>
+      <template v-if="hasSearch(form.players)">
+        <label>每步搜索限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
+        <label>每方搜索线程<input type="number" v-model.number="form.threads" min="1" max="8" required /></label>
+      </template>
       <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
     </div>
     <button v-if="target && !loading" type="button" @click="chooseOther">改为手动配置双方</button>
@@ -377,8 +395,8 @@ onUnmounted(() => {
       </div>
       <div class="results">
         <div class="row">
-          <h3>{{ phases[series.state] }}<template v-if="series.state === 'running'"> · AI {{ letter(turn) }} 思考中</template></h3>
-          <small>{{ series.config.time_ms }} ms / 步 · {{ series.config.threads }} 线程</small>
+          <h3>{{ phases[series.state] }}<template v-if="series.state === 'running'"> · AI {{ letter(turn) }} {{ series.config.players[turn].mode === "random" ? "随机走子" : "思考中" }}</template></h3>
+          <small v-if="hasSearch(series.config.players)">搜索 {{ series.config.time_ms }} ms / 步 · {{ series.config.threads }} 线程</small>
         </div>
         <div class="tally">
           <span>A 胜 <b>{{ series.wins[0] }}</b></span><span>和棋 <b>{{ series.draws }}</b></span>
@@ -387,7 +405,7 @@ onUnmounted(() => {
         <small>胜 1 分，和 0.5 分。截断与中止的对局不计分。</small>
         <div class="row">
           <span v-for="(stat, i) in series.stats" :key="i">
-            {{ letter(i) }} 平均用时 {{ stat.moves ? Math.round(stat.elapsed_ms / stat.moves) + " ms" : "—" }}
+            {{ letter(i) }} 平均用时 {{ stat.moves ? (stat.elapsed_ms / stat.moves < 1 ? "<1 ms" : Math.round(stat.elapsed_ms / stat.moves) + " ms") : "—" }}
             <small v-if="stat.moves && stat.simulations"><br />每步 {{ (stat.simulations / stat.moves).toFixed(1) }}
               {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次网络估值</small>
           </span>

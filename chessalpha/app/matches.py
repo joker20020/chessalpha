@@ -3,8 +3,10 @@
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from random import Random, SystemRandom
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Thread
+from time import perf_counter
 
 from ..training import arena, registry, settings
 from . import checkpoints
@@ -35,9 +37,14 @@ def number(data, key, low, high):
 
 
 def player(data, available):
-    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid"):
+    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", "random"):
         raise ValueError("请选择搜索方式")
     mode = data["mode"]
+    if mode == "random":
+        if any(data.get(k) is not None for k in ("nnue", "policy")):
+            raise ValueError("随机走子不使用模型")
+        seed = number(data, "seed", 0, 2**31 - 1) if "seed" in data else SystemRandom().randrange(2**31)
+        return dict(mode=mode, seed=seed, nnue=None, policy=None, names={})
     options = {"mode": mode}
     if mode != "puct":
         options["depth"] = number(data, "depth", 1, 32)
@@ -99,10 +106,11 @@ class Match:
         players = params.get("players")
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
-        available = {m["key"]: m for m in catalog(self.home)}
+        searches = [p for p in players if isinstance(p, dict) and p.get("mode") != "random"]
+        available = {m["key"]: m for m in catalog(self.home)} if searches else {}
         needs_export = any(
             isinstance(p.get(k), str) and p[k].startswith("pt:")
-            for p in players if isinstance(p, dict) for k in ("policy", "nnue")
+            for p in searches for k in ("policy", "nnue")
         )
         if needs_export:
             snapshots = checkpoints.catalog(self.home)
@@ -111,8 +119,8 @@ class Match:
             "variant": self.home.name,
             "start": start,
             "games": games,
-            "threads": number(params, "threads", 1, 8),
-            "time_ms": number(params, "time_ms", 10, 60000),
+            "threads": number(params, "threads", 1, 8) if searches else 1,
+            "time_ms": number(params, "time_ms", 10, 60000) if searches else 250,
             "plies": number(params, "plies", 1, 1024),
             "players": [player(p, available) for p in players],
         }
@@ -167,10 +175,12 @@ class Match:
                 for paths in self.paths:
                     if paths.get(kind) == source:
                         paths[kind] = output
-        self.engines = []
+        self.engines = {}
         for i, p in enumerate(self.config["players"]):
             if self.stopped.is_set():
                 raise InterruptedError
+            if p["mode"] == "random":
+                continue
             threads = self.config["threads"]
             config = None
             if p.get("algorithm", "").startswith("athenan"):
@@ -179,24 +189,28 @@ class Match:
                 engine = arena.engine_from_paths(self.home, self.paths[i], threads, config)
             else:
                 engine = arena.engine(self.home, {k: p[k] for k in ("nnue", "policy")}, threads, config)
-            self.engines.append(self.resources.enter_context(engine))
+            self.engines[i] = self.resources.enter_context(engine)
+        # Random players only need the legal moves from one shared rules board.
+        if not self.engines:
+            self.engines[0] = self.resources.enter_context(arena.engine_from_paths(self.home, {}, 1))
+        runtime = next(iter(self.engines.values()))
         if self.exports:
             self.temp.cleanup()
         start, games = self.config["start"], self.config["games"]
-        with self.engines[0].game(self.home.name, start=start) as game:
+        with runtime.game(self.home.name, start=start) as game:
             board = game.snapshot()
             if board["result"] != "*":
                 raise ValueError("起始局面已终局")
         self.start_fen = board["fen"]
         self.openings = [[]] * max(1, games // 2)
         if start == "startpos" and games > 2:
-            self.openings[1:] = arena.openings(self.engines[0], self.home.name, games // 2 - 1)
+            self.openings[1:] = arena.openings(runtime, self.home.name, games // 2 - 1)
         with self.condition:
             if self.stopped.is_set():
                 raise InterruptedError
             self.data.update(
                 state="running", board=board, first=0, game=1, results=[], wins=[0, 0],
-                draws=0, truncated=0, stats=[dict(moves=0, elapsed_ms=0) for _ in self.engines],
+                draws=0, truncated=0, stats=[dict(moves=0, elapsed_ms=0) for _ in self.config["players"]],
             )
 
     def start(self):
@@ -260,12 +274,18 @@ class Match:
     def _game(self, index, opening):
         first = index % 2  # Index of the player assigned white/red, even for a black-to-move FEN.
         moves = list(opening)
+        # Keep each game's stream independent of earlier game lengths and AI slot.
+        randoms = {
+            side: Random(f"{p['seed']}:{index}:{side ^ first}")
+            for side, p in enumerate(self.config["players"]) if p["mode"] == "random"
+        }
         with ExitStack() as stack:
-            games = [
-                stack.enter_context(rt.game(self.home.name, start=self.start_fen, moves=opening))
-                for rt in self.engines
-            ]
-            board = games[0].snapshot()
+            games = {
+                i: stack.enter_context(rt.game(self.home.name, start=self.start_fen, moves=opening))
+                for i, rt in self.engines.items()
+            }
+            position = next(iter(games.values()))
+            board = position.snapshot()
             with self.condition:
                 self._ready()
                 self.data.update(game=index + 1, first=first, board=board)
@@ -273,14 +293,22 @@ class Match:
                     stats.update(wdl=None, moves_left=None, searched=None)
             for ply in range(1, self.config["plies"] + 1):
                 side = first ^ int(board["turn"] == "b")
-                report = self._choose(games[side], side)
+                if side in randoms:
+                    with self.condition:
+                        self._ready()
+                    started = perf_counter()
+                    move = randoms[side].choice(sorted(board["legal_moves"]))
+                    report = dict(state="done", bestmove=move, model_id="random",
+                                  elapsed_ms=(perf_counter() - started) * 1000)
+                else:
+                    report = self._choose(games[side], side)
                 move = report["bestmove"]
                 if report["state"] != "done" or move not in board["legal_moves"]:
                     raise RuntimeError(f"AI {'AB'[side]} 搜索失败，{report['stop_reason']}")
-                for game in games:
+                for game in games.values():
                     game.play(move)
                 moves.append(move)
-                board = games[0].snapshot()
+                board = position.snapshot()
                 with self.condition:
                     self._ready()
                     stats = self.data["stats"][side]

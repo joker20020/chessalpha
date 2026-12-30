@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from chessalpha.app.studio import Studio
 from chessalpha.training import arena, league, registry
@@ -151,6 +152,49 @@ class Matches(unittest.TestCase):
         result = self.finish()
         self.assertEqual(result["draws"], 1)
         self.assertEqual([s["moves"] for s in result["stats"]], [0, 1])
+
+    def test_random_baseline_is_legal_reproducible_and_never_searches(self):
+        original = self.studio.dispatch("snapshot", {})
+        for variant in arena.TACTICS:
+            with self.subTest(variant=variant), patch("chessalpha.bindings.Game.search", side_effect=AssertionError):
+                self.start(variant=variant, players=[dict(mode="random"), dict(mode="random", seed=0)],
+                           games=4, plies=8)
+                result = self.finish()
+                players = result["config"]["players"]
+                self.assertIsInstance(players[0]["seed"], int)
+                self.assertEqual(players[1]["seed"], 0)
+                self.assertEqual([g["first"] for g in result["results"]], [0, 1, 0, 1])
+                records = [self.call("record", index=i) for i in range(4)]
+                self.assertEqual(records[2]["moves"][:2], records[3]["moves"][:2])
+                for record in records:
+                    with self.studio.runtime.game(variant, start=record["start"]) as game:
+                        for _, move in record["moves"]:
+                            self.assertIn(move, game.snapshot()["legal_moves"])
+                            game.play(move)
+                self.start(**result["config"])
+                self.finish()
+                self.assertEqual(records, [self.call("record", index=i) for i in range(4)])
+        self.assertEqual(self.studio.dispatch("snapshot", {})["fen"], original["fen"])
+
+    def test_random_vs_search_with_colour_swap(self):
+        for variant in arena.TACTICS:
+            for side in (0, 1):
+                players = [dict(mode="ab", depth=1)]
+                players.insert(side, dict(mode="random", seed=42))
+                self.start(variant=variant, players=players, plies=2)
+                result = self.finish()
+                self.assertEqual([s["moves"] for s in result["stats"]], [2, 2])
+                self.assertEqual(result["stats"][side]["model_id"], "random")
+                self.assertNotIn("simulations", result["stats"][side])
+                self.assertEqual(result["stats"][1-side]["model_id"], "classical-v1")
+                self.assertIsNone(result["config"]["players"][side]["policy"])
+                self.assertIsNone(result["config"]["players"][side]["nnue"])
+
+    def test_random_rejects_model_and_invalid_seed(self):
+        for params in (dict(nnue="x"), dict(policy="pt:old"), dict(seed=-1),
+                       dict(seed=True), dict(seed=2**31)):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                self.start(players=[dict(mode="random", **params), dict(mode="ab", depth=1)])
 
     def test_stop_pause_concurrent_start_and_close(self):
         self.start(plies=512, time_ms=4000, players=[dict(mode="ab", depth=24)] * 2)
