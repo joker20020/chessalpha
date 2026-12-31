@@ -28,7 +28,7 @@ from .registry import (
     write,
 )
 
-KINDS = ("generate", "policy", "rounds", "nnue", "import", *settings.DATA_JOBS)
+KINDS = ("generate", "policy", "rounds", "trajectory", "nnue", "import", *settings.DATA_JOBS)
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -59,6 +59,10 @@ def _create(home, kind, source, options):
     if kind not in KINDS:
         raise ValueError("训练任务类型无效")
     cfg = settings.normalize(kind, options)
+    if home.name == "xiangqi" and kind in settings.POLICY and cfg["algorithm"] == "rcas":
+        cfg["rcas_heads"] = options.get("rcas_heads", True)
+    if cfg["rcas_heads"] and home.name != "xiangqi":
+        raise ValueError("当前 RCAS 预测头只支持中国象棋")
     if (kind in settings.PLAY or kind == "nnue_play") and cfg["starts"] != ["startpos"]:
         from ..bindings import Runtime
 
@@ -68,6 +72,19 @@ def _create(home, kind, source, options):
                     if game.snapshot()["result"] != "*":
                         raise ValueError("自博弈起始局面不能是终局")
     baseline = current(home)["selected"]
+    if kind == "trajectory":
+        if source:
+            raise ValueError("单轨迹自博弈无需棋谱")
+        key = cfg["candidate"]
+        baseline = {"policy": None if key == "scratch" else key, "nnue": None}
+        if baseline["policy"]:
+            info = verify(home, key, "policy")
+            if info.get("imported"):
+                raise ValueError("单轨迹续训需要本地策略权重，外部 ONNX 仅支持推理")
+            shape = settings.architecture(info.get("architecture") or {})
+            for name in settings.MODEL_KEYS:
+                cfg[name] = shape.get(name, settings.FIELDS[name]["default"])
+        cfg.update(full_heads=True, wdl=True, moves_left=True, rcas_heads=home.name == "xiangqi")
     if kind in settings.DATA_JOBS and source:
         raise ValueError("数据任务只接受数据集编号")
     if kind in ("nnue", *settings.DATA_JOBS):
@@ -138,13 +155,16 @@ def _create(home, kind, source, options):
         cfg["replay"] = cfg["replay"] or read(home / "latest-replay.json")
         if not cfg["replay"]:
             raise ValueError("请先完成一轮自博弈")
-        replay_dir(home, cfg["replay"])
+        replay = replay_dir(home, cfg["replay"])
+        if "rgsc" in read(replay / "generation.json", {}):
+            cfg["rgsc_heads"] = True
+            cfg["rgsc_replay"] = True
     if kind in ("nnue", "label"):
         cfg["source"] = str(Path(source or ROOT / "examples" / (home.name + ".jsonl")).resolve())
         if kind == "nnue" and cfg["source"].lower().endswith(".cashard") and not cfg["relabel"]:
             if cfg["label_games"] or cfg["use_teacher"]:
                 raise ValueError("请开启重新生成教师评分后设置标注参数")
-    if kind not in settings.PLAY:
+    if kind not in settings.PLAY and kind != "trajectory":
         cfg["rounds"] = 1
     uid = uuid4().hex
     folder = job_dir(home, uid)
@@ -187,6 +207,9 @@ def generate(home, folder, selection, key, cfg, progress, stop):
             "seed": cfg["seed"],
             "parallel": {"active_games": active, "workers_per_tree": cfg["threads"] // active},
         }
+    if cfg.get("rgsc"):
+        search["rgsc"] = {name: cfg["rgsc_" + name] for name in ("probability", "capacity", "temperature", "alpha")}
+        search["rgsc"]["buffer"] = cfg.get("rgsc_buffer", [])
     initial = None
     if pure:
         search["mode"] = "puct"
@@ -267,11 +290,68 @@ def generate(home, folder, selection, key, cfg, progress, stop):
     )
 
 
+def round_search(job, number, cfg):
+    """Freeze search controls from the last sealed actor round."""
+    if cfg.get("rgsc") and number > 1:
+        previous = read(job / str(number - 1) / "replay/manifest.json")
+        if not previous or not previous["complete"] or "rgsc_buffer" not in previous:
+            raise ValueError("上一轮 RGSC 遗憾池缺失或自博弈未完成")
+        return dict(cfg, rgsc_buffer=previous["rgsc_buffer"])
+    if cfg.get("algorithm") != "rcas" or not cfg.get("rcas_target") or not cfg["rcas_gap"]:
+        return cfg
+    path = job / str(number) / "rcas.json"
+    frozen = read(path)
+    if frozen:
+        return dict(cfg, rcas_gap=frozen["gap"])
+    gap = cfg["rcas_gap"]
+    if number > 1:
+        prev = job / str(number - 1)
+        gap = read(prev / "rcas.json", {"gap": gap})["gap"]
+        manifest = read(prev / "replay/manifest.json", {})
+        if manifest.get("complete"):
+            games = manifest["games"]
+            # Count actual plies, never counterexamples or tree samples.
+            moves = sum(g["rows"] - g.get("internal", 0) for g in games)
+            deep = sum(g["rcas"]["deep"] for g in games)
+            incomplete = sum(g["rcas"]["incomplete"] for g in games)
+            if moves >= 128 and incomplete < .05 * moves:
+                error = deep / moves - cfg["rcas_target"]
+                # Bound the response to one noisy round. Zero remains reserved
+                # for explicitly forcing deep search on every nontrivial move.
+                if abs(error) > .02:
+                    gap = max(1, min(1000, gap + max(-20, min(20, round(error * 100)))))
+    write(path, {"gap": gap})
+    return dict(cfg, rcas_gap=gap)
+
+
+def audit_estimates(samples):
+    """Pre-search predictions plus inverse-propensity corrected residuals."""
+    sums = dict.fromkeys(("eligible", "unsupported", "prior_sum", "residual", "weight", "weight2"), 0)
+    for sample in samples:
+        for key in sums:
+            sums[key] += sample.get(key, 0)
+    n = sums["eligible"]
+    ess = sums["weight"] ** 2 / sums["weight2"] if sums["weight2"] else 0
+    return dict(eligible=n, unsupported=sums["unsupported"], effective_samples=ess,
+                estimated_gain=(sums["prior_sum"] + sums["residual"]) / n if n and ess else None)
+
+
 def statistics(manifest):
     rows = manifest["rows"]
     count = len(manifest["games"])
     known = sum(g["rows"] - g.get("internal", 0) for g in manifest["games"] if g["result"] != "*")
+    extra = {}
+    if "rgsc_buffer" in manifest:
+        sources = [g["rgsc"] for g in manifest["games"]]
+        extra["rgsc_stats"] = dict(buffer=len(manifest["rgsc_buffer"]), labeled=known,
+                                   **{k: sources.count(k) for k in ("bootstrap", "tree", "trajectory", "replay")})
+    if "rcas" in manifest["games"][0]:
+        extra["rcas"] = {k: sum(g["rcas"][k] for g in manifest["games"])
+                         for k in ("deep", "audits", "audited_changes", "changed", "counterexamples", "incomplete")}
+        extra["rcas"].update(audit_estimates(g["rcas"].get("estimator", {}) for g in manifest["games"]))
+        extra["rcas"]["gap"] = manifest["meta"]["plan"]["fusion"]["tree"]["rcas_gap"]
     return {
+        **extra,
         "rows": rows,
         "games": count,
         "internal_rows": sum(g.get("internal", 0) for g in manifest["games"]),
@@ -406,6 +486,7 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
             replay_capacity=cfg["replay_capacity"] if cfg["kind"] == "rounds" else 0,
             lr_decay=cfg["lr_decay"],
             tree_weight=cfg["tree_weight"],
+            rcas_aux_weight=cfg["rcas_aux_weight"],
             policy_weight=cfg["policy_weight"],
             value_weight=cfg["value_weight"],
             q_ratio=cfg["q_ratio"],
@@ -435,6 +516,8 @@ def fit(home, folder, key, selection, replays, cfg, progress, stop):
     }
     if cfg["kind"] == "rounds":
         info["algorithm"] = cfg["algorithm"]
+    if cfg.get("rgsc") or cfg.get("rgsc_replay"):
+        info.update(algorithm="gumbel", training_method="rgsc")
     info["architecture"] = net.architecture
     write(out / "version.json", info)
     return info
@@ -485,7 +568,8 @@ class ReplayActor:
                 if digest(replay / "manifest.json") != saved["manifest"]:
                     raise ValueError("预采样回放清单已变化")
                 return saved["result"]
-        stats = generate(self.home, replay, selection, key, self.cfg, progress,
+        cfg = round_search(self.job, number, self.cfg)
+        stats = generate(self.home, replay, selection, key, cfg, progress,
                          lambda: self.cancel.is_set() or self.stop())
         if saved:
             stats["actor_selection"] = selection
@@ -579,6 +663,11 @@ def execute(home, uid):
         window = ReplayWindow(cfg)
         actor = ReplayActor(home, job, cfg, progress, stop)
         try:
+            if cfg["kind"] == "trajectory":
+                from .trajectory import run_job
+                run_job(home, job, cfg, progress, stop)
+                progress(state="done", phase="complete")
+                return status
             if cfg["kind"] in settings.TRAIN and cfg["device"] != "cpu" and (
                 cfg["device"] == "cuda" or cfg["train_gpu"] or cfg["train_gpus"] != 1
             ):
@@ -645,6 +734,9 @@ def execute(home, uid):
                         loss=None,
                         valid_rate=info["known"] / info["rows"] if dataset else None,
                         truncated_rate=None,
+                        rcas=None,
+                        rgsc_stats=None,
+                        rgsc_rows=None,
                         epoch=None,
                         device=None,
                         inference_devices=[],

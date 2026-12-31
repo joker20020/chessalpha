@@ -93,9 +93,9 @@ def architecture(config):
     # Omit disabled extensions to preserve the legacy checkpoint signature.
     return {
         k: config.get(k, FIELDS[k]["default"])
-        for k in MODEL_KEYS
-        if k not in ("se_ratio", "compact_policy", "wdl", "moves_left") or config.get(k)
-    }
+        for k in (*MODEL_KEYS, "rcas_heads")
+        if k not in ("se_ratio", "compact_policy", "wdl", "moves_left", "rcas_heads") or config.get(k)
+    } | {k: True for k in ("full_heads", "action_wdl", "rgsc_heads") if config.get(k)}
 
 
 group(
@@ -255,13 +255,19 @@ group(
     ("min_score", "置信区间下界须超过", 0.5, 0.5, 1.0),
 )
 
-ALGORITHMS = ("puct", "gumbel", "athenan", "athenan_plus")
+ALGORITHMS = ("puct", "gumbel", "athenan", "athenan_plus", "rcas")
 DUAL_MODES = ("ubfm", "descent", "serial", "parallel", "adaptive")
 FIELDS["algorithm"] = dict(group="基本参数", modes=TREE, label="搜索路线", default="puct", choices=ALGORITHMS)
 FIELDS["dual_mode"] = dict(group="增强搜索", modes=TREE, label="双树调度", default="parallel", choices=DUAL_MODES)
 group("Gumbel 搜索", TREE,
       ("gumbel_candidates", "根候选上限", 16, 2, 128),
       ("gumbel_scale", "价值缩放", 1., 0.01, 10.))
+group("RGSC 遗憾引导", PLAY,
+      ("rgsc", "RGSC 遗憾引导自博弈", False),
+      ("rgsc_probability", "从遗憾池重开的概率", .5, 0., 1.),
+      ("rgsc_capacity", "遗憾池容量 · 局面", 100, 1, 1000),
+      ("rgsc_temperature", "遗憾池采样温度", .1, .01, 10.),
+      ("rgsc_alpha", "重开结果的更新权重", .5, 0., 1.))
 group("增强搜索", TREE,
       ("descent_ratio", "Descent 预算占比", .35, 0., .9),
       ("proof_bonus", "胜负证明引导", .03, 0., 2.),
@@ -269,7 +275,20 @@ group("增强搜索", TREE,
       ("uncertainty", "估值变化奖励", .15, 0., 2.))
 group("树内学习", PLAY, ("tree_samples", "每步内部样本上限", 4, 0, 16))
 group("树内学习", POLICY, ("tree_weight", "内部价值损失权重", .25, 0., 5.))
+group("RCAS 学习", POLICY,
+      ("rcas_heads", "风险、收益与条件应答预测", False),
+      ("rcas_aux_weight", "RCAS 辅助损失权重", .5, 0., 5.))
+group("反驳搜索", TREE,
+      ("rcas_guidance", "预测引导强度", 1., 0., 1.),
+      ("rcas_depth", "战术筛查深度", 2, 2, 5),
+      ("rcas_nodes", "筛查节点上限", 50000, 1, 10000000),
+      ("rcas_gap", "深搜触发分差", 100, 0, 1000),
+      ("rcas_margin", "换招最小优势", 60, 0, 1000))
+group("反驳搜索", PLAY,
+      ("rcas_audit", "低风险随机抽检率", .05, 0., 1.),
+      ("rcas_target", "目标深搜比例", 0., 0., 1.))
 ROUTE_KEYS = {
+    "rcas": ("rcas_depth", "rcas_nodes", "rcas_gap", "rcas_margin", "rcas_guidance"),
     "gumbel": ("gumbel_candidates", "gumbel_scale"),
     "athenan": (),
     "athenan_plus": ("dual_mode", "descent_ratio", "policy_bonus", "proof_bonus", "uncertainty"),
@@ -296,8 +315,21 @@ OPTIMIZER = (
 )
 
 
+PX0_NETWORK = dict(model_channels=128, model_blocks=10, se_ratio=8, compact_policy=True,
+                   policy_channels=32, value_channels=8, value_hidden=128, wdl=True, moves_left=True)
+TRAJECTORY_FIELDS = ("rounds", "games", "plies", "batch", "lr", "train_threads", "seed",
+                     "model_channels", "model_blocks", "se_ratio", "policy_channels", "value_channels",
+                     "value_hidden", "check_wins", "trajectory_step")
+group("单轨迹自博弈", ("trajectory",),
+      ("check_wins", "优先走一步胜着", True),
+      ("trajectory_step", "策略改进步长", 1., .000001, 1.))
+
+
 def defaults(kind):
     values = {k: f["default"] for k, f in FIELDS.items()}
+    if kind == "trajectory":
+        values.update(rounds=3, games=32, plies=768, batch=128, lr=.0005, train_threads=3,
+                      seed=3827, auto_prune_models=False, **PX0_NETWORK)
     if kind == "label":
         values.update(depth=4)
     if kind == "nnue_play":
@@ -355,6 +387,10 @@ def normalize(kind, options):
         ):
             raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
     route = cfg["algorithm"]
+    if cfg["rgsc"] and (kind not in PLAY or route != "gumbel"):
+        raise ValueError("RGSC 仅适用于 Gumbel AlphaZero 自博弈")
+    if cfg["rgsc"]:
+        cfg["rgsc_heads"] = True
     if kind in TREE and route != "puct":
         cfg["selfplay_eval"] = "pure"
         if "q_ratio" not in options:
@@ -372,6 +408,13 @@ def normalize(kind, options):
             raise ValueError("启用分差跳连时，第一隐藏层至少需要 2 个单元")
     if cfg["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("设备无效")
+    if kind == "trajectory":
+        if cfg["replay"] or cfg["dataset"] or cfg["starts"] != ["startpos"]:
+            raise ValueError("单轨迹自博弈从标准初始局面开始，无需棋谱或回放")
+        if cfg["candidate"] is None:
+            cfg["candidate"] = "scratch"
+        if not isinstance(cfg["candidate"], str) or not cfg["candidate"]:
+            raise ValueError("请选择从零训练或指定本地策略权重")
     if cfg["teacher_key"] is not None and (
         kind not in (*DATA_JOBS, "nnue") or not isinstance(cfg["teacher_key"], str)
         or not cfg["teacher_key"] or not cfg["depth"]
@@ -412,7 +455,7 @@ def normalize(kind, options):
     if kind == "rounds":
         window = cfg["rounds"] if cfg["adaptive_warmup"] else cfg["replay_rounds"] or cfg["rounds"]
         cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])
-        if route.startswith("athenan"):
+        if route.startswith("athenan") or route == "rcas":
             cap *= 1 + min(cfg["tree_samples"], cfg["simulations"] - 1)
         if cfg["warmup_samples"] > min(cap, cfg["replay_capacity"] or cap):
             raise ValueError("回放预热数量超过当前容量或轮数可产生的最大局面数")
@@ -427,8 +470,10 @@ def tree_options(cfg):
     route = cfg.get("algorithm", "puct")
     if route != "puct":
         options = {"strategy": route, **{k: cfg.get(k, FIELDS[k]["default"]) for k in ROUTE_KEYS[route]}}
-        if route.startswith("athenan") and "tree_samples" in cfg:
+        if (route.startswith("athenan") or route == "rcas") and "tree_samples" in cfg:
             options["tree_samples"] = cfg["tree_samples"]
+        if route == "rcas" and "rcas_audit" in cfg:
+            options["rcas_audit"] = cfg["rcas_audit"]
         return options
     options = {}
     if cfg.get("cpuct_factor") or cfg.get("fpu_reduction"):

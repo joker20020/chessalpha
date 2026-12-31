@@ -16,7 +16,7 @@ class Routes(unittest.TestCase):
     def test_independent_presets_and_matches(self):
         routes = [presets.px0_stages()[0], *presets.algorithm_presets()]
         self.assertEqual([p["fields"]["algorithm"] for p in routes],
-                         ["puct", "gumbel", "athenan", "athenan_plus"])
+                         ["puct", "gumbel", "athenan", "athenan_plus", "rcas"])
         for preset in routes:
             cfg = settings.normalize("rounds", {**preset["fields"], "selfplay_eval": "pure"})
             algorithm = cfg["algorithm"]
@@ -44,7 +44,10 @@ class Routes(unittest.TestCase):
                         result = run(game, **search.options(cfg, True))
                         ids.add(result["policy_id"])
                         self.assertEqual(result["plan"]["fusion"]["tree"]["strategy"], algorithm)
-                        self.assertEqual(result["simulations"], 8)
+                        if algorithm == "rcas":
+                            self.assertIn(result["simulations"], (1, 8))
+                        else:
+                            self.assertEqual(result["simulations"], 8)
                         if algorithm.startswith("athenan"):
                             self.assertGreater(result["requests"], 20)
                         eval_cfg = settings.normalize("rounds", dict(algorithm=algorithm,

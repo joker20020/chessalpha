@@ -18,7 +18,7 @@ using Batch=std::vector<Input>;
 using Predictions=std::vector<Prediction>;
 struct Backend {
     virtual ~Backend()=default;
-    virtual Predictions run(const Batch& batch)=0;
+    virtual Predictions run(const Batch& batch,bool auxiliary)=0;
     virtual std::string id() const=0;
 };
 
@@ -64,8 +64,9 @@ class Onnx final:public Backend {
     int channels,height,width,actions;
     size_t cuda_batch;
     // The session belongs to one batch worker. Reuse its host buffers.
-    std::vector<float> input,policy,values,draws,remaining;
-    bool wdl=false,moves_left=false;
+    std::vector<float> input,policy,values,draws,remaining,factors,outcomes,regrets;
+    bool rgsc=false,ranked=false;
+    bool wdl=false,moves_left=false,rcas=false,action_wdl=false;
     std::string identity;
 
     void check(OrtStatus* status) const {
@@ -118,6 +119,9 @@ public:
             char* name=nullptr;
             check(api.SessionGetOutputName(session.ptr,i,alloc,&name));
             wdl |= std::string_view(name)=="draw";
+            rcas |= std::string_view(name)=="rcas";
+            rgsc |= std::string_view(name)=="rgsc";
+            action_wdl |= std::string_view(name)=="action_wdl";
             moves_left |= std::string_view(name)=="moves_left";
             alloc->Free(alloc,name);
         }
@@ -131,7 +135,23 @@ public:
         bool valid_moves=!tag || (moves_left && std::string_view(tag)=="plies");
         if (tag) alloc->Free(alloc,tag);
         if (!valid_moves) throw nnue::ModelError("expected moves_left in plies");
-        auto probe=run(Batch(2,Input(channels*height*width)));
+        tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.rcas",&tag));
+        bool valid_rcas=tag ? (rcas && xq && std::string_view(tag)=="v1") : !rcas;
+        if (tag) alloc->Free(alloc,tag);
+        if (!valid_rcas) throw nnue::ModelError("inconsistent RCAS output or unsupported encoding");
+        tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.rgsc",&tag));
+        ranked=tag && std::string_view(tag)=="v1";
+        bool valid_rgsc=tag ? rgsc && (ranked || std::string_view(tag)=="cold-v1") : !rgsc;
+        if (tag) alloc->Free(alloc,tag);
+        if (!valid_rgsc) throw nnue::ModelError("inconsistent RGSC output or unsupported encoding");
+        tag=nullptr;
+        check(api.ModelMetadataLookupCustomMetadataMap(meta.ptr,alloc,"chessalpha.action_wdl",&tag));
+        bool valid_outcomes=tag ? (action_wdl && std::string_view(tag)=="wdl-v1") : !action_wdl;
+        if (tag) alloc->Free(alloc,tag);
+        if (!valid_outcomes) throw nnue::ModelError("inconsistent action WDL output");
+        auto probe=run(Batch(2,Input(channels*height*width)),true);
         for (const auto& row:probe) {
             if (!std::isfinite(row.value) || std::abs(row.value)>1 ||
                 !std::all_of(row.logits.begin(),row.logits.end(),[](float x){ return std::isfinite(x); }))
@@ -139,7 +159,7 @@ public:
         }
     }
     std::string id() const override { return identity; }
-    Predictions run(const Batch& batch) override {
+    Predictions run(const Batch& batch,bool auxiliary) override {
         // Changing the batch size rebuilds cuDNN convolution plans. Keep CUDA
         // shapes stable without waiting for extra games or returning padded rows.
         int64_t n=std::max(cuda_batch,batch.size());
@@ -161,9 +181,10 @@ public:
         bind(pi,policy,{n,actions});
         bind(v,values,{n,1});
         const char* in[]={"planes"};
-        Owned<OrtValue> ml(api.ReleaseValue);
-        const char* out[4]={"logits","value"};
-        OrtValue* outputs[4]={pi.ptr,v.ptr};
+        Owned<OrtValue> ml(api.ReleaseValue),aux(api.ReleaseValue);
+        Owned<OrtValue> w(api.ReleaseValue),r(api.ReleaseValue);
+        const char* out[7]={"logits","value"};
+        OrtValue* outputs[7]={pi.ptr,v.ptr};
         size_t count=2;
         if (wdl) {
             draws.resize(n);
@@ -177,6 +198,24 @@ public:
             out[count]="moves_left";
             outputs[count++]=ml.ptr;
         }
+        if (rcas && auxiliary) {
+            factors.resize(n*1801);
+            bind(aux,factors,{n,1801});
+            out[count]="rcas";
+            outputs[count++]=aux.ptr;
+        }
+        if (action_wdl && auxiliary) {
+            outcomes.resize(n*actions*3);
+            bind(w,outcomes,{n,actions,3});
+            out[count]="action_wdl";
+            outputs[count++]=w.ptr;
+        }
+        if (rgsc) {
+            regrets.resize(n*2);
+            bind(r,regrets,{n,2});
+            out[count]="rgsc";
+            outputs[count++]=r.ptr;
+        }
         const OrtValue* inputs[]={x.ptr};
         check(api.Run(session.ptr,nullptr,in,inputs,1,out,count,outputs));
         Predictions result;
@@ -188,6 +227,30 @@ public:
             if (moves_left && (!std::isfinite(remaining[i]) || remaining[i]<0))
                 throw nnue::ModelError("invalid remaining ply prediction");
             result.push_back({{begin,begin+actions},values[i],wdl?draws[i]:-1.f,moves_left?remaining[i]:-1.f});
+            if (rgsc) {
+                auto g=regrets[2*i],rank=regrets[2*i+1];
+                if (!(g>=0 && g<=4 && std::isfinite(rank)))
+                    throw nnue::ModelError("invalid RGSC prediction");
+                result.back().regret=g;
+                result.back().rank=rank;
+                result.back().ranked=ranked;
+            }
+            if (rcas && auxiliary) {
+                auto first=factors.begin()+1801*i;
+                if (!std::all_of(first,first+1801,[](float x){return std::isfinite(x);}) ||
+                    first[1800]<0 || first[1800]>1) throw nnue::ModelError("invalid RCAS prediction");
+                result.back().rcas.assign(first,first+1801);
+            }
+            if (action_wdl && auxiliary) {
+                auto first=outcomes.begin()+i*actions*3;
+                for (int j=0;j<actions*3;j+=3) {
+                    auto a=first+j;
+                    if (!(a[0]>=0 && a[1]>=0 && a[2]>=0 && a[0]<=1 && a[1]<=1 && a[2]<=1 &&
+                          std::abs(a[0]+a[1]+a[2]-1.f)<=1e-5f))
+                        throw nnue::ModelError("invalid action WDL probabilities");
+                }
+                result.back().action_wdl.assign(first,first+actions*3);
+            }
         }
         return result;
     }

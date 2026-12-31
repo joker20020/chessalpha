@@ -29,7 +29,7 @@ class Batcher {
         Input input;
         Time start,deadline;
         std::stop_token stop;
-        bool play,done=false;
+        bool play,auxiliary,done=false;
         std::exception_ptr error;
         Delivery delivery;
         bool expired() const { return stop.stop_requested() || Clock::now()>=deadline; }
@@ -83,7 +83,9 @@ class Batcher {
             Predictions output;
             std::exception_ptr error;
             try {
-                output=models[device]->run(batch);
+                // Leaf batches never need root-only RCAS factors.
+                bool auxiliary=std::any_of(selected.begin(),selected.end(),[](auto& r){return r->auxiliary;});
+                output=models[device]->run(batch,auxiliary);
                 if (output.size()!=batch.size()) throw nnue::ModelError("wrong batch size");
                 for (size_t i=0;i<batch.size();++i) validate(output[i],batch[i].size()==3840?4184:8100);
             } catch (...) { error=std::current_exception(); }
@@ -151,7 +153,7 @@ public:
         for (auto& input:inputs) {
             wait([&]{return closing || queue.size()<capacity;});
             auto r=std::make_shared<Request>(Request{generation,pending.size(),std::move(input),
-                                                Clock::now(),deadline,stop,play,false,{},{}});
+                                                Clock::now(),deadline,stop,play,false,false,{},{}});
             pending.push_back(r);
             queue.push_back(r);
             changed.notify_all();
@@ -165,9 +167,9 @@ public:
         return results;
     }
     Delivery get(Input input,uint64_t generation,uint64_t token,Time deadline,
-                 std::stop_token stop,bool play) {
+                 std::stop_token stop,bool play,bool auxiliary=false) {
         auto r=std::make_shared<Request>(Request{generation,token,std::move(input),Clock::now(),
-                                                deadline,stop,play,false,{},{}});
+                                                deadline,stop,play,auxiliary,false,{},{}});
         std::stop_callback wake(stop,[this]{changed.notify_all();});
         std::unique_lock lock(mutex);
         auto wait=[&](auto ready) {

@@ -297,6 +297,9 @@ i.check {
 .setup .row + .row {
   margin-top: 12px;
 }
+.position-tools { display: flex; align-items: center; flex: none; }
+#setup-position { color: var(--green); background: #e9f4ef; font-weight: 600; }
+#setup-position:hover:not(:disabled) { background: #d6ebe2; }
 select,
 input,
 textarea {

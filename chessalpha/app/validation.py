@@ -57,8 +57,9 @@ class Validation:
         if scope not in ("valid", "sample") or (scope == "valid" and not info.get("shard")):
             raise ValueError("验证范围无效")
         raw = params.get("players")
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 5:
-            raise ValueError("请选择 1–5 条验证路线")
+        routes = (*settings.ALGORITHMS, "ab", "direct")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= len(routes):
+            raise ValueError(f"请选择 1–{len(routes)} 条验证路线")
         models = {m["key"]: m for m in matches.catalog(home)}
         self.snapshots = {}
         if any(isinstance(p, dict) and str(p.get("model")).startswith("pt:") for p in raw):
@@ -69,17 +70,19 @@ class Validation:
             models.update((key, m) for key, (_, m) in self.snapshots.items())
         players = []
         for p in raw:
-            if not isinstance(p, dict) or p.get("algorithm") not in (*settings.ALGORITHMS, "ab"):
+            if not isinstance(p, dict) or p.get("algorithm") not in routes:
                 raise ValueError("验证算法无效")
             route, model = p["algorithm"], p.get("model")
             ab = route == "ab"
-            budget = matches.number(p, "budget", 1, 32 if ab else 1000000)
+            if route == "direct" and not model:
+                raise ValueError("请为策略直出选择策略模型")
+            budget = 1 if route == "direct" else matches.number(p, "budget", 1, 32 if ab else 1000000)
             kind = "nnue" if ab else "policy"
             if model is not None and (not isinstance(model, str) or model not in models or models[model]["kind"] != kind):
                 raise ValueError("模型与验证算法不匹配，或模型已不可用")
             name = models[model]["name"] if model else "基础评估"
             player = dict(algorithm=route, model=model, name=name[:120], budget=budget)
-            if not ab:
+            if not ab and route != "direct":
                 options = matches.player(dict(p, mode="puct", simulations=budget, policy=model, nnue=None), models)
                 player.update({k: options[k] for k in settings.ROUTE_KEYS.get(route, ())})
             players.append(player)

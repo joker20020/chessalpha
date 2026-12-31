@@ -25,6 +25,7 @@ import {
   Play,
   History,
   Copy,
+  Pencil,
   ArrowRight,
 } from "lucide-vue-next"
 import Endgames from "./Endgames.vue"
@@ -35,6 +36,7 @@ import Training from "./Training.vue"
 import ReviewSettings from "./ReviewSettings.vue"
 import SearchSettings from "./SearchSettings.vue"
 import Board from "./Board.vue"
+import PositionEditor from "./PositionEditor.vue"
 import NetworkPrediction from "./NetworkPrediction.vue"
 import NnueDetails from "./NnueDetails.vue"
 import WinCurve from "./WinCurve.vue"
@@ -84,6 +86,7 @@ const titles: Record<string, string> = {
   new: "新对局",
   save: "保存棋谱",
   fen: "局面 FEN",
+  setup: "摆谱",
   exchange: "交换棋谱",
 }
 const sides = computed(() => (game.value?.variant === "chess" ? ["白方", "黑方"] : ["红方", "黑方"]))
@@ -268,7 +271,7 @@ async function start(apply: boolean) {
 }
 function maybeAuto() {
   const g = game.value!
-  if (!expired.value && g.result === "*" && !g.running && ai(g.turn === "b")) void start(true)
+  if (dialog.value !== "setup" && !expired.value && g.result === "*" && !g.running && ai(g.turn === "b")) void start(true)
 }
 function receive(g: Snapshot) {
   const before = game.value
@@ -388,6 +391,21 @@ function openPosition(kind: "new" | "fen") {
   dialog.value = kind
   fen.value = kind === "new" ? "" : game.value!.fen
 }
+function setupPosition(start: string) {
+  if (busy.value || game.value?.running) return
+  fen.value = start.trim() || "startpos"
+  dialog.value = "setup"
+}
+async function applyPosition(start: string, reverse: boolean) {
+  const current = game.value!
+  if (busy.value || current.running) return
+  if (start !== current.fen && !await act("new", { variant: current.variant, start })) return
+  pending.value = false
+  practice.value = undefined
+  mode.value = "manual"
+  flipped.value = reverse
+  dialog.value = ""
+}
 function undo() {
   pending.value = false
   const g=game.value!
@@ -453,7 +471,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <header>
+  <header :inert="dialog === 'setup'">
     <div class="brand"><span>♞</span>ChessAlpha</div>
     <nav v-if="game">
       <button
@@ -482,7 +500,7 @@ onUnmounted(() => {
       </button>
     </div>
   </header>
-  <main v-if="game" :data-version="game.version" :data-running="game.running" :data-result="game.result">
+  <main v-if="game" :inert="dialog === 'setup'" :data-version="game.version" :data-running="game.running" :data-result="game.result">
     <section class="arena" :class="{ western: game.variant === 'chess' }">
       <template v-for="(black, index) in [!flipped, flipped]" :key="index">
         <div class="player" :class="{ active: game.result === '*' && black === (game.turn === 'b') }">
@@ -519,13 +537,12 @@ onUnmounted(() => {
       <section v-else class="panel setup">
         <div class="row">
           <strong class="status"><i :class="{ check: game.in_check }"></i>{{ outcome }}</strong>
-          <button
-            class="icon"
-            title="局面 FEN"
-            @click="openPosition('fen')"
-          >
-            FEN
-          </button>
+          <div class="position-tools">
+            <button id="setup-position" class="icon" :disabled="busy || game.running" @click="setupPosition(game.fen)">
+              <Pencil />摆谱
+            </button>
+            <button class="icon" title="局面 FEN" @click="openPosition('fen')">FEN</button>
+          </div>
         </div>
         <div class="row">
           <label for="mode">对局模式</label>
@@ -667,12 +684,14 @@ onUnmounted(() => {
   </main>
   <div v-else class="loading">正在连接本地引擎…</div>
   <div v-if="dialog && game" class="overlay" @click.self="closeDialog">
-    <section class="panel modal" :class="{duel:dialog==='matches',wide:dialog==='settings'||dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
+    <section class="panel modal" :class="{duel:dialog==='matches'||dialog==='setup',wide:dialog==='settings'||dialog==='training'||dialog==='history'||dialog==='endings'||dialog==='library'}">
       <div class="row">
-        <h3>{{ titles[dialog] }}</h3>
+        <h3>{{ titles[dialog] }}<small v-if="dialog === 'setup'">{{ variants[game.variant] }}</small></h3>
         <button class="icon" title="关闭" @click="closeDialog"><X /></button>
       </div>
       <Matches v-if="dialog==='matches'" :game="game" :target="matchTarget" :rpc="rpc" @preview="preview" />
+      <PositionEditor v-if="dialog === 'setup'" :game="game" :initial="fen" :flipped="flipped"
+        :rpc="rpc" :busy="busy" @apply="applyPosition" @cancel="closeDialog" @notify="notify" />
       <Training v-if="dialog==='training'||dialog==='history'" :history="dialog==='history'"
         :variant="game.variant" :rpc="rpc" @play="modelGame" @preview="preview" @test="openMatch"
         @view="dialog=$event?'history':'training'"/>
@@ -687,6 +706,7 @@ onUnmounted(() => {
         </label>
         <p>新对局会替换当前棋盘，请先保存棋谱。单独导入 FEN 不含此前的重复局面记录。</p>
         <button v-if="dialog === 'fen'" @click="copyFen"><Copy />复制 FEN</button>
+        <button id="edit-position" :disabled="busy || game.running" @click="setupPosition(fen)"><Pencil />摆谱</button>
         <button class="primary" id="confirm-new" @click="fresh(game.variant, fen.trim() || 'startpos')">
           开始对局<ArrowRight />
         </button>

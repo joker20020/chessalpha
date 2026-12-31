@@ -3,11 +3,13 @@ import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { Play, Square, Trash2 } from "lucide-vue-next"
 import type { Variant } from "./model"
-import { dualModes, routes, type Route } from "./routes"
+import { rcasDefaults, rcasFields, helpText, minimax, dualModes, routes, type Route } from "./routes"
 
 type Entry = { key: string; name: string; shard?: boolean; selected?: boolean; kind?: string; teacher_depth?: number }
-type Algorithm = Route | "ab"
+type Algorithm = Route | "ab" | "direct"
 type Row = {
+  rcas?: { deep: number; changed: number; incomplete: number }
+  rcas_guidance?: number; rcas_depth?: number; rcas_gap?: number; rcas_margin?: number; rcas_nodes?: number
   algorithm: Algorithm; model: string | null; name: string; budget: number; model_id: string
   positions: number; hits: number; moves: number; known: number; labeled: number; incomplete: number
   agreement: number | null; result_rmse: number | null; teacher_mae: number | null
@@ -24,11 +26,12 @@ const props = defineProps<{
   gpuAvailable: boolean; datasets: Entry[]; models: Entry[]; variant: Variant; source: string
   rpc: <T>(action: string, p: object) => Promise<T>
 }>()
-const algorithms = [...Object.keys(routes), "ab"] as Algorithm[]
-const label = (k: Algorithm) => k === "ab" ? "Alpha-Beta" : routes[k].short
-const unit = (k: Algorithm) => k === "ab" ? "层" : k.startsWith("athenan") ? "扩展" : "模拟"
+const algorithms = [...Object.keys(routes), "ab", "direct"] as Algorithm[]
+const label = (k: Algorithm) => k === "direct" ? "策略直出" : k === "ab" ? "Alpha-Beta" : routes[k].short
+const unit = (k: Algorithm) => k === "direct" ? "次预测" : k === "ab" ? "层" : minimax(k) ? "扩展" : "模拟"
+const rcas = ref({ ...rcasDefaults })
 const players = ref(algorithms.map(algorithm => ({
-  algorithm, on: algorithm !== "ab", budget: algorithm === "ab" ? 3 : routes[algorithm].budget,
+  algorithm, on: algorithm in routes, budget: algorithm === "direct" ? 1 : algorithm === "ab" ? 3 : routes[algorithm].budget,
   model: algorithm === "ab" ? "" : "shared",
 })))
 const enabled = computed(() => players.value.filter(p => p.on))
@@ -39,6 +42,8 @@ watch(current, d => { scope.value = d?.shard ? "valid" : "sample" }, { immediate
 const available = ref<Entry[]>([])
 const models = (ab: boolean) => available.value.filter(m => m.kind === (ab ? "nnue" : "policy"))
 const shared = ref(props.models.find(m => m.kind === "policy" && m.selected)?.key ?? "")
+const needsPolicy = computed(() => enabled.value.some(p =>
+  p.algorithm === "direct" && !(p.model === "shared" ? shared.value : p.model)))
 const limit = ref(100), seed = ref(42), threads = ref(2), time = ref(0), dual = ref("parallel")
 const gpu = ref(-1)
 const hasPolicy = computed(() => enabled.value.some(p =>
@@ -113,7 +118,7 @@ async function removeHistory() {
   }
 }
 function start() {
-  if (active.value || busy.value || removal.value || !enabled.value.length || !current.value) return
+  if (active.value || busy.value || removal.value || needsPolicy.value || !enabled.value.length || !current.value) return
   error.value = notice.value = ""
   busy.value = true
   void sync("start", {
@@ -121,6 +126,7 @@ function start() {
     threads: threads.value, time_ms: time.value, inference_gpu: hasPolicy.value ? gpu.value : -1,
     players: enabled.value.map(p => ({
       algorithm: p.algorithm, budget: p.budget, model: (p.model === "shared" ? shared.value : p.model) || null,
+      ...(p.algorithm === "rcas" ? rcas.value : {}),
       ...(p.algorithm === "athenan_plus" ? { dual_mode: dual.value } : {}),
     })),
   })
@@ -160,7 +166,8 @@ function start() {
           </ModelSelect>
         </label>
         <small>比较搜索时共用同一权重。比较训练效果时，给每条路线单独选模型。评测关闭探索噪声。</small>
-        <small v-if="!hasPolicy && enabled.some(p => p.algorithm !== 'ab')" class="caution">
+        <small v-if="needsPolicy" class="caution">请为策略直出选择共用模型或单独指定策略模型。</small>
+        <small v-else-if="!hasPolicy && enabled.some(p => p.algorithm !== 'ab')" class="caution">
           当前只使用基础评估，没有加载策略价值网络。验证模型效果时请先选择权重。
         </small>
         <label v-if="gpuAvailable && hasPolicy" class="device">
@@ -173,22 +180,30 @@ function start() {
             <label class="pick"><input type="checkbox" v-model="p.on" :id="'validate-' + p.algorithm" />{{ label(p.algorithm) }}</label>
             <ModelSelect :models="models(p.algorithm === 'ab')" v-model="p.model" :disabled="!p.on" :aria-label="label(p.algorithm) + '模型'">
               <option v-if="p.algorithm !== 'ab'" value="shared">共用模型</option>
-              <option value="">基础评估</option>
+              <option v-if="p.algorithm !== 'direct'" value="">基础评估</option>
             </ModelSelect>
-            <label class="budget"><input type="number" min="1" :max="p.algorithm === 'ab' ? 32 : 1000000"
+            <small v-if="p.algorithm === 'direct'">1 次预测 · 无搜索</small>
+            <label v-else class="budget"><input type="number" min="1" :max="p.algorithm === 'ab' ? 32 : 1000000"
               :aria-label="label(p.algorithm) + '预算'" v-model.number="p.budget" :disabled="!p.on" required />{{ unit(p.algorithm) }}</label>
             <select v-if="p.algorithm === 'athenan_plus' && p.on" v-model="dual" class="dual" aria-label="增强版调度">
               <option v-for="(text, k) in dualModes" :key="k" :value="k">{{ text }}</option>
             </select>
           </div>
         </div>
-        <small>一次扩展评估全部合法后续，通常需要多次网络估值。跨算法请对照实际耗时。</small>
+        <details v-if="enabled.some(p => p.algorithm === 'rcas')">
+            <summary>RCAS 参数 · {{ rcas.rcas_depth }} 层筛查</summary>
+            <label v-for="f in rcasFields" :key="f.key" :title="helpText[f.key]">{{ f.name }}
+              <input type="number" v-model.number="rcas[f.key]" :min="f.min" :max="f.max" :step="f.key === 'rcas_guidance' ? 'any' : 1" required />
+            </label>
+            <small>分差使用引擎评分。预测引导仅对 RCAS 模型生效，设为 0 可对照。</small>
+          </details>
+        <small>各路线每次扩展的开销不同。RCAS 仅在需要时深搜，跨算法请对照实际耗时。</small>
       </fieldset>
       <div class="head">
         <small>{{ enabled.length }} 条路线 · 同一批局面 · 不更新模型</small>
         <button type="button" v-if="active" id="validation-stop" :disabled="busy || currentJob?.state === 'stopping'"
           @click="busy = true; sync('stop')"><Square />停止验证</button>
-        <button v-else class="primary" id="validation-start" :disabled="busy || !!removal || !enabled.length || !current"><Play />开始验证</button>
+        <button v-else class="primary" id="validation-start" :disabled="busy || !!removal || needsPolicy || !enabled.length || !current"><Play />开始验证</button>
       </div>
     </form>
     <p v-else>暂无数据集。请先导入棋谱或生成教师评分。</p>
@@ -237,7 +252,9 @@ function start() {
           <thead><tr><th>算法与预算</th><th>着法吻合 ↑</th><th>结果误差 ↓</th><th>教师误差 ↓</th><th>毫秒 / 步</th><th>估值 / 步</th></tr></thead>
           <tbody>
             <tr v-for="(r,i) in report.results" :key="i">
-              <th>{{ label(r.algorithm) }}<small>{{ r.budget }} {{ unit(r.algorithm) }}</small></th>
+              <th>{{ label(r.algorithm) }}<small>{{ r.budget }} {{ unit(r.algorithm) }}</small>
+                <small v-if="r.rcas">深搜 {{ r.rcas.deep }} / {{ r.positions }}</small>
+              </th>
               <td>{{ r.agreement == null ? '—' : fmt(r.agreement * 100, 1) + '%' }}<small>{{ r.hits }} / {{ r.moves }}</small></td>
               <td>{{ fmt(r.result_rmse) }}</td><td>{{ fmt(r.teacher_mae) }}</td>
               <td>{{ fmt(r.mean_ms, 1) }}</td><td>{{ fmt(r.mean_requests, 1) }}</td>
@@ -249,7 +266,9 @@ function start() {
       <details>
         <summary>指标与实际模型</summary>
         <p>着法吻合率衡量首选着与棋谱的一致程度，不能直接换算成胜率。结果误差是根估值与胜和负结果的均方根误差，教师误差是与归一化教师分的平均绝对误差。缺少标签时显示横线。估值次数只统计策略价值网络。</p>
-        <p v-for="(r,i) in report.results" :key="i">{{ label(r.algorithm) }} · {{ r.name }} · {{ r.model_id || '—' }} {{ r.dual_mode ? dualModes[r.dual_mode] : '' }} · 未完成 {{ r.incomplete }}</p>
+        <p v-for="(r,i) in report.results" :key="i">{{ label(r.algorithm) }} · {{ r.name }} · {{ r.model_id || '—' }} {{ r.dual_mode ? dualModes[r.dual_mode] : '' }} · 未完成 {{ r.incomplete }}
+          <template v-if="r.rcas"> · 筛查 {{ r.rcas_depth }} 层，最多 {{ r.rcas_nodes }} 节点 · 触发 {{ r.rcas_gap }} 分 · 换招 {{ r.rcas_margin }} 分 · 引导 {{ r.rcas_guidance ?? 0 }} · 改选 {{ r.rcas.changed }} 次 · 筛查未完成 {{ r.rcas.incomplete }} 次</template>
+        </p>
       </details>
     </section>
   </div>

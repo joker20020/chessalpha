@@ -81,7 +81,9 @@ struct LeafEvaluator {
             v=result.result.value;
             draw=result.result.draw;
             remaining=result.result.moves_left;
+            if (cfg.candidate) cfg.candidate->observe(p.past(),result.result);
             if (predictions) {
+                if (result.result.ranked) (*predictions)["rgsc"]={result.result.regret,result.result.rank};
                 if (draw>=0) (*predictions)["wdl"]=result.result.wdl();
                 if (remaining>=0) (*predictions)["moves_left"]=remaining;
             }
@@ -112,7 +114,9 @@ inline bool valid_sample(const Json& report) {
         count+=e.at("n").get<uint64_t>();
     }
     auto strategy=report.at("plan").at("fusion").at("tree").at("strategy");
-    if (strategy=="athenan" || strategy=="athenan_plus")
+    if (strategy=="rcas" && !report.at("rcas").at("deep").get<bool>())
+        return count==report.at("visits").size() && report.at("simulations")==1;
+    if (strategy=="athenan" || strategy=="athenan_plus" || strategy=="rcas")
         return count>0 && report.at("simulations").get<int>()==
             report.at("ubfm_expansions").get<int>()+report.at("descent_expansions").get<int>();
     return report.at("simulations")==count;
@@ -272,6 +276,40 @@ class SearchCoordinator {
         }
         output["halving"]=g.rounds;
     }
+    // A terminal reply is a proof of loss. Keep the original visit counts,
+    // champion and PV statistics, and only replace the final move after the
+    // alternative has passed a complete rules check within the deadline.
+    size_t checked_choice(const std::vector<size_t>& order) {
+        const std::string opponent=position.state().black?"1-0":"0-1";
+        Json rejected=Json::array();
+        for (size_t i:order) {
+            if (tree.stopped()) break;
+            auto p=position.fork();
+            auto move=tree.root.edges[i].move;
+            p.make(move);
+            auto replies=p.legal();
+            auto end=p.adjudicate(replies);
+            bool lost=end.over() && end.score==opponent;
+            std::string witness;
+            if (!end.over()) for (auto reply:replies) {
+                if (tree.stopped()) return order.front();
+                p.make(reply);
+                auto result=p.adjudicate(p.legal());
+                p.unmake();
+                if (result.over() && result.score==opponent) {
+                    witness=P::text(reply);
+                    lost=true;
+                    break;
+                }
+            }
+            if (!lost) {
+                output["immediate_losses"]=std::move(rejected);
+                return i;
+            }
+            rejected.push_back({{"move",P::text(move)},{"reply",witness}});
+        }
+        return order.front();
+    }
     void decide() {
         auto& edges=tree.root.edges;
         std::vector<size_t> order;
@@ -306,6 +344,7 @@ class SearchCoordinator {
             if (edges[winner].n) choice=winner;
         }
         output["champion"]=P::text(edges[choice].move);
+        if (cfg.avoid_immediate_loss) choice=checked_choice(order);
         if (cfg.self && cfg.algorithm=="puct") choice=RootDecision::sample(edges,position.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.,rng,choice);
         auto& edge=edges[choice];
         double q=edge.w/edge.n;
@@ -313,7 +352,8 @@ class SearchCoordinator {
         output["pv"]=line(edge);
         output["value"]=q;
         output["score"]=int(std::round((P::W==9?600:400)*std::atanh(std::clamp(q,-.999999,.999999))));
-        output["d_reason"]=cfg.self?"sampled":"disabled";
+        output["d_reason"]=cfg.self?"sampled":cfg.avoid_immediate_loss && choice!=order.front()
+                           ?"immediate_loss":"disabled";
         if (cfg.verify) review(order);
     }
 public:
@@ -334,8 +374,8 @@ public:
             output["stop_reason"]=end.reason;
             output["score"]=terminal_score(end,position.state().black,0);
         } else if (cfg.minimax()) {
-            Athenan<P>(position,tree).run(output,dispatch);
-            if (!state.completed && !cfg.self && !state.aborted) {
+            Athenan<P>(position,tree).run(output,dispatch,budget);
+            if (!state.completed && !cfg.self && !state.aborted && output["bestmove"]=="") {
                 output["bestmove"]=P::text(moves.front());
                 output["pv"]=Json::array({P::text(moves.front())});
             }

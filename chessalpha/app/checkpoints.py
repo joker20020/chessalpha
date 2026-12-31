@@ -34,6 +34,8 @@ def catalog(home):
         route = cfg.get("algorithm", "puct") if cfg["kind"] == "rounds" else None
         task = tags.get("job." + job.name, {}).get("name")
         family = library.ROUTE_NAMES.get(route) or ("NNUE" if kind == "nnue" else "策略与价值")
+        if cfg.get("rgsc") or cfg.get("rgsc_replay"):
+            route, family = "gumbel", "Gumbel + RGSC"
         group = " · ".join(filter(None, ("检查点", task, family, "#" + job.name[:8])))
         for folder in job.iterdir():
             if not re.fullmatch(r"[1-9][0-9]{0,3}", folder.name) or not retention.plain(folder, directory=True):

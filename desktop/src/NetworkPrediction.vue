@@ -4,7 +4,7 @@ defineProps<{ prediction: Prediction; label: string }>()
 </script>
 
 <template>
-  <div v-if="prediction.wdl || prediction.moves_left != null" class="network-prediction">
+  <div v-if="prediction.wdl || prediction.action_wdl || prediction.rgsc || prediction.moves_left != null" class="network-prediction">
     <div class="line">
       <strong>{{ label }}</strong>
       <span v-if="prediction.moves_left != null" title="含当前着法，双方每走一次计一步。预测值会随局面变化。">
@@ -19,6 +19,15 @@ defineProps<{ prediction: Prediction; label: string }>()
         <span v-for="(p, i) in prediction.wdl" :key="i">{{ ['胜','和','负'][i] }} {{ (100 * p).toFixed(1) }}%</span>
       </div>
     </template>
+    <div v-if="prediction.action_wdl" class="line">
+      <strong>所选着法</strong>
+      <span v-for="(p, i) in prediction.action_wdl" :key="i">{{ ['胜','和','负'][i] }} {{ (100 * p).toFixed(1) }}%</span>
+    </div>
+    <div v-if="prediction.rgsc" class="line" title="遗憾值预测后续选招估值与终局结果的均方误差，范围为 0 到 4。排序分越高，越优先作为自博弈重开候选。">
+      <strong>RGSC</strong>
+      <span>遗憾值 {{ prediction.rgsc[0].toFixed(3) }}</span>
+      <span>排序分 {{ prediction.rgsc[1].toFixed(3) }}</span>
+    </div>
     <details v-if="prediction.searched" class="searched">
       <summary>查看搜索后的估计</summary>
       <div v-if="prediction.searched.wdl" class="line">

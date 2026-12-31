@@ -2,7 +2,7 @@
 import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, onUnmounted, ref } from "vue"
 import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
-import { routes, minimax, dualModes, singleTree, helpText, type Route } from "./routes"
+import { rcasDefaults, rcasFields, routes, minimax, dualModes, singleTree, helpText, type Route } from "./routes"
 import Board from "./Board.vue"
 import NetworkPrediction from "./NetworkPrediction.vue"
 import { type NetworkShape, type MatchTarget, type Prediction, type Snapshot, type Variant } from "./model"
@@ -14,7 +14,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ preview: [record: object] }>()
 const modes = {
-  ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 四条路线",
+  direct: "策略直出 · 无搜索",
+  ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 五条路线",
   fast_mcts: "快速 MCTS · 基线", random: "随机走子 · 基线",
 }
 const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
@@ -27,8 +28,8 @@ const reasons: Record<string, string> = {
   checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
   perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
 }
-type Model = { algorithm?: Route; architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
-type Player = {
+type Model = { algorithm?: Route; training_method?: string; architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
+type Player = typeof rcasDefaults & {
   mode: keyof typeof modes
   seed: number | ""
   algorithm: Route
@@ -73,7 +74,7 @@ const letter = (index: number) => index === 0 ? "A" : "B"
 const colour = (v: Variant) => v === "chess" ? "白" : "红"
 const defaults = (mode: Player["mode"]): Player => ({
   mode, seed: "", policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
-  moves_left_bonus: .03, draw_bias: 0, algorithm: "puct", dual_mode: "parallel",
+  ...rcasDefaults, moves_left_bonus: .03, draw_bias: 0, algorithm: "puct", dual_mode: "parallel",
   gumbel_candidates: 16, gumbel_scale: 1, descent_ratio: .35, policy_bonus: .35, proof_bonus: .03, uncertainty: .15,
 })
 const form = ref<Series["config"]>({
@@ -95,26 +96,29 @@ const review = ref<number>()
 const active = computed(() => ["preparing", "running", "paused", "stopping"].includes(series.value?.state ?? ""))
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
-const usesSharedLimits = (p: Player) => p.mode !== "random"
-const usesPolicy = (p: Player) => p.mode === "hybrid" || p.mode === "puct"
+const usesSharedLimits = (p: Player) => p.mode !== "random" && p.mode !== "direct"
+const usesPolicy = (p: Player) => p.mode === "hybrid" || p.mode === "puct" || p.mode === "direct"
 const usesModels = (p: Player) => p.mode === "ab" || usesPolicy(p)
-const usesNNUE = (p: Player) => usesModels(p) && (p.mode !== "puct" || !p.policy)
+const usesNNUE = (p: Player) => p.mode === "ab" || p.mode === "hybrid" || (p.mode === "puct" && !p.policy)
 const route = (p: Player) => p.mode === "puct" ? p.algorithm : "puct"
 function supports(p: Player, output: string) {
-  if (route(p) !== "puct") return false
+  if (p.mode === "direct" || route(p) !== "puct") return false
   const names = models.value.find(m => m.key === p.policy)?.outputs
   return usesPolicy(p) && !!p.policy && (!names || names.includes(output))
 }
 const selected = computed(() => form.value.players.flatMap(p =>
   [usesNNUE(p) && p.nnue, usesPolicy(p) && p.policy].filter((k): k is string => !!k)))
 const missing = computed(() => selected.value.some(k => !models.value.some(m => m.key === k)))
+const needsPolicy = computed(() => form.value.players.some(p => p.mode === "direct" && !p.policy))
 const converting = computed(() => selected.value.some(k => k.startsWith("pt:")))
 const loading = ref(false)
 const target = ref(props.target)
 const identical = computed(() => {
   if (form.value.players.some(p => p.mode === "random")) return false
-  const compare = (p: Player, index: number) => p.mode === "fast_mcts" ? [p.mode, fastBudget(index)] : [
+  const compare = (p: Player, index: number) => p.mode === "direct" ? [p.mode, p.policy]
+    : p.mode === "fast_mcts" ? [p.mode, fastBudget(index)] : [
     p.mode, route(p),
+    route(p) === "rcas" && rcasFields.map(f => p[f.key]),
     route(p) === "gumbel" && [p.gumbel_candidates, p.gumbel_scale],
     route(p) === "athenan_plus" && [p.dual_mode, !singleTree(p.dual_mode) && p.descent_ratio, p.policy_bonus, p.proof_bonus, p.uncertainty],
     usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
@@ -124,6 +128,7 @@ const identical = computed(() => {
   return JSON.stringify(compare(form.value.players[0], 0)) === JSON.stringify(compare(form.value.players[1], 1))
 })
 function describe(p: Player) {
+  if (p.mode === "direct") return p.names?.policy
   if (p.mode === "random") return "等概率抽取合法着法 · 种子 " + p.seed
   if (p.mode === "fast_mcts") return "基础评估 · " + (p.simulations ? p.simulations + " 次模拟上限" : "不限模拟次数")
   return [
@@ -132,6 +137,7 @@ function describe(p: Player) {
     p.mode !== "ab" && (p.policy ? p.names!.policy : "无权重引导"),
     p.mode !== "puct" && "深度 " + p.depth,
     p.mode !== "ab" && p.simulations + (minimax(route(p)) ? " 次扩展" : " 次模拟"),
+    route(p) === "rcas" && "筛查 " + p.rcas_depth + " 层 · 触发 " + p.rcas_gap + " 分 · 引导 " + p.rcas_guidance,
     route(p) === "athenan_plus" && dualModes[p.dual_mode],
     supports(p, "moves_left") && "步数偏好 " + p.moves_left_bonus,
     supports(p, "draw") && "和棋偏好 " + p.draw_bias,
@@ -178,6 +184,7 @@ async function refreshModels(changeVariant = false) {
         return
       }
       const a = defaults(model.kind === "policy" ? "puct" : "ab")
+      if (model.training_method === "trajectory") a.moves_left_bonus = 0
       if (model.algorithm && routes[model.algorithm]) {
         a.algorithm = model.algorithm
         a.simulations = routes[a.algorithm].budget
@@ -222,10 +229,11 @@ async function action(name: string, params: object = {}) {
   }
 }
 function start() {
-  if (busy.value || loading.value || target.value || missing.value) return
+  if (busy.value || loading.value || target.value || missing.value || needsPolicy.value) return
   const start = position.value === "standard" ? "startpos"
     : position.value === "current" ? props.game.fen : fen.value.trim()
   const players = form.value.players.map((p, i) => {
+    if (p.mode === "direct") return { mode: p.mode, policy: p.policy }
     if (p.mode === "random") return { mode: p.mode, seed: p.seed === "" ? undefined : p.seed }
     if (p.mode === "fast_mcts") return { mode: p.mode, simulations: fastBudget(i) || undefined }
     return { ...p, nnue: usesNNUE(p) ? p.nnue : null, policy: usesPolicy(p) ? p.policy : null }
@@ -274,7 +282,7 @@ onUnmounted(() => {
     </div>
     <textarea v-if="position === 'custom'" id="match-fen" aria-label="起始 FEN"
       v-model="fen" required rows="2" spellcheck="false" />
-    <small v-if="form.players.some(p => !usesModels(p))">每步限时和线程数适用于所有搜索方式，随机走子除外。建议多局换边，并关注截断局数。</small>
+    <small v-if="form.players.some(p => !usesSharedLimits(p) || !usesModels(p))">搜索限时和线程数不影响策略直出或随机走子。建议多局换边，并关注截断局数。</small>
     <small v-else>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
     <div class="contestants">
       <section v-for="(player, i) in form.players" :key="i">
@@ -282,7 +290,7 @@ onUnmounted(() => {
           <h3><b class="badge" :class="{ bronze: i }">{{ letter(i) }}</b>AI {{ letter(i) }}</h3>
           <small>首局执{{ i ? "黑" : colour(form.variant) }}</small>
         </div>
-        <label>搜索方式
+        <label>走子方式
           <select :id="'match-mode-' + i" v-model="player.mode">
             <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
           </select>
@@ -311,6 +319,13 @@ onUnmounted(() => {
             </select>
           </label>
           <small>{{ routes[player.algorithm].hint }}</small>
+          <details v-if="player.algorithm === 'rcas'">
+            <summary>反驳搜索 · {{ player.rcas_depth }} 层筛查</summary>
+            <label v-for="f in rcasFields" :key="f.key" :title="helpText[f.key]">{{ f.name }}
+              <input type="number" v-model.number="player[f.key]" :min="f.min" :max="f.max" :step="f.key === 'rcas_guidance' ? 'any' : 1" required />
+            </label>
+            <small>分差使用引擎评分。预测引导仅对 RCAS 模型生效，设为 0 可对照。</small>
+          </details>
           <details v-if="player.algorithm === 'athenan_plus'">
             <summary>增强参数 · {{ dualModes[player.dual_mode] }}</summary>
             <label>双树调度<select v-model="player.dual_mode">
@@ -339,10 +354,11 @@ onUnmounted(() => {
         </label>
         <label v-if="usesPolicy(player)">策略与价值
           <ModelSelect :models="models.filter(m => m.kind === 'policy')" :id="'match-policy-' + i" v-model="player.policy">
-            <option :value="null">无权重引导</option>
+            <option :value="null">{{ player.mode === "direct" ? "请选择策略模型" : "无权重引导" }}</option>
           </ModelSelect>
         </label>
-        <small v-if="player.mode === 'puct' && player.policy">独立搜索直接使用策略网络的价值输出。</small>
+        <small v-if="player.mode === 'direct'">每步只用一次网络预测，选择概率最高的合法着法。可用于测试单轨迹成对策略改进训练出的网络。</small>
+        <small v-if="player.mode === 'puct' && player.algorithm !== 'rcas' && player.policy">独立搜索直接使用策略网络的价值输出。切换「策略直出」可单独测试网络。</small>
         <details v-if="supports(player, 'moves_left') || supports(player, 'draw')">
           <summary>ONNX 搜索偏好</summary>
           <label v-if="supports(player, 'moves_left')">剩余步数偏好 · 0 关闭
@@ -353,7 +369,7 @@ onUnmounted(() => {
           </label>
           <small>只在模型有对应输出时生效。步数偏好越大，优势时越追求快赢，劣势时越倾向延长抵抗。</small>
         </details>
-        <div class="row" v-if="usesModels(player)">
+        <div class="row" v-if="usesModels(player) && usesSharedLimits(player)">
           <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
             <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
           </label>
@@ -371,6 +387,7 @@ onUnmounted(() => {
       <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
     </div>
     <button v-if="target && !loading" type="button" @click="chooseOther">改为手动配置双方</button>
+    <p v-else-if="needsPolicy" class="warning">策略直出需要选择策略模型。可在「训练与模型」中训练或导入。</p>
     <p v-else-if="missing" class="warning">所选模型或检查点已更新，请重新选择。</p>
     <p v-else-if="converting">开始时锁定检查点，在 CPU 上临时转换。训练继续运行，测试不会新增模型版本。</p>
     <p v-else-if="identical" class="warning">两方配置相同。选择不同模型、搜索方式或深度可比较效果。</p>
@@ -379,7 +396,7 @@ onUnmounted(() => {
       <button id="match-refresh" type="button" :disabled="busy || loading" @click="refreshModels()"><RefreshCw />刷新模型</button>
       <button v-if="series" type="button" @click="editing = false">返回比分</button>
       <small v-else>测试不会更改主棋盘或已选用的模型。</small>
-      <button id="match-start" class="primary" :disabled="busy || loading || !!target || missing" type="submit"><Swords />开始对局</button>
+      <button id="match-start" class="primary" :disabled="busy || loading || !!target || missing || needsPolicy" type="submit"><Swords />开始对局</button>
     </div>
   </form>
 
@@ -423,6 +440,7 @@ onUnmounted(() => {
             {{ letter(i) }} 平均用时 {{ stat.moves ? (stat.elapsed_ms / stat.moves).toFixed(series.config.players[i].mode === 'fast_mcts' ? 2 : 1) + " ms" : "—" }}
             <small v-if="stat.moves && stat.simulations"><br />每步 {{ (stat.simulations / stat.moves).toFixed(1) }}
               {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次网络估值</small>
+            <small v-else-if="stat.moves && series.config.players[i].mode === 'direct'"><br />{{ stat.requests }} 次网络预测 · 无搜索</small>
           </span>
         </div>
         <NetworkPrediction v-for="(stat, i) in series.stats" :key="i" :prediction="stat"

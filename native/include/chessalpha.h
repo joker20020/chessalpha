@@ -78,6 +78,11 @@ CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
 CA_API int32_t CA_CALL ca_game_evaluate(const ca_game*, char*, uint64_t, uint64_t*);
 /* Policy planes, legal actions and optional diagnostic model output. */
 CA_API int32_t CA_CALL ca_game_policy(const ca_game*, char*, uint64_t, uint64_t*);
+/* Optional ABI 7 extension. Write one [C,H,W] float32 observation and return
+ * the legal move-to-action map as JSON. With check_wins, also list moves
+ * winning by immediate adjudication. No inference, no pointer retained. */
+CA_API int32_t CA_CALL ca_game_encode(const ca_game*, ca_tensor*, uint32_t check_wins,
+                                     char*, uint64_t, uint64_t*);
 /* Count legal continuations (depth 0..6), ignoring draw adjudication.
  * When divide == 1, include a count per root move. Same buffer rules as snapshot.
  */
@@ -92,6 +97,8 @@ CA_API int32_t CA_CALL ca_job_destroy(ca_job*);
 CA_API int32_t CA_CALL ca_dataset_open(ca_runtime *runtime, const char *config_json,
                                       ca_dataset **out);
 /* Validate all buffer shapes, byte capacities, types and counts before writing.
+ * Optional buffer 6: float [N,3] (root Q, draw, plies) or [N,4] with
+ * RGSC regret in column 4 (-1 if no completed search trajectory).
  * CA_END means no samples remain. A final partial batch returns CA_OK.
  */
 CA_API int32_t CA_CALL ca_dataset_next(ca_dataset *dataset, ca_tensor *buffers,

@@ -116,7 +116,7 @@ onMounted(async () => {
         <optgroup v-if="builtins.length" :label="builtins[0].device === 'cpu' ? 'Px0 · CPU' : 'Px0 · 全卡采样 · 单卡训练'">
           <option v-for="p in builtins.filter(item => item.id.startsWith('px0-'))" :key="p.id" :value="p.id">{{ p.name }}</option>
         </optgroup>
-        <optgroup v-if="builtins.length" label="其他路线 · 从零训练">
+        <optgroup v-if="builtins.length" label="其他搜索路线">
           <option v-for="p in builtins.filter(item => !item.id.startsWith('px0-'))" :key="p.id" :value="p.id">{{ p.name }}</option>
         </optgroup>
         <optgroup v-if="items.length" label="我的预设">

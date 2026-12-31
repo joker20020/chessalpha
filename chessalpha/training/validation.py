@@ -8,7 +8,7 @@ import time
 import zlib
 from dataclasses import dataclass
 
-from . import corpus, data, registry, settings
+from . import arena, corpus, data, registry, settings
 
 
 @dataclass
@@ -80,6 +80,11 @@ def sample(folder, variant, scope, limit, seed, stop):
 
 def search(game, player, config, stop):
     route = player["algorithm"]
+    if route == "direct":
+        report = arena.direct_policy(game)
+        if stop():
+            raise InterruptedError
+        return dict(report, wall_ms=report["elapsed_ms"])
     args = dict(threads=config["threads"], time_ms=config["time_ms"])
     if route == "ab":
         args.update(mode="ab", depth=player["budget"], nnue_int8=False)
@@ -87,6 +92,8 @@ def search(game, player, config, stop):
         args.update(mode="puct", profile="eval", bootstrap=not player["model"],
                     simulations=player["budget"], seed=config["seed"],
                     fusion={"tree": settings.tree_options(player)})
+        if route == "puct" and player["model"]:
+            args["ab_nodes"] = 0
     start = time.perf_counter()
     with game.search(**args) as job:
         while not job.wait(50):
@@ -114,9 +121,15 @@ class Metrics:
         self.ms = self.errors = self.teacher_errors = self.requests = 0
         self.model_id = None
         self.incomplete = 0
+        self.rcas = dict(deep=0, changed=0, incomplete=0) if player["algorithm"] == "rcas" else None
 
     def add(self, position, report, black):
         self.positions += 1
+        if self.rcas is not None:
+            detail = report["rcas"]
+            self.rcas["deep"] += detail["deep"]
+            self.rcas["changed"] += detail.get("changed", False)
+            self.rcas["incomplete"] += not detail["complete"]
         self.model_id = report.get("policy_id", report["model_id"])
         self.ms += report["wall_ms"]
         self.requests += report.get("requests", 0)
@@ -137,7 +150,7 @@ class Metrics:
 
     def summary(self):
         n = self.positions
-        return dict(**self.player, positions=n, model_id=self.model_id, incomplete=self.incomplete,
+        return dict(**self.player, **({"rcas": self.rcas} if self.rcas else {}), positions=n, model_id=self.model_id, incomplete=self.incomplete,
                     moves=self.moves, hits=self.hits, known=self.known, labeled=self.labeled,
                     agreement=self.hits / self.moves if self.moves else None,
                     result_rmse=math.sqrt(self.errors / self.known) if self.known else None,

@@ -19,6 +19,7 @@ TITLES = {
     "policy": "策略与价值",
     "generate": "生成棋谱",
     "rounds": "自博弈训练",
+    "trajectory": "单轨迹成对策略改进",
     "import": "导入棋谱",
     "nnue_play": "NNUE 自博弈",
     "label": "生成教师评分",
@@ -29,7 +30,7 @@ def labels(home):
     return read(home / "library.json", {})
 
 
-ROUTE_NAMES = {"puct": "PUCT", "gumbel": "Gumbel", "athenan": "Athénan", "athenan_plus": "Athénan+"}
+ROUTE_NAMES = {"puct": "PUCT", "gumbel": "Gumbel", "athenan": "Athénan", "athenan_plus": "Athénan+", "rcas": "RCAS"}
 
 
 def network_title(kind, shape):
@@ -83,6 +84,10 @@ def model_catalog(home, meta, *, include_trash=False):
                 if isinstance(cfg, dict) and cfg.get("kind") == "rounds":
                     m["algorithm"] = cfg.get("algorithm", "puct")
             route = ROUTE_NAMES.get(m.get("algorithm"))
+            if m.get("training_method") == "rgsc":
+                route = "Gumbel + RGSC"
+            if m.get("training_method") == "trajectory":
+                route = "单轨迹成对策略改进"
             task = meta.get("job." + uid, {}).get("name")
             family = "NNUE" if m["kind"] == "nnue" else route or "策略与价值"
             group = " · ".join(filter(None, (task, family, short)))
@@ -250,11 +255,10 @@ def detail(home, category, key):
         return {"bytes": total, "data": data}
     config = read(folder / "config.json")
     # Only return public controls, never the source file path or worker environment.
-    options = {
-        k: config[k]
-        for k in (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key", "selfplay_eval")
-        if k in config
-    }
+    controls = (*settings.FIELDS, "device", "starts", "candidate", "dataset", "replay", "teacher_key", "selfplay_eval")
+    if config["kind"] == "trajectory":
+        controls = (*settings.TRAJECTORY_FIELDS, "device", "candidate")
+    options = {k: config[k] for k in controls if k in config}
     data.pop("error", None)
     return {
         "bytes": total,

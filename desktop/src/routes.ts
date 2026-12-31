@@ -7,15 +7,26 @@ export const routes = {
     hint: "训练时沿主线深入，评测时每次从根重选。只训练价值，已证胜负优先。" },
   athenan_plus: { name: "Athénan+", short: "Athénan+", budget: 24,
     hint: "用策略和估值变化引导搜索。双树时 UBFM 选招，Descent 补充内部样本与胜负证明。" },
+  rcas: { name: "RCAS · 反驳搜索", short: "RCAS", budget: 24,
+    hint: "网络先提议，浅搜检查对手反击。分差达到阈值时再用 Athénan+ 深搜，已证胜负优先。" },
 }
+export const rcasDefaults = { rcas_depth: 2, rcas_nodes: 50000, rcas_gap: 100, rcas_margin: 60, rcas_guidance: 1 }
+export const rcasFields = [
+  { key: "rcas_depth", name: "筛查深度", min: 2, max: 5 },
+  { key: "rcas_nodes", name: "筛查节点上限", min: 1, max: 10000000 },
+  { key: "rcas_gap", name: "深搜触发分差", min: 0, max: 1000 },
+  { key: "rcas_guidance", name: "预测引导强度", min: 0, max: 1 },
+  { key: "rcas_margin", name: "换招最小优势", min: 0, max: 1000 },
+] as const
 export type Route = keyof typeof routes
 export const dualModes: Record<string, string> = {
   parallel: "并行双树", serial: "串行双树", adaptive: "按需双树", ubfm: "仅 UBFM", descent: "仅 Descent",
 }
-export const minimax = (route: Route) => route === "athenan" || route === "athenan_plus"
+export const minimax = (route: Route) => route === "athenan" || route === "athenan_plus" || route === "rcas"
 export const singleTree = (mode: unknown) => mode === "ubfm" || mode === "descent"
 export function relevant(route: Route, group: string, key: string, mode: unknown) {
-  if (group === "Gumbel 搜索") return route === "gumbel"
+  if (group === "反驳搜索") return route === "rcas"
+  if (group === "Gumbel 搜索" || group === "RGSC 遗憾引导") return route === "gumbel"
   if (group === "增强搜索") return route === "athenan_plus" && !(key === "descent_ratio" && singleTree(mode))
   if (group === "MCTS 搜索" && route !== "puct")
     return key === "tree_mb" || (key === "temperature_plies" || key === "temperature")
@@ -23,6 +34,19 @@ export function relevant(route: Route, group: string, key: string, mode: unknown
 }
 
 export const helpText: Record<string, string> = {
+  rgsc_probability: "每局开始时尝试从遗憾池重开。池为空或优先级全为 0 时使用原始开局。",
+  rgsc_capacity: "所有并发对局共享的重开局面数上限。池满后保留遗憾值更高的局面。",
+  rgsc_temperature: "越低越偏向高遗憾局面。设为 1 时按遗憾值成比例采样。",
+  rgsc_alpha: "重开续局结束后，用新测得的遗憾值更新原优先级。1 表示完全采用新结果。",
+  rcas_guidance: "0 关闭预测引导。训练过的 RCAS 模型可按风险和单位估值收益调整触发分差，并优先检查预测应答。",
+  rcas_aux_weight: "控制应答、风险、收益和候选排序损失占比。棋谱预训练只增加应答损失。0 关闭辅助损失。",
+  rcas_heads: "增加风险、收益与条件应答预测。旧权重可保留原有主干并新增预测头。",
+  rcas_depth: "从根局面算起，浅搜全部合法着法。2 层能看到对方一次应答。",
+  rcas_nodes: "所有候选共享的浅搜节点预算。未查完就丢弃这次分差，转入深搜。",
+  rcas_gap: "浅搜最佳比网络首选高出多少引擎分才深搜。0 表示常规局面都深搜。",
+  rcas_margin: "深搜推荐着法的浅搜得分至少领先原提议多少才换招。已证结果优先。",
+  rcas_target: "按上一轮深搜比例微调下一轮触发分差，含抽检。0 固定分差，目标值不限制单步用时。",
+  rcas_audit: "自博弈时额外深搜一部分低风险局面，检查漏掉的反击。0 关闭，实战和验证始终关闭。",
   nnue_width: "每一方的稀疏特征先汇总成多宽的向量，增宽会增加模型大小。",
   nnue_hidden: "连接双方特征的第一层宽度，增大会增加每次估值开销。",
   nnue_hidden2: "第二层用于组合更复杂的特征，0 保留单隐藏层。",

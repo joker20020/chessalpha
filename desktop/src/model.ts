@@ -27,6 +27,8 @@ type PredictionValues = {
   moves_left?: number | null
 }
 export type Prediction = PredictionValues & {
+  rgsc?: [number, number] | null
+  action_wdl?: [number, number, number] | null
   nnue_backend?: string | null
   searched?: PredictionValues | null
 }

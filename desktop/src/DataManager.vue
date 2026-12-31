@@ -155,6 +155,7 @@ const kinds: Record<string, string> = {
   nnue: "局面评估",
   policy: "策略与价值",
   rounds: "自博弈训练",
+  trajectory: "单轨迹成对策略改进",
   generate: "生成棋谱",
   nnue_play: "NNUE 自博弈",
   label: "生成教师评分",
@@ -700,7 +701,7 @@ onMounted(() => run(async () => {
               <th>损失 / 验证</th>
               <th>胜和负</th>
               <th>检查点</th>
-              <th v-if="item.kind === 'rounds'">候选模型</th>
+              <th v-if="item.kind === 'rounds' || item.kind === 'trajectory'">候选模型</th>
               <th></th>
             </tr>
           </thead>
@@ -721,7 +722,7 @@ onMounted(() => run(async () => {
                 <button v-if="r.checkpoints && !item.trash && !modelOnly" class="test-round-checkpoint"
                   @click="emit('test', {variant, job: item.key, round: r.round})">测试</button>
               </td>
-              <td v-if="item.kind === 'rounds'">
+              <td v-if="item.kind === 'rounds' || item.kind === 'trajectory'">
                 <button v-if="r.candidate && !r.model_pruned && !item.trash" class="test-candidate"
                   @click="emit('test', {variant, key: r.candidate})">对局测试</button>
                 <template v-else>{{ r.model_pruned ? "已清理" : r.candidate ? "已生成" : "—" }}</template>

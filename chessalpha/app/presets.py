@@ -7,9 +7,7 @@ from ..training import registry, settings
 
 # The one-click architecture and all three stages share one network signature.
 PX0 = dict(
-    fresh_policy=True, model_channels=128, model_blocks=10, se_ratio=8,
-    compact_policy=True, policy_channels=32, value_channels=8, value_hidden=128,
-    wdl=True, moves_left=True, q_ratio=0.25, moves_weight=0.1, mirror=True,
+    fresh_policy=True, **settings.PX0_NETWORK, q_ratio=0.25, moves_weight=0.1, mirror=True,
     ema_decay=0.99, final_lr_ratio=0.1, cpuct_factor=1.5, cpuct_base=19652, fpu_reduction=0.2,
 )
 
@@ -51,6 +49,7 @@ def algorithm_presets():
         ("gumbel", "Gumbel AlphaZero · 16 候选", 128, 1, .25, 0),
         ("athenan", "Athénan · Descent 训练", 16, 1, 1., 8),
         ("athenan_plus", "Athénan+ · 双树并行", 24, 2, .5, 4),
+        ("rcas", "RCAS · 战术筛查与反例回放", 24, 2, .25, 4),
     ):
         preset = px0_stages()[0]
         minimax = route != "gumbel"
@@ -67,6 +66,10 @@ def algorithm_presets():
             moves_weight=0. if route == "athenan" else .1,
             moves_left=route != "athenan", wdl=route != "athenan",
         )
+        if route == "rcas":
+            preset.update(candidate="", stage=0)
+            preset["fields"].update(fresh_policy=False, rcas_heads=True, lr=.0001, rcas_target=.25, rcas_audit=.05, rcas_gap=100,
+                                    rcas_depth=2, rcas_nodes=50000, rcas_margin=60)
         entries.append(preset)
     return entries
 

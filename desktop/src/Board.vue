@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue"
 import ChessPiece from "./ChessPiece.vue"
+import { boardCells, stones as names } from "./position"
 import type { Snapshot } from "./model"
 
 const props = defineProps<{
@@ -8,29 +9,16 @@ const props = defineProps<{
     { version?: number; in_check?: boolean }
   flipped: boolean
   locked: boolean
+  editSelection?: string
 }>()
-const emit = defineEmits<{ play: [string] }>()
+const emit = defineEmits<{ play: [string]; edit: [string]; erase: [string] }>()
+const editing = computed(() => props.editSelection !== undefined)
+const focusSquare = ref(props.game.variant === "xiangqi" ? "e0" : "e1")
 const selected = ref("")
 const animate = ref(false)
 const promotions = ref<string[]>([])
 const id = useId()
 const xq = computed(() => props.game.variant === "xiangqi")
-const names: Record<string, string> = {
-  K: "帅",
-  A: "仕",
-  B: "相",
-  N: "马",
-  C: "炮",
-  R: "车",
-  P: "兵",
-  k: "将",
-  a: "士",
-  b: "象",
-  n: "馬",
-  c: "砲",
-  r: "車",
-  p: "卒",
-}
 const glyphs: Record<string, string> = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" }
 watch(
   [() => props.game.version, () => props.flipped],
@@ -50,24 +38,15 @@ const squares = computed(() => {
   const width = xq.value ? 9 : 8,
     height = xq.value ? 10 : 8,
     unit = xq.value ? 64 : 76
-  return props.game.fen
-    .split(" ")[0]!
-    .split("/")
-    .flatMap((row, y) =>
-      [...row.replace(/[1-9]/g, (n) => " ".repeat(+n))].map((piece, x) => {
-        const a = props.flipped ? width - 1 - x : x,
-          b = props.flipped ? height - 1 - y : y
-        return {
-          name: String.fromCharCode(97 + x) + (height - y - (xq.value ? 1 : 0)),
-          x: (xq.value ? 54 : 56) + a * unit,
-          y: (xq.value ? 54 : 56) + b * unit,
-          light: (x + y) % 2 === 0,
-          white: piece === piece.toUpperCase(),
-          piece: piece.trim(),
-        }
-      }),
-    )
+  return boardCells(props.game.variant, props.game.fen).map(({ name, piece, x, y }) => ({
+    name, piece,
+    x: (xq.value ? 54 : 56) + (props.flipped ? width - 1 - x : x) * unit,
+    y: (xq.value ? 54 : 56) + (props.flipped ? height - 1 - y : y) * unit,
+    light: (x + y) % 2 === 0,
+    white: piece === piece.toUpperCase(),
+  }))
 })
+const highlighted = computed(() => props.editSelection ?? selected.value)
 const targets = computed(() =>
   !selected.value
     ? []
@@ -107,8 +86,27 @@ const marks = [
     [x, 6],
   ]),
 ]
+function arrow(event: KeyboardEvent, name: string) {
+  if (!editing.value) return
+  const width = xq.value ? 9 : 8
+  const delta: Record<string, number> = { ArrowUp: -width, ArrowDown: width, ArrowLeft: -1, ArrowRight: 1 }
+  if (!(event.key in delta)) return
+  event.preventDefault()
+  const cells = squares.value
+  const i = cells.findIndex(c => c.name === name)
+  const next = cells[i + delta[event.key] * (props.flipped ? -1 : 1)]
+  if (!next || (cells[i].x !== next.x && cells[i].y !== next.y)) return
+  const svg = (event.currentTarget as SVGGElement).ownerSVGElement
+  svg?.querySelector<SVGGElement>('[data-square="' + next.name + '"]')?.focus()
+}
+function erase(event: Event, name: string) {
+  if (!editing.value || props.locked) return
+  event.preventDefault()
+  emit("erase", name)
+}
 function click(name: string) {
   if (props.locked) return
+  if (editing.value) return emit("edit", name)
   if (targets.value.includes(name)) {
     const moves = props.game.legal_moves.filter((m) => m.startsWith(selected.value + name))
     if (moves.length > 1) promotions.value = moves
@@ -207,7 +205,7 @@ function click(name: string) {
       </g>
       <g v-for="s in pieces" :key="s.name + s.piece"
         :transform="'translate(' + s.x + ' ' + s.y + ')'" pointer-events="none">
-        <g :class="{ arrive: animate && s === trace?.to, lifted: s.name === selected }"
+        <g :class="{ arrive: animate && s === trace?.to, lifted: s.name === highlighted }"
           :style="s === trace?.to ? trace.offset : undefined">
           <circle v-if="s.piece === checkedKing" r="32" fill="#ffccce" stroke="#cd3242" stroke-width="4" />
           <g v-if="xq" :color="s.white ? '#bd3540' : '#1c373e'">
@@ -226,7 +224,11 @@ function click(name: string) {
         :data-square="s.name"
         :data-last="s === trace?.from ? 'from' : s === trace?.to ? 'to' : undefined"
         :transform="'translate(' + s.x + ' ' + s.y + ')'"
-        :class="{ pick: !locked && (movable.has(s.name) || targets.includes(s.name)) }"
+        :class="{ pick: !locked && (editing || movable.has(s.name) || targets.includes(s.name)) }"
+        :tabindex="editing ? (s.name === focusSquare ? 0 : -1) : undefined" :role="editing ? 'button' : undefined"
+        @focus="focusSquare = s.name" @keydown="arrow($event, s.name)"
+        @keydown.enter.prevent="click(s.name)" @keydown.space.prevent="click(s.name)"
+        @keydown.delete="erase($event, s.name)" @contextmenu="erase($event, s.name)"
         :aria-label="s.name + ' ' + (xq ? names[s.piece] ?? '' : s.piece) +
           (s === trace?.from ? ' 上一步起点' : s === trace?.to ? ' 上一步落点' : '')"
         @click="click(s.name)"
@@ -239,8 +241,8 @@ function click(name: string) {
         </g>
         <circle v-if="targets.includes(s.name) && !s.piece"
           r="8.5" fill="#047a58" stroke="#f6fffc" stroke-width="2.5" />
-        <circle v-if="selected === s.name || (targets.includes(s.name) && s.piece)"
-          :r="xq ? 30 : 32" fill="none" :stroke="selected === s.name ? '#008258' : '#cc3446'"
+        <circle v-if="highlighted === s.name || (targets.includes(s.name) && s.piece)"
+          :r="xq ? 30 : 32" fill="none" :stroke="highlighted === s.name ? '#008258' : '#cc3446'"
           stroke-width="4" />
       </g>
     </svg>

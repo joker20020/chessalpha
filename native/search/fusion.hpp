@@ -12,6 +12,7 @@ double normalized(int cp) { return std::tanh(cp/(P::W==9?600.:400.)); }
 
 using Json=nlohmann::json;
 inline const char* selfplay_decision(std::string_view algorithm) {
+    if (algorithm=="rcas") return "refutation_sample";
     if (algorithm=="gumbel") return "sequential_halving";
     if (algorithm=="athenan" || algorithm=="athenan_plus") return "safe_sample";
     return "visit_sample";
@@ -46,7 +47,24 @@ inline Options alpha_beta(const Json& j) {
     opt.lmr_reduction=param(j,"lmr_reduction",1,1,32);
     return opt;
 }
+// One observer for all Gumbel searches of an ordinary RGSC game. It never
+// changes a prior, backup, simulation budget or sequential-halving decision.
+struct RegretCandidate {
+    std::mutex mutex;
+    float rank=-std::numeric_limits<float>::infinity(),value=0;
+    std::vector<Move> path;
+    void observe(const std::vector<Undo>& history,const pv::Prediction& pred) {
+        if (!pred.ranked || history.empty() || history.size()>4096) return;
+        std::lock_guard lock(mutex);
+        if (pred.rank<=rank) return;
+        rank=pred.rank;
+        value=pred.regret;
+        path.clear();
+        for (auto& step:history) path.push_back(step.move);
+    }
+};
 struct Config {
+    std::shared_ptr<RegretCandidate> candidate;
     Options search;
     int temperature_plies=20;
     double disagreement=.35;
@@ -58,10 +76,13 @@ struct Config {
     double moves_left_bonus=0,draw_bias=0;
     double loss=1,cpuct=1.5,mix=.35,reserve=.25,margin=.25,temperature=1,noise=.25,alpha=.3;
     bool self=false,verify=true,tactical=true,bootstrap=false,virtual_visits=true,recycle_tree=false;
+    bool avoid_immediate_loss=false;
     std::string algorithm="puct",dual_mode="parallel";
     int candidates=16,tree_samples=4;
     double gumbel_scale=1.,policy_bonus=.35,proof_bonus=.03,descent_ratio=.35,uncertainty=.15;
-    bool minimax() const {return algorithm=="athenan" || algorithm=="athenan_plus";}
+    int rcas_depth=2,rcas_gap=100,rcas_margin=60,rcas_nodes=50000;
+    double rcas_audit=.05,rcas_guidance=1.;
+    bool minimax() const {return algorithm=="athenan" || algorithm=="athenan_plus" || algorithm=="rcas";}
     Json plan;
 
     static Config parse(const Json& j,int max,bool network) {
@@ -110,7 +131,7 @@ struct Config {
             else if (std::string_view(slot)=="tree") {
                 keys(part,"fusion.tree",{"strategy","cpuct_factor","cpuct_base","fpu_reduction","moves_left_bonus","draw_bias",
                     "gumbel_candidates","gumbel_scale","dual_mode","tree_samples","policy_bonus",
-                    "descent_ratio","uncertainty","proof_bonus"});
+                    "descent_ratio","uncertainty","proof_bonus","rcas_gap","rcas_margin","rcas_depth","rcas_nodes","rcas_audit","rcas_guidance"});
                 c.algorithm=part.value("strategy","puct");
                 if (c.algorithm!="puct") {
                     require(!c.tactical && (c.minimax() || c.algorithm=="gumbel"),"fusion.tree.strategy");
@@ -119,7 +140,17 @@ struct Config {
                     if (c.minimax()) {
                         c.tree_samples=param(part,"tree_samples",4,0,16);
                         tree["tree_samples"]=c.tree_samples;
-                        if (c.algorithm=="athenan_plus") {
+                        if (c.algorithm=="rcas") {
+                            c.rcas_depth=param(part,"rcas_depth",2,2,5);
+                            c.rcas_gap=param(part,"rcas_gap",100,0,1000);
+                            c.rcas_margin=param(part,"rcas_margin",60,0,1000);
+                            c.rcas_nodes=param(part,"rcas_nodes",50000,1,10000000);
+                            c.rcas_guidance=param(part,"rcas_guidance",1.,0.,1.);
+                            if (c.rcas_guidance!=1.) tree["rcas_guidance"]=c.rcas_guidance;
+                            c.rcas_audit=param(part,"rcas_audit",.05,0.,1.);
+                            tree.update({{"rcas_depth",c.rcas_depth},{"rcas_gap",c.rcas_gap},{"rcas_margin",c.rcas_margin},
+                                         {"rcas_nodes",c.rcas_nodes},{"rcas_audit",c.rcas_audit}});
+                        } else if (c.algorithm=="athenan_plus") {
                             c.dual_mode=part.value("dual_mode","parallel");
                             require(c.dual_mode=="parallel" || c.dual_mode=="serial" || c.dual_mode=="adaptive" ||
                                     c.dual_mode=="ubfm" || c.dual_mode=="descent","dual_mode");
@@ -166,7 +197,7 @@ struct Config {
         c.on_disagreement=leaf.value("on_disagreement",true);
         auto final=f.value("final",Json::object());
         const auto decision=c.self?selfplay_decision(c.algorithm):
-            c.minimax()?"safe":c.algorithm=="gumbel"?"sequential_halving":"visits";
+            c.algorithm=="rcas"?"refutation":c.minimax()?"safe":c.algorithm=="gumbel"?"sequential_halving":"visits";
         auto choice=final.value("strategy",profile=="play" && c.tactical?"root_verify":decision);
         c.verify=choice=="root_verify";
         require(choice==decision || (!c.self && c.verify && c.tactical),"fusion.final.strategy");
@@ -177,6 +208,9 @@ struct Config {
             c.margin=param(final,"margin",.25,0.,2.);
             c.top=param(final,"top_k",3,2,32);
             final.update({{"depth",c.depth},{"reserve",c.reserve},{"margin",c.margin},{"top_k",c.top}});
+        } else if (!c.self && !c.tactical && c.algorithm=="puct") {
+            keys(final,"fusion.final",{"strategy","avoid_immediate_loss"});
+            c.avoid_immediate_loss=final.value("avoid_immediate_loss",false);
         } else keys(final,"fusion.final",{"strategy"});
         final["strategy"]=choice;
         f["final"]=final;

@@ -8,11 +8,11 @@ import torch
 
 from ..bindings import Runtime
 from . import optimizer, settings
-from .policy import SHAPES, PolicyValue, loss
+from .policy import SHAPES, PolicyValue, loss, rcas_loss, rgsc_loss
 from .registry import digest
 
 
-def buffers(variant, n, pin=False, *, extra=False):
+def buffers(variant, n, pin=False, *, extra=False, rcas=False, rgsc=False):
     c, h, w, a = SHAPES[variant]
     specs = [
         ((n, c, h, w), torch.float32),
@@ -22,7 +22,11 @@ def buffers(variant, n, pin=False, *, extra=False):
         ((n,), torch.uint8),
     ]
     if extra:
-        specs.append(((n, 3), torch.float32))
+        specs.append(((n, 4 if rgsc else 3), torch.float32))
+    if rcas:
+        if not extra or variant != "xiangqi":
+            raise ValueError("RCAS requires Xiangqi replay targets")
+        specs.extend([((n, 6), torch.float32), ((n, a), torch.uint8)])
     return tuple(torch.empty(shape, dtype=dtype, pin_memory=pin) for shape, dtype in specs)
 
 
@@ -46,6 +50,16 @@ def mirror_positions(variant, x, mask, pi, selected):
 
     planes = torch.where(selected[:, None, None, None], x.flip(-1), x)
     return planes, actions(mask), actions(pi)
+
+
+def mirror_rcas(labels, replies, selected):
+    """Mirror the two candidate moves and the reply in root coordinates."""
+    actions = labels[:, :3].long()
+    src, dst = actions // 90, actions % 90
+    reflected = (src + 8 - 2 * (src % 9)) * 90 + dst + 8 - 2 * (dst % 9)
+    ids = torch.where(selected[:, None] & (actions >= 0), reflected, actions)
+    legal = replies.reshape(-1, 10, 9, 10, 9).flip((2, 4)).flatten(1)
+    return torch.cat((ids, labels[:, 3:]), dim=1), torch.where(selected[:, None], legal, replies)
 
 
 def train(
@@ -82,6 +96,7 @@ def train(
     value_weight=1.0,
     q_ratio=0.0,
     tree_weight=0.25,
+    rcas_aux_weight=.5,
     moves_weight=0.1,
     ema_decay=0.0,
     lr_decay=0.96,
@@ -97,6 +112,7 @@ def train(
         or not math.isfinite(lr)
         or lr <= 0
         or not 0 < lr_decay <= 1
+        or not 0 <= rcas_aux_weight <= 5
         or not 0 <= tree_weight <= 5
         or not 0 <= q_ratio <= 1
         or not 0 <= moves_weight <= 100
@@ -134,10 +150,24 @@ def train(
         "initial": digest(initial) if initial else None,
         "manifests": [digest(Path(d) / "manifest.json") for d in directories],
     }
+    learn_rcas = net.rcas is not None and rcas_aux_weight > 0
+    if net.rcas is not None:
+        config["rcas_aux_weight"] = rcas_aux_weight
     if initial and not checkpoint.exists():
-        net.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
+        weights = torch.load(initial, map_location="cpu", weights_only=True)
+        # Upgrade whole absent extensions only. A partial head must still fail
+        # the strict checkpoint check, as must a missing backbone tensor.
+        for prefix in ("rcas", "rgsc"):
+            if getattr(net, prefix) is not None and not any(k.startswith(prefix) for k in weights):
+                weights.update({k: v for k, v in net.state_dict().items() if k.startswith(prefix)})
+        net.load_state_dict(weights)
     net.to(target)
     forward = optimizer.parallel(net, devices)
+    # Clipping the joint norm would let a large initial regret error shrink
+    # the main network's updates even though its features are detached.
+    clip_groups = [[p for k, p in net.named_parameters() if not k.startswith("rgsc.")]]
+    if net.rgsc is not None:
+        clip_groups.append(list(net.rgsc.parameters()))
     ema = copy.deepcopy(net).requires_grad_(False) if ema_decay else None
     optim = optimizer.adam(net, config)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, lr_decay)
@@ -219,7 +249,10 @@ def train(
         )
 
     # Negative remaining distance identifies internal, value-only tree samples.
-    tensors = buffers(variant, batch, device == "cuda", extra=True)
+    tensors = buffers(variant, batch, device == "cuda", extra=True, rcas=learn_rcas, rgsc=net.rgsc is not None)
+    regret_rows = metrics.get("rgsc_rows", 0) if seen else 0
+    reply_rows = metrics.get("rcas_reply_rows", 0) if seen else 0
+    reviewed_rows = metrics.get("rcas_reviewed_rows", 0) if seen else 0
     with Runtime() as runtime:
         while steps < updates_per_round if updates_per_round else epoch < epochs:
             if stop():
@@ -248,35 +281,47 @@ def train(
                             save(source.cursor())
                             raise InterruptedError
                         continue
-                    x, mask, pi, z, known, extra = (t[:n].to(target, non_blocking=True) for t in tensors)
+                    x, mask, pi, z, known, extra, *aux = (t[:n].to(target, non_blocking=True) for t in tensors)
                     if mirror:
                         # The checkpoint already saves the RNG for this device.
                         selected = torch.rand(n, device=target) < 0.5
                         x, mask, pi = mirror_positions(variant, x, mask, pi, selected)
+                        if learn_rcas:
+                            aux = mirror_rcas(*aux, selected)
                     rate = optimizer.learning_rate(optim, config, steps)
                     optim.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device, enabled=mixed):
                         outputs = forward(x)
+                    outputs = tuple(t.float() for t in outputs)
+                    if net.rgsc is not None:
+                        outputs, prediction = outputs[:-1], outputs[-1]
+                        count = int((tensors[5][:n, 3] >= 0).sum())
                     error = loss(
-                        tuple(t.float() for t in outputs),
+                        outputs[:-1] if net.rcas is not None else outputs,
                         mask,
                         pi,
                         z,
                         known,
                         policy_weight=policy_weight,
                         value_weight=value_weight,
-                        extra=extra,
+                        extra=extra[:, :3],
                         q_ratio=q_ratio,
                         tree_weight=tree_weight,
                         moves_weight=moves_weight,
                     )
+                    if learn_rcas:
+                        error = error + rcas_aux_weight * rcas_loss(outputs[-1], outputs[0], *aux)
+                    if net.rgsc is not None and count:
+                        mse, ranking = rgsc_loss(prediction, extra[:, 3])
+                        error = error + mse + ranking
                     number = error.item()
                     if not math.isfinite(number):
                         raise ValueError("non-finite policy loss")
                     scaler.scale(error).backward()
                     if grad_clip:
                         scaler.unscale_(optim)
-                        torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
+                        for params in clip_groups:
+                            torch.nn.utils.clip_grad_norm_(params, grad_clip)
                     old_scale = scaler.get_scale()
                     scaler.step(optim)
                     scaler.update()
@@ -287,6 +332,20 @@ def train(
                             raise InterruptedError
                         continue
                     steps += 1
+                    if net.rgsc is not None:
+                        regret_rows += count
+                        if count >= 2:
+                            labels = tensors[5][:n, 3]
+                            labels = labels[labels >= 0]
+                            if labels.max() > labels.min():
+                                net.rgsc.updates.add_(1)
+                    if learn_rcas:
+                        reviewed = int((tensors[6][:n, 4] > 0).sum())
+                        reviewed_rows += reviewed
+                        reply_rows += int((tensors[6][:n, 2] >= 0).sum())
+                        if reviewed:
+                            net.rcas_updates.add_(1)
+                            net.rcas_reviewed.add_(reviewed)
                     if ema is not None:
                         # Limit the influence of initial random weights on short rounds.
                         decay = min(ema_decay, (1 + steps) / (10 + steps))
@@ -313,6 +372,13 @@ def train(
                         "train_devices": devices,
                         "amp": mixed,
                     }
+                    if learn_rcas:
+                        metrics.update(rcas_reply_rows=reply_rows, rcas_reviewed_rows=reviewed_rows,
+                                       rcas_updates=int(net.rcas_updates))
+                    if net.rgsc is not None:
+                        metrics.update(rgsc_rows=regret_rows, rgsc_updates=int(net.rgsc.updates),
+                                       rgsc_mse=mse.item() if count else None,
+                                       rgsc_rank_loss=ranking.item() if count else None)
                     progress(**metrics)
                     halt = stop()
                     complete = steps == updates_per_round
@@ -329,7 +395,7 @@ def train(
             if steps >= warmup_steps:
                 scheduler.step()
             epoch += 1
-            seen = valid = q_rows = 0
+            seen = valid = q_rows = reply_rows = reviewed_rows = 0
             running = 0.0
             cursor = None
             if (not updates_per_round and epoch == epochs) or (

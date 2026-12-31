@@ -25,6 +25,32 @@ class SessionTests(unittest.TestCase):
     def command(self, action, **params):
         return self.session.dispatch(action, {"version": self.session.version, **params})
 
+    def test_position_preview_and_record_with_black_to_move(self):
+        current = self.command("play", move="b2e2")
+        with self.assertRaisesRegex(ValueError, "non-moving king"):
+            self.command("position.check", variant="xiangqi", start="4k4/9/9/9/9/9/9/9/9/4K4 w - - 0 1")
+        mate = "7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"
+        self.assertEqual(self.command("position.check", variant="chess", start=mate)["result"], "1-0")
+        with self.assertRaisesRegex(ValueError, "已终局"):
+            self.command("endgame.check", variant="chess", start=mate)
+        start = "4k4/9/9/9/4P4/9/9/9/1R7/4K4 b - - 0 1"
+        preview = self.command("position.check", variant="xiangqi", start=start)
+        self.assertIn("e9d9", preview["legal_moves"])
+        after = self.command("snapshot")
+        for key in ("version", "fen", "cursor", "tree", "record_id"):
+            self.assertEqual(after[key], current[key])
+        self.command("new", variant="xiangqi", start=preview["fen"])
+        self.command("play", move="e9d9")
+        self.command("undo")
+        self.command("play", move="e9f9")
+        saved = self.command("save", title="黑先双分支")
+        self.command("new", variant="chess")
+        restored = self.command("load", id=saved["record_id"])
+        self.assertEqual(restored["start"], start)
+        self.assertEqual(restored["tree"], saved["tree"])
+        self.assertEqual(len(restored["tree"]), 3)
+        self.assertEqual(restored["fen"], saved["fen"])
+
     def test_play_settings_are_validated_and_filtered_by_engine(self):
         schema = self.command("search.parameters")
         config = self.session.config.copy()

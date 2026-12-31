@@ -90,6 +90,8 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_job_wait": [handle, C.c_uint32],
         "ca_job_destroy": [handle],
     }
+    if hasattr(dll, "ca_game_encode"):
+        signatures["ca_game_encode"] = [handle, C.POINTER(Tensor), C.c_uint32, *output]
     for name, args in signatures.items():
         function = getattr(dll, name)
         function.argtypes = args
@@ -332,6 +334,13 @@ class Game(_Resource):
 
     def policy(self):
         return self._read(self._dll.ca_game_policy, capacity=512 * 1024)
+
+    def encode_into(self, planes, *, check_wins=False):
+        """Fill one CPU float32 observation. Optionally return (legal map, winning moves)."""
+        if not hasattr(self._dll, "ca_game_encode"):
+            raise VersionError("rebuild the native library for direct observation encoding")
+        buffer = Tensor.from_cpu(planes)
+        return self._read(self._dll.ca_game_encode, C.byref(buffer), int(check_wins))
 
     def evaluate(self):
         return self._read(self._dll.ca_game_evaluate)

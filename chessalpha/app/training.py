@@ -201,7 +201,8 @@ class Trainer:
                 "px0": presets.PX0,
                 "px0_stages": presets.px0_stages(),
                 "algorithm_presets": presets.algorithm_presets(),
-                "defaults": {k: settings.defaults(k) for k in settings.ALL},
+                "defaults": {k: settings.defaults(k) for k in (*settings.ALL, "trajectory")},
+                "trajectory_fields": settings.TRAJECTORY_FIELDS,
                 "quick": {k: settings.quick(k) for k in settings.ALL},
             }
         if action in ("begin", "chunk", "finish"):

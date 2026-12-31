@@ -10,11 +10,12 @@ using namespace std::chrono_literals;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error("line "+std::to_string(__LINE__)+": " #x); } while(false)
 
 struct Fixed:pv::Backend {
-    std::atomic<int> calls{0};
+    std::atomic<int> calls{0},aux_calls{0};
     std::function<void(int)> before;
     bool invalid=false;
     std::string id() const override {return "fixed";}
-    pv::Predictions run(const pv::Batch& batch) override {
+    pv::Predictions run(const pv::Batch& batch,bool auxiliary) override {
+        if (auxiliary) ++aux_calls;
         int n=++calls;
         if (before) before(n);
         pv::Predictions results;
@@ -61,6 +62,16 @@ void shared_queue() {
     CHECK(both==std::future_status::ready);
     CHECK(a.get().result.value==.5 && b.get().result.value==.5);
     CHECK(batcher.counts()==std::vector<uint64_t>({1,1}));
+}
+
+void auxiliary_outputs() {
+    auto model=std::make_shared<Fixed>();
+    pv::Batcher batcher(model,4,8,0);
+    batcher.get(pv::Input(5940),1,0,pv::Time::max(),{},false,true);
+    CHECK(model->aux_calls==1);
+    batcher.siblings(pv::Batch(4,pv::Input(5940)),1,pv::Time::max(),{},false);
+    batcher.get(pv::Input(5940),2,0,pv::Time::max(),{},false);
+    CHECK(model->aux_calls==1);
 }
 
 void statistics() {
@@ -277,6 +288,7 @@ void run(Scheduler& pool,P only) {
 }
 int main() {
     shared_queue();
+    auxiliary_outputs();
     statistics();
     Scheduler pool(8);
     run(pool,Chess("7k/8/6K1/8/8/8/8/7R b - - 0 1"));

@@ -41,7 +41,10 @@ function title(m: Model) {
   const outputs = m.outputs ?? m.validation?.outputs
   return [
     m.display || m.name || m.id || m.key,
+    outputs?.includes("rcas") && "RCAS 预测头",
+    outputs?.includes("rgsc") && "RGSC 遗憾值与排序",
     outputs?.includes("draw") && "WDL",
+    outputs?.includes("action_wdl") && "逐着胜和负",
     outputs?.includes("moves_left") && "剩余步数",
     m.imported && "外部导入 · 仅推理",
   ].filter(Boolean).join(" · ")

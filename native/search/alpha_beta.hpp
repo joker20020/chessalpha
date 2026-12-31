@@ -106,6 +106,7 @@ using Line=std::vector<Move>;
 struct Searcher {
     Budget& budget;
     std::vector<Entry> table;
+    Move reply_hint{}; // Optional ordering hint for the first reply only.
     Move killers[MAX_PLY][2]{};
     int history[2][90][90]{};
 
@@ -148,6 +149,7 @@ struct Searcher {
         }
         auto& k=killers[ply];
         auto rank=[&](Move m) {
+            if (ply==1 && m==reply_hint) return 1100000;
             if (m==tt_move) return 1000000;
             if (m.promotion || m.en_passant || p.piece(m.to))
                 return 100000+16*(material(p.piece(m.to),Pos::W==9)+material(m.promotion,false)

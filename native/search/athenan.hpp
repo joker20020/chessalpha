@@ -1,5 +1,5 @@
 #pragma once
-#include "tree.hpp"
+#include "rcas.hpp"
 #include <set>
 #include <map>
 #include <future>
@@ -56,6 +56,8 @@ class Athenan {
     Progress& progress;
     const Config& cfg;
     bool enhanced;
+    rcas::Screen screen;
+    bool fast=false;
     std::mt19937 rng;
     int ubfm=0,descent=0;
     std::atomic<int> max_depth{0},shared{0};
@@ -248,30 +250,128 @@ class Athenan {
             out["tree_samples"].push_back({ids,s.node->value,s.node->draw});
         }
     }
+    // A completed full-width probe can be used if the deep pass times out.
+    void screened_root(Branch& root,const Line& moves) {
+        fast=true;
+        root.children.resize(moves.size());
+        for (size_t i=0;i<moves.size();++i) {
+            auto& c=root.children[i];
+            const auto& e=screen.evidence[i];
+            c.move=moves[i];
+            c.prior=root.priors.empty()?1./moves.size():root.priors[i];
+            if (e.terminal) c.prove(e.score<0?1:e.score>0?-1:0,0);
+            else c.value=c.initial=-std::clamp(normalized<P>(e.score),-.999999,.999999);
+        }
+        root.backup();
+        ++progress.completed;
+        max_depth=cfg.rcas_depth;
+    }
+
+    Branch* refute(Branch& root,Branch* leader,Json& out) {
+        if (!screen.complete()) {
+            out["rcas"]={{"deep",true},{"audit",false},{"complete",false}};
+            return leader;
+        }
+        auto& gate=*screen.gate;
+        size_t a=screen.proposal,b=leader-root.children.data();
+        auto& candidate=root.children[a];
+        auto& attempted=screen.evidence[a];
+        auto& best=screen.evidence[screen.best];
+        auto gain=screen.evidence[b].score-attempted.score;
+        size_t winner=gate.choose(a,b,gain,cfg.rcas_margin,root.solved(),eligible(root,candidate));
+        if (fast && !root.solved() && eligible(root,candidate)) winner=a;
+        // Never override a proven result with a heuristic. Avoid an observed
+        // forced loss even if the deep search has not reached that line.
+        if (!root.solved() && screen.evidence[winner].score<=-MATE+MAX_PLY &&
+            best.score>-MATE+MAX_PLY && eligible(root,root.children[screen.best])) winner=screen.best;
+        auto& chosen=root.children[winner];
+        auto& detail=out["rcas"];
+        detail={{"complete",true},{"deep",!fast},{"audit",gate.audit},{"alert",gate.alert},
+            {"probability",gate.probability},{"gap",gate.gap},{"proposal",P::text(candidate.move)},
+            {"challenger",P::text(leader->move)},{"gain",screen.evidence[winner].score-attempted.score},
+            {"changed",winner!=a},{"proposal_q",-candidate.value},{"chosen_q",-chosen.value}};
+        const auto& f=screen.forecast;
+        detail["forced"]=root.children.size()==1 || (best.terminal && best.score>0);
+        if (!fast) detail["deep_gain"]=candidate.value-leader->value;
+        if (f.reply) {
+            detail.update({{"risk",f.risk},{"predicted_gain",f.gain},{"guidance",f.guidance},
+                {"predicted_reply",P::text(*f.reply)},{"gain_per_request",f.per_request},
+                {"threshold",f.threshold(cfg.rcas_gap)}});
+        }
+        if (cfg.self) {
+            bool black=start.state().black;
+            detail["targets"]={pv::action<P>(candidate.move,black),pv::action<P>(chosen.move,black),
+                attempted.replies.empty()?-1:pv::action<P>(attempted.replies.front(),black)};
+        }
+        if (!attempted.replies.empty()) {
+            detail["reply"]=P::text(attempted.replies.front());
+            // Condition the opponent's target on the rejected action, not
+            // on the possibly different action sampled for the actual game.
+            if (cfg.self && winner!=a && screen.evidence[winner].score>attempted.score) {
+                bool black=start.state().black;
+                detail["counterexample"]={pv::action<P>(candidate.move,black),
+                                           pv::action<P>(attempted.replies.front(),!black)};
+            }
+        }
+        return &chosen;
+    }
     void decide(Branch& root,Branch& aux,Json& out) {
         auto* chosen=&safe(root);
+        const bool adaptive=cfg.algorithm=="rcas";
+        if (adaptive) chosen=refute(root,chosen,out);
         out["champion"]=P::text(chosen->move);
         auto temp=cfg.self && start.ply()<size_t(cfg.temperature_plies)?cfg.temperature:0.;
         std::vector<double> weights;
-        int total=0;
-        for (auto& c:root.children) if (eligible(root,c)) total+=c.visits;
+        double total=0,peak=0;
         for (auto& c:root.children) {
-            double pi=eligible(root,c)?double(c.visits)/total:0;
-            weights.push_back(pi && temp?std::pow(double(c.visits)/chosen->visits,1/temp):0);
-            out["visits"].push_back({{"move",P::text(c.move)},{"action",pv::action<P>(c.move,start.state().black)},
-                {"n",c.visits},{"i",0},{"q",-c.value},{"prior",c.prior},{"pi",pi}});
+            double w=eligible(root,c)?c.visits:0;
+            if (adaptive && w>0) {
+                if (root.solved()) w=(&c==chosen)?1.:0.;
+                else if (screen.complete()) {
+                    auto& e=screen.evidence[&c-root.children.data()];
+                    int gap=screen.evidence[screen.best].score-e.score;
+                    w=std::max(c.prior,1.e-8)*std::exp(-gap/100.)*std::sqrt(w);
+                    if (e.score<=-MATE+MAX_PLY && gap>0) w=0;
+                }
+            }
+            weights.push_back(w);
+            total+=w;
         }
-        if (temp && !root.solved())
+        if (adaptive && (!fast || !total)) {
+            // Only deep searches get an extra vote. Do not repeatedly
+            // reinforce the network's unchecked favourite on cheap moves.
+            double bonus=std::max(total,1.e-8);
+            weights[chosen-root.children.data()]+=bonus;
+            total+=bonus;
+        }
+        for (size_t i=0;i<root.children.size();++i) {
+            auto& c=root.children[i];
+            peak=std::max(peak,weights[i]);
+            out["visits"].push_back({{"move",P::text(c.move)},{"action",pv::action<P>(c.move,start.state().black)},
+                {"n",c.visits},{"i",0},{"q",-c.value},{"prior",c.prior},{"pi",weights[i]/total}});
+        }
+        if (temp && !root.solved()) {
+            for (auto& w:weights) w=w?std::pow(w/peak,1/temp):0;
             chosen=&root.children[std::discrete_distribution<size_t>(weights.begin(),weights.end())(rng)];
+        }
         out["bestmove"]=P::text(chosen->move);
         out["value"]=-chosen->value;
         out["score"]=int(std::round((P::W==9?600:400)*std::atanh(std::clamp(-chosen->value,-.999999,.999999))));
-        out["root_q"]=root.value;
-        out["root_draw"]=root.draw;
-        if (root.draw>=0) out["searched"]["wdl"]=pv::Prediction::probabilities(root.value,root.draw);
-        if (root.remaining>=0) out["searched"]["moves_left"]=root.remaining;
+        double q=adaptive?-chosen->value:root.value;
+        double draw=adaptive?chosen->draw:root.draw;
+        auto remaining=adaptive?(chosen->remaining<0?-1.:chosen->remaining+1):root.remaining;
+        out["root_q"]=q;
+        out["root_draw"]=draw;
+        if (draw>=0) out["searched"]["wdl"]=pv::Prediction::probabilities(q,draw);
+        if (remaining>=0) out["searched"]["moves_left"]=remaining;
         out["solved"]=root.solved()?Json(root.proof):Json(nullptr);
         out["proof_distance"]=root.distance;
+        if (fast) {
+            out["pv"]=Json::array({P::text(chosen->move)});
+            for (auto m:screen.evidence[chosen-root.children.data()].replies) out["pv"].push_back(P::text(m));
+            return;
+        }
+        out["pv"]=Json::array();
         for (int i=0;i<64;++i) {
             out["pv"].push_back(P::text(chosen->move));
             if (chosen->children.empty() || (chosen->solved() &&
@@ -282,20 +382,40 @@ class Athenan {
     }
 public:
     Athenan(P& p,Tree& t):start(p),tree(t),progress(t.progress),cfg(t.cfg),
-        enhanced(cfg.algorithm=="athenan_plus"),rng(cfg.seed){}
-    void run(Json& out,const Dispatch& dispatch) {
+        enhanced(cfg.algorithm=="athenan_plus" || cfg.algorithm=="rcas"),rng(cfg.seed){}
+    void run(Json& out,const Dispatch& dispatch,Budget& budget) {
         Branch root,aux;
         bool parallel=false;
         auto mode=enhanced?cfg.dual_mode:cfg.self?"descent":"ubfm";
         try {
             if (progress.service) {
                 auto r=progress.service->get(pv::planes(start),progress.generation,0,tree.deadline,
-                                              progress.stop.get_token(),!cfg.self);
+                                              progress.stop.get_token(),!cfg.self,cfg.algorithm=="rcas");
                 prediction(root,start.legal(),start.state().black,r);
+                if (cfg.algorithm=="rcas") screen.forecast.factors=std::move(r.result.rcas);
                 if (root.draw>=0) out["wdl"]=r.result.wdl();
                 if (root.remaining>=0) out["moves_left"]=root.remaining;
             } else root.value=normalized<P>(evaluate(start,cfg.search.nnue_int8));
             out["network_value"]=root.value;
+            if (cfg.algorithm=="rcas") {
+                auto moves=start.legal();
+                // Preserve the legal proposal if the deadline interrupts both
+                // the screen and the first complete deep expansion.
+                if (!cfg.self && !root.priors.empty()) {
+                    auto i=std::max_element(root.priors.begin(),root.priors.end())-root.priors.begin();
+                    out["bestmove"]=P::text(moves[i]);
+                    out["pv"]=Json::array({out["bestmove"]});
+                }
+                screen.inspect(start,moves,root.priors,tree,budget);
+                if (screen.complete() && !screen.gate->deepen()) {
+                    screened_root(root,moves);
+                    out["ubfm_expansions"]=out["descent_expansions"]=0;
+                    out["depth"]=cfg.rcas_depth;
+                    out["stop_reason"]=root.solved()?"completion":"screen";
+                    if (!progress.aborted) decide(root,aux,out);
+                    return;
+                }
+            }
             auto p=start.fork();
             expand(root,p);
             ++progress.completed;
@@ -333,6 +453,8 @@ public:
             }
             root.backup();
         } catch (Interrupted&) {if (!tree.stopped()) throw;}
+        if (root.children.empty() && screen.complete() && !progress.aborted)
+            screened_root(root,start.legal());
         out["shared_expansions"]=shared.load();
         out["proof_cost"]=root.win_cost;
         out["parallel_trees"]=parallel;

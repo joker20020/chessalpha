@@ -129,7 +129,7 @@ function apply() {
           <option value="auto">自动 · {{ hasPolicy ? "融合 MCTS" : "Alpha-Beta" }}</option>
           <option value="ab">Alpha-Beta</option>
           <option value="hybrid">融合 MCTS</option>
-          <option value="puct">独立算法 · 四条路线</option>
+          <option value="puct">独立算法 · 五条路线</option>
         </select>
       </label>
       <label v-if="engine === 'puct'">算法路线

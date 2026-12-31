@@ -45,6 +45,7 @@ inline void publish(const File& file,const std::string& data) {
 struct Generation {
     File dir;
     Json meta;
+    Json prior;
     mcts::Config cfg;
     pv::Service service;
     nnue::Model model;
@@ -55,7 +56,7 @@ struct Generation {
         dir(nnue::utf8_path(j.at("output").get<std::string>())),model(std::move(weights)) {
         using namespace mcts;
         keys(j,"selfplay",{"schema","kind","request_id","output","variant","games","max_plies",
-            "starts","rules","write_queue","parallel","mode","profile","bootstrap","limits","fusion","seed",
+            "starts","rules","write_queue","parallel","mode","profile","bootstrap","limits","fusion","seed","rgsc",
             "simulations","threads","ab_nodes","cpuct","temperature","alpha","noise","virtual_loss",
             "tree_mb","exploration","temperature_plies","tt","pvs","lmr","ordering","quiescence",
             "tt_entries","q_depth","lmr_depth","lmr_after","lmr_reduction","nnue_int8"});
@@ -96,6 +97,23 @@ struct Generation {
               {"seed",cfg.seed},{"plan",cfg.plan},{"games",games},{"active_games",active},
               {"workers",workers},{"workers_per_tree",cfg.threads},{"batching",batching},
               {"write_queue",capacity},{"max_plies",max_plies},{"starts",starts}};
+        if (j.contains("rgsc")) {
+            auto& options=j.at("rgsc");
+            keys(options,"rgsc",{"probability","temperature","capacity","alpha","buffer"});
+            require(cfg.algorithm=="gumbel","RGSC requires Gumbel");
+            int size=param(options,"capacity",100,1,1000);
+            prior=options.value("buffer",Json::array());
+            require(prior.is_array() && int(prior.size())<=size,"RGSC buffer");
+            for (auto& e:prior) {
+                keys(e,"rgsc.buffer",{"start","moves","regret"});
+                require(std::find(starts.begin(),starts.end(),e.at("start"))!=starts.end() &&
+                        e.at("regret")>=0 && e.at("regret")<=4 && e.at("moves").is_array() &&
+                        !e.at("moves").empty() && e.at("moves").size()<=4096,"RGSC opening");
+            }
+            meta["rgsc"]={{"capacity",size},{"probability",param(options,"probability",.5,0.,1.)},
+                {"temperature",param(options,"temperature",.1,.01,10.)},{"alpha",param(options,"alpha",.5,0.,1.)},
+                {"prior_crc",checksum(prior.dump())}};
+        }
     }
 };
 
@@ -108,6 +126,7 @@ class Producer {
     std::deque<Json> queue;
     std::vector<int> todo;
     std::map<int,Json> committed;
+    std::unique_ptr<rgsc::Buffer> buffer;
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
     std::string error;
@@ -132,8 +151,7 @@ class Producer {
             parent.detail["inference_rows"]=rows;
         }
     }
-    Json search(Board& board,int seed) {
-        auto cfg=gen.cfg;
+    Json search(Board& board,int seed,mcts::Config& cfg) {
         cfg.seed=seed;
         cfg.plan["seed"]=seed;
         Options opt=cfg.search;
@@ -159,14 +177,25 @@ class Producer {
     Json play(int index) {
         const auto& meta=gen.meta;
         auto& starts=meta.at("starts");
-        auto start=starts.at(index%starts.size()).get<std::string>();
+        Json opening=buffer?buffer->sample(seed_for(meta,index,-1)):Json(nullptr);
+        bool restart=!opening.is_null();
+        auto start=(restart?opening.at("start"):starts.at(index%starts.size())).get<std::string>();
+        auto cfg=gen.cfg;
+        if (buffer && !restart) cfg.candidate=std::make_shared<mcts::RegretCandidate>();
         Board board=gen.xq?Board(Xiangqi(start,gen.model)):Board(Chess(start,gen.model));
+        if (restart) {
+            auto& history=opening.at("moves");
+            std::visit([&](auto& p){rgsc::restore(p,history);},board);
+            // Preserve the absolute rules history but start the exploration
+            // schedule at the first move of this continuation.
+            cfg.temperature_plies+=int(history.size());
+        }
         auto steps=Json::array();
         Result result;
         for (int ply=0;ply<gen.max_plies;++ply) {
             if (stopping()) throw Interrupted{};
             int seed=seed_for(meta,index,ply);
-            auto report=search(board,seed);
+            auto report=search(board,seed,cfg);
             Json visits=Json::array();
             for (auto& e:report.at("visits")) if (e.at("n")>0)
                 visits.push_back({e.at("action"),e.at("n")});
@@ -182,6 +211,8 @@ class Producer {
                         {"in_flight",report.at("in_flight")}});
                     if (gen.cfg.algorithm!="puct") {
                         auto& step=steps.back();
+                        if (buffer) step["selected_q"]=report.at("value");
+                        if (gen.cfg.algorithm=="rcas") step["rcas"]=report.at("rcas");
                         step["policy"]=Json::array();
                         for (auto& e:report.at("visits"))
                             step["policy"].push_back({e.at("action"),e.at("pi")});
@@ -206,9 +237,13 @@ class Producer {
             step["valid"]=result.over();
             step["z"]=step.at("black").get<bool>()?-z:z;
         }
-        return {{"meta",meta},{"id",parent.id+"-"+std::to_string(index)},{"index",index},
+        Json game={{"meta",meta},{"id",parent.id+"-"+std::to_string(index)},{"index",index},
                 {"start",start},{"seed",seed_for(meta,index,0)},{"result",result.score},
                 {"reason",result.over()?result.reason:"truncated"},{"steps",std::move(steps)},{"d_nodes",0}};
+        if (buffer) game["rgsc"]=std::visit([&](auto& p){
+            return rgsc::event<std::decay_t<decltype(p)>>(game.at("steps"),result.over(),opening,cfg.candidate.get());
+        },board);
+        return game;
     }
     void worker() {
         try {
@@ -216,6 +251,7 @@ class Producer {
                 auto k=next++;
                 if (k>=todo.size()) break;
                 auto game=play(todo[k]);
+                if (buffer) buffer->record(game);
                 std::unique_lock lock(mutex);
                 changed.wait(lock,[&]{return stopping() || queue.size()<size_t(gen.capacity);});
                 if (stopping()) break;
@@ -235,6 +271,7 @@ class Producer {
         if (gen.xq) decode<Xiangqi>(game,gen.meta);
         else decode<Chess>(game,gen.meta);
         if (write) publish(shard(gen.dir,index),data);
+        else if (buffer) buffer->record(game);
         committed.emplace(index,entry(game,data));
         rows+=committed.at(index).at("rows").get<int>();
         truncated+=game.at("result")=="*";
@@ -251,6 +288,7 @@ class Producer {
 public:
     Producer(Scheduler& scheduler,Task& task,const Generation& g):pool(scheduler),parent(task),gen(g){}
     void run() {
+        if (gen.meta.contains("rgsc")) buffer=std::make_unique<rgsc::Buffer>(gen.meta.at("rgsc"),gen.prior);
         if (gen.service) initial_rows=gen.service->counts();
         std::filesystem::create_directories(gen.dir);
         Exclusive guard(gen.dir/".writer");
@@ -294,6 +332,7 @@ public:
         for (auto& [_,info]:committed) games.push_back(info);
         Json manifest={{"meta",gen.meta},{"games",games},{"rows",rows},{"truncated",truncated},
                        {"complete",int(committed.size())==gen.games}};
+        if (buffer) manifest["rgsc_buffer"]=buffer->snapshot();
         publish(gen.dir/"manifest.json",manifest.dump());
         progress();
     }

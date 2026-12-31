@@ -27,7 +27,7 @@ FIELDS["nnue_int8"] = {
     "group": "Alpha-Beta 搜索", "modes": ("ab", "hybrid", "puct"),
     "label": "NNUE 隐藏层 INT8 加速", "default": True,
 }
-include(("algorithm", *settings.ROUTE_KEYS["gumbel"], *settings.ROUTE_KEYS["athenan_plus"]), "puct")
+include(("algorithm", *settings.ROUTE_KEYS["gumbel"], *settings.ROUTE_KEYS["athenan_plus"], *settings.ROUTE_KEYS["rcas"]), "puct")
 BASIC = {"depth", "time_ms", "threads", "mode", "simulations", "bootstrap"}
 
 

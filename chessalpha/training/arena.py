@@ -1,6 +1,7 @@
 """Fixed openings, reversed colours and paired uncertainty for policy promotion."""
 
 from contextlib import ExitStack
+from time import perf_counter
 
 from ..bindings import Runtime
 from . import settings
@@ -10,6 +11,23 @@ TACTICS = {
     "chess": "7k/8/5KQ1/8/8/8/8/8 w - - 0 1",
     "xiangqi": "4k4/9/3R1R3/R8/9/9/9/9/9/3K5 w - - 0 1",
 }
+
+
+def direct_policy(game):
+    """One policy call on the current board, shared by matches and dataset evaluation."""
+    start = perf_counter()
+    prediction = game.policy()
+    priors = prediction.get("priors")
+    if not priors:
+        raise ValueError("策略直出需要可用的策略模型和合法着法")
+    move = max(priors, key=priors.get)
+    return dict(state="done", bestmove=move, policy_id=prediction["policy_id"],
+                model_id=prediction["policy_id"], root_q=prediction["value"],
+                requests=1, simulations=0, wdl=prediction.get("wdl"),
+                moves_left=prediction.get("moves_left"),
+                rgsc=prediction.get("rgsc") if prediction.get("rgsc_ready") else None,
+                action_wdl=prediction.get("action_wdl", {}).get(move),
+                elapsed_ms=(perf_counter()-start)*1000)
 
 
 def engine(home, selection, threads=1, config=None, *, initial=None):
@@ -146,7 +164,7 @@ def evaluate(home, baseline, candidate, path, config, progress, stop):
         evaluation = {
             **config,
             "inference_gpus": 1,
-            "inference_batch": (config["inference_batch"] or 32) if config.get("algorithm", "").startswith("athenan")
+            "inference_batch": (config["inference_batch"] or 32) if config.get("algorithm", "") in ("athenan", "athenan_plus", "rcas")
                                else min(config["inference_batch"] or 8, config["eval_threads"]),
         }
         engines = [

@@ -112,6 +112,9 @@ class Validation(unittest.TestCase):
         key = corpus.ingest(self.home.parent / "xiangqi", self.path)["id"]
         result = self.finish(variant="xiangqi", dataset=key, limit=2)
         self.assertEqual(result["state"], "done", result)
+        rcas = next(r for r in result["results"] if r["algorithm"] == "rcas")
+        self.assertEqual(rcas["rcas"]["deep"], 0)
+        self.assertEqual(rcas["rcas"]["incomplete"], 0)
         for row in result["results"]:
             self.assertEqual(row["moves"], 2)
             self.assertIsNone(row["result_rmse"])
@@ -152,7 +155,7 @@ class Validation(unittest.TestCase):
         with patch.object(validation, "search", miss_once):
             result = self.finish()
         self.assertEqual(result["excluded"], 1)
-        self.assertEqual([r["positions"] for r in result["results"]], [3]*4)
+        self.assertEqual([r["positions"] for r in result["results"]], [3]*len(settings.ALGORITHMS))
 
     def test_stop_and_no_overlapping_jobs(self):
         cfg = self.config(players=[dict(algorithm="puct", budget=1000000)])
@@ -195,10 +198,14 @@ class Validation(unittest.TestCase):
         path = self.root / "small.onnx"
         policy.export(policy.PolicyValue("chess", **SHAPE), path)
         key = registry.import_model(self.home, path)
+        with self.assertRaisesRegex(ValueError, "策略直出"):
+            self.call("start", **self.config(players=[dict(algorithm="direct")]))
         result = self.finish(limit=2, players=[
             dict(algorithm=a, budget=4, model=key) for a in settings.ALGORITHMS
-        ])
+        ] + [dict(algorithm="direct", model=key)])
         self.assertEqual(result["state"], "done", result)
+        self.assertEqual(result["results"][-1]["mean_requests"], 1)
+        self.assertEqual(result["results"][-1]["positions"], 2)
         self.assertEqual(len({r["model_id"] for r in result["results"]}), 1)
         for r in result["results"]:
             self.assertGreater(r["mean_requests"], 0)

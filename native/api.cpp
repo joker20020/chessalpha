@@ -279,6 +279,38 @@ int32_t CA_CALL ca_game_evaluate(const ca_game* g,char* dst,uint64_t size,uint64
     });
 }
 
+int32_t CA_CALL ca_game_encode(const ca_game* g,ca_tensor* out,uint32_t check_wins,
+                               char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(g && out && needed && (dst || !size),"invalid encode argument");
+        auto board=fork_board(g->board);
+        std::visit([&](auto& p) {
+            using P=std::decay_t<decltype(p)>;
+            constexpr uint32_t channels=P::W==9?66:60;
+            require(out->data && uintptr_t(out->data)%alignof(float)==0 && out->dtype==CA_F32 &&
+                    out->rank==3 && out->shape[0]==channels && out->shape[1]==P::H &&
+                    out->shape[2]==P::W && out->shape[3]==1 &&
+                    out->byte_capacity>=sizeof(float)*channels*P::S,"invalid observation buffer");
+            auto features=ca::pv::planes(p);
+            std::copy(features.begin(),features.end(),static_cast<float*>(out->data));
+            auto legal=p.legal();
+            Json actions=Json::object(), wins=Json::array();
+            if (!p.adjudicate(legal).over()) for (auto m:legal) {
+                actions[P::text(m)]=ca::pv::action<P>(m,p.state().black);
+                if (check_wins) {
+                    p.make(m);
+                    auto result=p.adjudicate(p.legal());
+                    p.unmake();
+                    if (result.over() && result.score==(p.state().black?"0-1":"1-0"))
+                        wins.push_back(P::text(m));
+                }
+            }
+            if (check_wins) write_json(Json::array({actions,wins}),dst,size,needed);
+            else write_json(actions,dst,size,needed);
+        },board);
+    });
+}
+
 int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t* needed) {
     return protect([&] {
         require(g && needed && (dst || !size),"invalid policy argument");
@@ -300,13 +332,26 @@ int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t
             }
             Json data={{"planes",input},{"mask",mask},{"actions",actions}};
             if (auto service=g->parent->policy[P::W==9]) {
-                auto d=service->get(std::move(input),0,0,ca::pv::Time::max(),{},true);
+                auto d=service->get(std::move(input),0,0,ca::pv::Time::max(),{},true,true);
                 data["policy_id"]=service->id();
                 data["logits"]=d.result.logits;
                 data["value"]=d.result.value;
                 if (d.result.draw>=0) {
                     data["draw"]=d.result.draw;
                     data["wdl"]=d.result.wdl();
+                }
+                if (!d.result.rcas.empty()) data["rcas"]=d.result.rcas;
+                if (d.result.regret>=0) {
+                    data["rgsc"]={d.result.regret,d.result.rank};
+                    data["rgsc_ready"]=d.result.ranked;
+                }
+                if (!d.result.action_wdl.empty()) {
+                    Json outcomes=Json::object();
+                    for (size_t i=0;i<ids.size();++i) {
+                        auto t=d.result.action_wdl.data()+3*ids[i];
+                        outcomes[P::text(legal[i])]={t[0],t[1],t[2]};
+                    }
+                    data["action_wdl"]=std::move(outcomes);
                 }
                 if (d.result.moves_left>=0) data["moves_left"]=d.result.moves_left;
                 Json priors=Json::object();

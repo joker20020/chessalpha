@@ -23,6 +23,7 @@ def catalog(home):
         tag = tags.get("model." + key, {})
         if not tag.get("trash"):
             options.append({"key": key, "algorithm": model.get("algorithm"), "kind": model["kind"],
+                            "training_method": model.get("training_method"),
                             "name": model["display"], "group": model["group"], "selected": model["selected"],
                             "created": model["created"], "imported": bool(model.get("imported")),
                             "id": model["id"], "note": tag.get("note", ""),
@@ -51,7 +52,7 @@ def baseline_budget(value):
 
 
 def player(data, available):
-    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", *BASELINES):
+    if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", "direct", *BASELINES):
         raise ValueError("请选择搜索方式")
     mode = data["mode"]
     if mode in BASELINES:
@@ -66,9 +67,9 @@ def player(data, available):
         seed = number(data, "seed", 0, 2**31 - 1) if "seed" in data else SystemRandom().randrange(2**31)
         return dict(mode=mode, seed=seed, nnue=None, policy=None, names={})
     options = {"mode": mode}
-    if mode != "puct":
+    if mode in ("ab", "hybrid"):
         options["depth"] = number(data, "depth", 1, 32)
-    if mode != "ab":
+    if mode in ("puct", "hybrid"):
         options["simulations"] = number(data, "simulations", 1, 1000000)
     if mode == "puct":
         route = data.get("algorithm", "puct")
@@ -98,6 +99,10 @@ def player(data, available):
                 raise ValueError("Alpha-Beta 不使用策略模型")
             names[kind] = available[key]["name"]
         selection[kind] = key
+    if mode == "direct":
+        if not selection["policy"] or selection["nnue"]:
+            raise ValueError("策略直出仅使用策略与价值模型，请选择一个策略模型")
+        return {**options, **selection, "names": names}
     if mode == "puct" and selection["policy"] and selection["nnue"]:
         raise ValueError("独立搜索已使用网络价值输出，请取消 NNUE")
     if selection["nnue"]:
@@ -126,7 +131,7 @@ class Match:
         players = params.get("players")
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
-        searches = any(isinstance(p, dict) and p.get("mode") != "random" for p in players)
+        searches = any(isinstance(p, dict) and p.get("mode") not in ("random", "direct") for p in players)
         model_players = [p for p in players if isinstance(p, dict) and p.get("mode") not in BASELINES]
         available = {m["key"]: m for m in catalog(self.home)} if model_players else {}
         needs_export = any(
@@ -204,7 +209,7 @@ class Match:
                 continue
             threads = self.config["threads"]
             config = None
-            if p.get("algorithm", "").startswith("athenan"):
+            if p.get("algorithm", "") in ("athenan", "athenan_plus", "rcas"):
                 config = dict(settings.defaults("policy"), inference_batch=32)
             if self.exports:
                 engine = arena.engine_from_paths(self.home, self.paths[i], threads, config)
@@ -311,7 +316,7 @@ class Match:
                 self._ready()
                 self.data.update(game=index + 1, first=first, board=board)
                 for stats in self.data["stats"]:
-                    stats.update(wdl=None, moves_left=None, searched=None)
+                    stats.update(wdl=None, moves_left=None, searched=None, action_wdl=None, rgsc=None)
             for ply in range(1, self.config["plies"] + 1):
                 side = first ^ int(board["turn"] == "b")
                 if side in randoms:
@@ -339,7 +344,7 @@ class Match:
                     stats["moves"] += 1
                     stats["elapsed_ms"] += report["elapsed_ms"]
                     stats.update(model_id=report["model_id"], policy_id=report.get("policy_id"))
-                    for field in ("nnue_backend", "wdl", "moves_left", "searched"):
+                    for field in ("nnue_backend", "wdl", "moves_left", "searched", "action_wdl", "rgsc"):
                         stats[field] = report.get(field)
                     self.data["board"] = board
                     if board["result"] != "*" or ply == self.config["plies"]:
@@ -348,6 +353,10 @@ class Match:
 
     def _choose(self, game, side):
         p = self.config["players"][side]
+        if p["mode"] == "direct":
+            with self.condition:
+                self._ready()
+            return arena.direct_policy(game)
         options = {k: p[k] for k in ("mode", "depth", "simulations", "nnue_int8") if k in p}
         fast = p["mode"] == "fast_mcts"
         if fast:
@@ -365,6 +374,8 @@ class Match:
             if p.get("algorithm", "puct") != "puct":
                 options["fusion"] = {"tree": settings.tree_options(p)}
             elif p["policy"]:
+                if p["mode"] == "puct":
+                    options.update(profile="eval", ab_nodes=0)
                 options["fusion"] = {"tree": {k: p[k] for k in ("moves_left_bonus", "draw_bias")}}
         while True:
             with self.condition:

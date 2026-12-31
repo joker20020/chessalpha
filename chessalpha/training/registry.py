@@ -104,7 +104,9 @@ def import_model(home, source):
         if kind == "nnue":
             info["architecture"] = result["architecture"]
         else:
-            info["outputs"] = [name for name in ("logits", "value", "draw", "moves_left") if name in result]
+            info["outputs"] = [name for name in (
+                "logits", "value", "draw", "moves_left", "rcas", "action_wdl", "rgsc"
+            ) if name in result]
         write(Path(tmp) / "version.json", info)
         Path(tmp).rename(folder)
     return key

@@ -348,10 +348,12 @@ class Studio:
                 return self.match.dispatch(action.removeprefix("match."), params)
             if action.startswith("training."):
                 return self.trainer.dispatch(action.removeprefix("training."), params)
-            if action == "endgame.check":
+            if action in ("endgame.check", "position.check"):
+                if not isinstance(params.get("start"), str) or not 1 <= len(params["start"]) <= 256:
+                    raise ValueError("请填写完整的起始局面")
                 with self.runtime.game(params["variant"], start=params["start"]) as preview:
                     snap = preview.snapshot()
-                    if snap["result"] != "*":
+                    if action == "endgame.check" and snap["result"] != "*":
                         raise ValueError("局面已终局")
                     return snap
             if action == "snapshot":
