@@ -4,6 +4,7 @@ import { nextTick, computed, onMounted, onUnmounted, ref, watch } from "vue"
 import {
   Play,
   Square,
+  Pause,
   RotateCcw,
   Check,
   Upload,
@@ -275,7 +276,8 @@ const stoneEvalKeys = computed(() => {
 })
 const trajectoryKeys = computed(() => {
   const keys = (schema.value?.trajectory_fields ?? []).filter(k =>
-    trajectorySource.value === "scratch" || schema.value!.fields[k].group !== "策略网络结构")
+    (placement.value || schema.value!.fields[k].group !== "检查点") &&
+    (trajectorySource.value === "scratch" || schema.value!.fields[k].group !== "策略网络结构"))
   if (pretraining.value)
     return ["epochs", "limit", ...stoneEvalKeys.value, ...keys.filter(k => !["games", "rounds", "plies", "check_wins", "trajectory_step"].includes(k))]
   if (!treeTraining.value) return keys
@@ -694,6 +696,8 @@ const ready = computed(() =>
       !!(info.value?.replay && source.value === "replay"),
 )
 const jobNames: Record<string, string> = { ...tasks, trajectory: "单轨迹成对策略改进", import: "棋谱导入", label: "生成教师评分", nnue_play: "NNUE 自博弈" }
+const hasCheckpoints = computed(() => !!job.value && (["rounds", "nnue", "policy"].includes(job.value.kind)
+  || (placement.value && job.value.kind === "trajectory")))
 const taskName = computed(() => placement.value && job.value?.kind === "policy" ? "棋谱预训练"
   : placement.value && job.value?.kind === "rounds" && job.value.algorithm
   ? routes[job.value.algorithm].name + (job.value.rgsc_stats ? " + RGSC" : "") : jobNames[job.value?.kind ?? ""])
@@ -1270,6 +1274,7 @@ onUnmounted(() => {
                 :min="schema.fields[k].min" :max="schema.fields[k].max" :step="schema.fields[k].integer ? 1 : 'any'" />
             </label>
           </div>
+          <small v-if="placement">暂停时会保存进度，恢复任务沿用原参数。保存间隔设为 0 只关闭对应的定期保存。</small>
           <small v-if="trajectorySource !== 'scratch'">继承原网络主干和策略头，补齐缺失的预测头。</small>
         </details>
       </template>
@@ -1571,7 +1576,10 @@ onUnmounted(() => {
           :disabled="pending || info.stopping"
           @click="request('stop')"
         >
-          <Square />{{ info.stopping ? "停止中" : "停止" + names[info.active!] }}
+          <template v-if="hasCheckpoints && info.active === variant">
+            <Pause />{{ info.stopping ? "保存进度中" : "暂停训练" }}
+          </template>
+          <template v-else><Square />{{ info.stopping ? "停止中" : "停止" + names[info.active!] }}</template>
         </button>
         <template v-else>
           <button
@@ -1595,11 +1603,11 @@ onUnmounted(() => {
     </div>
     <div v-if="job && !modelOnly" id="train-job" :data-state="job.state" class="summary">
       <div class="row">
-        <strong>{{ taskName }} · {{ phases[job.state === "running" ? job.phase : job.state] }}</strong>
+        <strong>{{ taskName }} · {{ hasCheckpoints && job.state === "cancelled" ? "已暂停" : phases[job.state === "running" ? job.phase : job.state] }}</strong>
         <button v-if="(placement || job.kind === 'trajectory' || job.rgsc_stats) && job.state === 'done' && job.candidate"
           :id="job.kind === 'trajectory' ? 'test-trajectory' : job.rgsc_stats ? 'test-rgsc' : 'test-stone-tree'"
           :disabled="pending" @click="emit('test', { variant, key: job.candidate })">对局测试</button>
-        <button v-if="!placement && ['rounds', 'nnue', 'policy'].includes(job.kind)" id="test-checkpoint"
+        <button v-if="hasCheckpoints" id="test-checkpoint"
           :disabled="pending" @click="emit('test', { variant, job: job.uid })">测试最新检查点</button>
         <span v-if="job.round"
           >{{ job.rounds! > 1 ? "第 " + job.round + " / " + job.rounds + " 轮" : "" }}　{{
@@ -1616,7 +1624,7 @@ onUnmounted(() => {
         <progress aria-label="训练与验证总进度" :value="nnueProgress.value" :max="nnueProgress.max" />
       </template>
       <progress
-        v-else-if="job.state === 'running' && job.phase !== 'actor_wait'"
+        v-else-if="(job.state === 'running' || (hasCheckpoints && job.state === 'cancelled')) && job.phase !== 'actor_wait'"
         :value="
           job.phase === 'annotate'
             ? job.processed

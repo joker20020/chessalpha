@@ -268,6 +268,61 @@ class PlacementTests(unittest.TestCase):
                         self.assertEqual(game.snapshot(), before)
                 self.assertEqual(max(waves), 4)
 
+    def test_cancel_during_external_prediction(self):
+        from threading import Event
+        from chessalpha.bindings.stones import StoneGame
+
+        started, release = Event(), Event()
+
+        def predict(variant, planes):
+            started.set()
+            release.wait(3)
+            return dict(policy_id="test", logits=[0.] * 225, value=0.)
+
+        with StoneGame("gomoku", predict=predict) as game, game.search(algorithm="puct") as job:
+            self.assertTrue(started.wait(2))
+            job.cancel()
+            release.set()
+            self.assertTrue(job.wait(2000))
+            self.assertEqual(job.poll()["state"], "cancelled")
+
+    def test_native_search_snapshot_preserves_superko(self):
+        moves = "b3 b2 d3 d2 c4 c1 s19 c3 c2".split()
+        with self.rt.game("go", moves=moves) as game:
+            legal = game.snapshot()["legal_moves"]
+            with game.search(algorithm="puct", simulations=73) as job:
+                game.play("a19")
+                self.assertTrue(job.wait(3000))
+                result = job.poll()
+            self.assertEqual(result["backend"], "native")
+            self.assertEqual([e["move"] for e in result["visits"]], legal)
+            self.assertNotIn("c3", legal)
+            game.undo()
+            self.assertEqual(legal, game.snapshot()["legal_moves"])
+
+    def test_native_compact_targets_match_full_report(self):
+        from random import Random
+        from chessalpha.bindings.stone_search import tree
+
+        def run(game, route, compact):
+            cfg = dict(algorithm=route, simulations=27, gumbel_candidates=7, noise=.25, alpha=.3)
+            it = tree(game, cfg, rng=Random(117), compact=compact)
+            board = next(it)
+            try:
+                while True:
+                    logits = [i % 7 / 10 for i in range(len(game.board) + game.go)]
+                    board = it.send(dict(logits=logits, value=.15, policy_id="test"))
+            except StopIteration as end:
+                return end.value
+
+        for variant in ("go", "gomoku"):
+            with self.rt.game(variant, moves=["a1", "b2"]) as game:
+                for route in ("puct", "gumbel"):
+                    report, compact = (run(game, route, mode) for mode in (False, True))
+                    self.assertEqual(compact["target"], [e["pi"] for e in report["visits"]])
+                    for field in ("bestmove", "simulations", "value"):
+                        self.assertEqual(report[field], compact[field])
+
     def test_forced_win_and_block(self):
         for moves, expected in [("a1 a2 b1 b2 c1 c2 d1 d2", "e1"),
                                 ("a1 a2 b1 b2 c1 c2 d1", "e1")]:

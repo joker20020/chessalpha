@@ -267,6 +267,12 @@ struct TreePolicy {
     template<class Edges>
     static auto& select(Edges& edges,const Config& c,double parent=0,double remaining=-1,
                         double draw=-1,size_t depth=0) {
+        return *pick(edges,c,parent,remaining,draw,depth,0.,[](const auto&){return true;});
+    }
+    // A batched tree can temporarily exhaust all unclaimed children.
+    template<class Edges,class Available>
+    static auto* pick(Edges& edges,const Config& c,double parent,double remaining,double draw,
+                      size_t depth,double unvisited,Available available) {
         int total=0;
         double visited=0;
         for (const auto& e:edges) {
@@ -276,17 +282,18 @@ struct TreePolicy {
         auto factor=c.cpuct;
         if (c.cpuct_factor) factor+=c.cpuct_factor*std::log1p((total+1.)/c.cpuct_base);
         auto u=factor*std::sqrt(1.+total);
-        double fpu=c.fpu_reduction?parent-c.fpu_reduction*std::sqrt(visited):0.;
-        auto* best=&edges.front();
+        double fpu=c.fpu_reduction?parent-c.fpu_reduction*std::sqrt(visited):unvisited;
+        typename Edges::value_type* best=nullptr;
         double high=-INFINITY;
         for (auto& e:edges) {
+            if (!available(e)) continue;
             int i=c.virtual_visits?e.i:0;
             double score=(e.n+i?q(e,c.loss,i):fpu)+u*e.prior/(1+e.n+i);
             if (e.n && (remaining>=0 || (draw>=0 && c.draw_bias)))
                 score+=preference(e,c,remaining,draw,depth)*e.n/(e.n+i);
-            if (score>high) {high=score; best=&e;}
+            if (!best || score>high) {high=score; best=&e;}
         }
-        return *best;
+        return best;
     }
 };
 struct Review {

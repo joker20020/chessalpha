@@ -85,22 +85,31 @@ def pack(ids):
 
 
 @torch.no_grad()
-def collect(net, games, limit, generator, *, check_wins=False, stop=lambda: False, progress=None):
+def collect(net, games, limit, generator, *, check_wins=False, stop=lambda: False, progress=None,
+            state=None):
     """One frozen behaviour distribution, one forward per live position."""
     net.eval()
     variant = net.variant
-    histories = [[] for _ in range(games)]
-    traces = [[] for _ in range(games)]
-    calls = batches = proofs = checked = 0
+    if state is None:
+        state = {}
+    if not state:
+        state.update(histories=[[] for _ in range(games)], traces=[[] for _ in range(games)],
+                     active=list(range(games)), calls=0, batches=0, proofs=0, checked=0, ply=0)
+    histories, traces, active = state["histories"], state["traces"], state["active"]
+    calls, batches = state["calls"], state["batches"]
+    proofs, checked = state["proofs"], state["checked"]
     with Runtime() as rt, ExitStack() as stack:
-        boards = [stack.enter_context(rt.game(variant)) for _ in range(games)]
-        active = list(range(games))
+        boards = [stack.enter_context(rt.game(variant, moves=moves)) for moves in traces]
         device = next(net.parameters()).device
-        for ply in range(limit):
-            if stop():
-                raise InterruptedError
+        for ply in range(state["ply"], limit):
             if progress and ply % 32 == 0:
                 progress(games=games-len(active), requests=calls, proofs=proofs, ply=ply)
+            if stop():
+                state.update(active=active, calls=calls, batches=batches, proofs=proofs,
+                             checked=checked, ply=ply)
+                if progress:
+                    progress(games=games-len(active), requests=calls, proofs=proofs, ply=ply)
+                raise InterruptedError
             obs = torch.empty(len(active), *policy.SHAPES[variant][:3])
             moves, ids, live = [], [], []
             for i in active:
@@ -185,12 +194,16 @@ def response_targets(rows, indices, actions):
     return labels, legal
 
 
-def update(net, optimizer, rows, args, rng, *, stop=lambda: False, progress=None):
+def update(net, optimizer, rows, args, rng, *, stop=lambda: False, progress=None, state=None):
     device = next(net.parameters()).device
     net.train()
-    stats = Counter()
-    order = torch.randperm(len(rows), generator=rng).tolist()
-    for k in range(0, len(rows), args.batch):
+    if state is None:
+        state = {}
+    if not state:
+        state.update(order=torch.randperm(len(rows), generator=rng).tolist(), seen=0, sums={})
+    stats = Counter(state["sums"])
+    order = state["order"]
+    for k in range(state["seen"], len(rows), args.batch):
         if stop():
             raise InterruptedError
         indices = order[k:k+args.batch]
@@ -231,7 +244,8 @@ def update(net, optimizer, rows, args, rng, *, stop=lambda: False, progress=None
         stats["loss"] += loss.item()*len(x)
         stats["steps"] += 1
         stats["policy_mass"] += float((target-p).abs().sum())/2
-        if progress and stats["steps"] % 10 == 0:
+        state.update(seen=k+len(x), sums=dict(stats))
+        if progress:
             progress(steps=stats["steps"], seen=k+len(x), loss=stats["loss"]/(k+len(x)))
     stats["loss"] /= len(rows)
     stats["action_ce"] /= len(rows)
@@ -251,51 +265,104 @@ def go_examples(record, stop):
     for ply, move in enumerate(moves):
         if stop():
             raise InterruptedError
-        planes, actions = game.observation()
+        planes = torch.empty(6, 19, 19, dtype=torch.float32)
+        actions = game.encode_into(planes)
         played = list(actions).index(move)
         ids = torch.tensor(list(actions.values()), dtype=torch.long)
         target = torch.zeros(len(ids))
         target[played] = 1.
         game.play(move)
-        yield (torch.tensor(planes).view(6, 19, 19), ids, target, played, False, z, len(moves)-ply)
+        yield (planes, ids, target, played, False, z, len(moves)-ply)
         z = -z
 
 
-def pretrain_epoch(home, net, opt, cfg, args, rng, number, progress, stop):
+def pretrain_epoch(home, net, opt, cfg, args, rng, number, progress, stop, cursor):
     from . import corpus
 
-    start = time.perf_counter()
+    start = time.perf_counter() - cursor.get("fit_s", 0.)
     folder = corpus.locate(home, cfg["dataset"])
     info = corpus.verify(folder)
+    if cursor.setdefault("dataset_hash", info["sha256"]) != info["sha256"]:
+        raise ValueError("围棋训练集已变更，无法恢复原任务")
     entries = [g for g in registry.read(folder/"manifest.json")["games"] if g["split"] == "train"]
     if not entries:
         raise ValueError("围棋训练集为空")
-    order = torch.randperm(len(entries), generator=rng).tolist()[:cfg["limit"] or None]
+    if "order" not in cursor:
+        cursor["order"] = torch.randperm(len(entries), generator=rng).tolist()[:cfg["limit"] or None]
+    order = cursor["order"]
     total = sum(entries[i]["rows"] for i in order)
-    progress(phase="train", epoch=number, target=len(order), replay_rows=total, dataset=info["id"])
-    sums, results = Counter(), Counter()
-    # Only materialize a small shuffled group at once, independent of corpus size.
+    progress(phase="train", epoch=number, epochs=cfg["epochs"], target=len(order),
+             replay_rows=total, dataset=info["id"], dataset_name=info["name"])
+    sums, results = Counter(cursor.get("sums", {})), Counter(cursor.get("results", {}))
+
+    def report_batch(steps, seen, loss):
+        seen_total = sums["rows"] + seen
+        cursor["fit_s"] = time.perf_counter()-start
+        progress(steps=sums["steps"]+steps, rows=seen_total, seen=seen_total,
+                 loss=(sums["loss"]+loss*seen)/seen_total, fit_s=cursor["fit_s"])
+
+    # Regenerate only this group from immutable game offsets. The saved
+    # permutation and batch cursor skip every update already committed.
     with (folder/"games.jsonl").open("rb") as stream:
-        for k in range(0, len(order), 8):
-            rows = []
+        for k in range(cursor.get("offset", 0), len(order), 8):
+            rows, outcomes = [], []
             for i in order[k:k+8]:
                 entry = entries[i]
                 stream.seek(entry["offset"])
                 record = json.loads(stream.read(entry["bytes"]))
                 rows.extend(go_examples(record, stop))
-                results[record["result"]] += 1
-            part = update(net, opt, rows, args, rng, stop=stop)
+                outcomes.append(record["result"])
+            part = update(net, opt, rows, args, rng, stop=stop, progress=report_batch,
+                          state=cursor.setdefault("update", {}))
+            results.update(outcomes)
             sums.update(rows=len(rows), steps=part["steps"], informative_rows=part["informative_rows"],
                         loss=part["loss"]*len(rows), action_ce=part["action_ce"]*len(rows))
-            stats = dict(sums, round=number, games=sum(results.values()), results=dict(results),
-                         seen=sums["rows"], loss=sums["loss"]/sums["rows"],
-                         action_ce=sums["action_ce"]/sums["rows"], fit_s=time.perf_counter()-start)
-            progress(**stats)
+            cursor.pop("update")
+            cursor.update(offset=k+len(outcomes), sums=dict(sums), results=dict(results),
+                          fit_s=time.perf_counter()-start)
+            progress(games=sum(results.values()), results=dict(results))
+    return dict(sums, round=number, games=sum(results.values()), results=dict(results),
+                seen=sums["rows"], loss=sums["loss"]/sums["rows"],
+                action_ce=sums["action_ce"]/sums["rows"], fit_s=cursor["fit_s"])
+
+
+def selfplay_round(net, opt, cfg, args, rng, number, pool, progress, stop, cursor):
+    if "stats" not in cursor:
+        start = time.perf_counter()
+        generation = cursor.setdefault("generation", {})
+        try:
+            if args.search:
+                from . import stone_play
+                rows, games, stats = stone_play.collect(net, cfg, number, pool, stop, progress,
+                                                       state=generation)
+            else:
+                rows, games, stats = collect(net, cfg["games"], cfg["plies"], rng,
+                                             check_wins=cfg["check_wins"], stop=stop,
+                                             progress=progress, state=generation)
+        finally:
+            cursor["collect_s"] = cursor.get("collect_s", 0.) + time.perf_counter()-start
+        stats.update(round=number, games=len(games), collect_s=cursor["collect_s"],
+                     truncated_rate=stats["results"].get("*", 0)/len(games))
+        progress(**stats)
+        if not rows:
+            raise ValueError("本轮对局全部截断，请增加每局半回合上限后新建任务")
+        cursor.pop("generation")
+        cursor.update(stats=stats, rows=rows)
+        del generation, games
+    stats, rows = cursor["stats"], cursor["rows"]
+    progress(phase="train", update_target=(len(rows)+args.batch-1)//args.batch)
+    start = time.perf_counter()
+    try:
+        stats.update(update(net, opt, rows, args, rng, stop=stop, progress=progress,
+                            state=cursor.setdefault("update", {})))
+    finally:
+        cursor["fit_s"] = cursor.get("fit_s", 0.) + time.perf_counter()-start
+    stats.update(fit_s=cursor["fit_s"], seen=len(rows))
     return stats
 
 
 def run_job(home, job, cfg, progress, stop):
-    """Resume at the last completed round. Publish only the final candidate."""
+    """Continue the current training phase and publish only the final candidate."""
     count = cfg["rounds"]
     key = f"{job.name}-{count}"
     destination = registry.version_dir(home, key)
@@ -314,7 +381,6 @@ def run_job(home, job, cfg, progress, stop):
     device, devices = optimizer.placement(cfg["device"], 0, 1)
     torch.manual_seed(cfg["seed"])
     rng = torch.Generator().manual_seed(cfg["seed"]+1)
-    checkpoint = job/"trajectory.pt"
     initial = cfg["baseline"]["policy"]
     if initial:
         registry.verify(home, initial, "policy")
@@ -325,75 +391,108 @@ def run_job(home, job, cfg, progress, stop):
     supervised = cfg["kind"] == "policy"
     args = SimpleNamespace(batch=cfg["batch"], step=cfg["trajectory_step"], search=search or supervised,
                            rgsc=search and cfg["rgsc"])
-    pool = {}
+    stones = home.name in ("go", "gomoku")
+    legacy = job/"trajectory.pt"
+    signature = registry.digest(job/"config.json")
+    checkpoint = max((p for p in job.glob("*/train.pt") if p.parent.name.isdecimal()),
+                     key=lambda p: int(p.parent.name), default=legacy)
+    pool, cursor, status = {}, {}, {}
     completed = 0
     if checkpoint.exists():
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if checkpoint != legacy:
+            if state.get("config") != signature or state.get("round") != int(checkpoint.parent.name):
+                raise ValueError("训练检查点和任务配置不匹配")
+            cursor, status = state["cursor"], state["status"]
+            torch.set_rng_state(state["torch_rng"])
+            if device.type == "cuda" and state["cuda_rng"] is not None:
+                torch.cuda.set_rng_state(state["cuda_rng"], device)
         net.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         rng.set_state(state["rng"])
-        completed = state["round"]
+        completed = state["round"] - int(not state.get("finished", True))
         pool = state.get("regret_pool", {})
-        if "metrics" in state:
-            journal(state["metrics"])
+        if state.get("metrics"):
+            stats = state["metrics"]
+            if completed < count:
+                journal(stats)
         del state
 
+    if stop():
+        raise InterruptedError
     for number in range(completed+1, count+1):
-        if stop():
-            raise InterruptedError
-        progress(phase="generate", round=number, games=0, rows=0, requests=0, proofs=0, ply=0,
-                 target=cfg["games"], device=device.type, train_devices=devices,
-                 seen=0, steps=0, loss=None, lr=cfg["lr"], update_target=0, informative_rows=0,
-                 results={}, truncated_rate=None, action_ce=None, rcas_reply_rows=None, eval_skipped=False)
-        if supervised:
-            stats = pretrain_epoch(home, net, opt, cfg, args, rng, number, progress, stop)
-        else:
-            start = time.perf_counter()
-            if search:
-                from . import stone_play
-                rows, games, stats = stone_play.collect(net, cfg, number, pool, stop, progress)
-            else:
-                rows, games, stats = collect(net, cfg["games"], cfg["plies"], rng,
-                                             check_wins=cfg["check_wins"], stop=stop, progress=progress)
-            stats.update(round=number, games=len(games), collect_s=time.perf_counter()-start,
-                         truncated_rate=stats["results"].get("*", 0)/len(games))
-            progress(**stats)
-            if not rows:
-                raise ValueError("本轮对局全部截断，请增加每局半回合上限后新建任务")
+        if stones:
+            target = job/str(number)/"train.pt"
+            writer = optimizer.Checkpoints(target, cfg["keep_checkpoints"],
+                                           status.get("steps") if target == checkpoint else None, job)
+
+        def save(metrics=None):
+            writer.save(dict(schema=1, config=signature, round=number, finished=metrics is not None,
+                             model=net.state_dict(), optimizer=opt.state_dict(), rng=rng.get_state(),
+                             torch_rng=torch.get_rng_state(), regret_pool=pool, metrics=metrics,
+                             cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                             steps=status["steps"], seen=status["seen"], status=status, cursor=cursor))
+
+        def report(**data):
+            status.update(data)
+            progress(**data)
+            if (stones and data.get("steps") and cfg["save_every"]
+                    and data["steps"] % cfg["save_every"] == 0):
+                save()
+
+        if not cursor:
+            status = dict(phase="train" if supervised else "generate", round=number, games=0, rows=0,
+                          requests=0, proofs=0, ply=0, target=cfg["games"], seen=0, steps=0, loss=None,
+                          lr=cfg["lr"], update_target=0, informative_rows=0, results={}, truncated_rate=None,
+                          action_ce=None, rcas_reply_rows=None, eval_skipped=False)
+        status.update(device=device.type, train_devices=devices)
+        progress(**status)
+        try:
             if stop():
                 raise InterruptedError
-            progress(phase="train", update_target=(len(rows)+args.batch-1)//args.batch)
-            start = time.perf_counter()
-            stats.update(update(net, opt, rows, args, rng, stop=stop, progress=progress))
-            stats.update(fit_s=time.perf_counter()-start, seen=len(rows))
-            del rows, games
+            if supervised:
+                stats = pretrain_epoch(home, net, opt, cfg, args, rng, number, report, stop, cursor)
+            else:
+                stats = selfplay_round(net, opt, cfg, args, rng, number, pool, report, stop, cursor)
+        except InterruptedError:
+            if stones:
+                save()
+            raise
+        cursor = {}
+        status.update(stats)
         progress(**stats)
-        if stop():
-            raise InterruptedError
-        if number < count:
-            with atomic_output(checkpoint) as tmp:
+        halt = stop()
+        if stones:
+            if halt or number == count or (cfg["save_epochs"] and number % cfg["save_epochs"] == 0):
+                save(stats)
+        elif number < count:
+            with atomic_output(legacy) as tmp:
                 torch.save(dict(round=number, model=net.state_dict(), optimizer=opt.state_dict(),
                                 rng=rng.get_state(), metrics=stats, regret_pool=pool), tmp)
-        else:
-            progress(phase="export")
-            if stop():
-                raise InterruptedError
-            with tempfile.TemporaryDirectory(dir=job) as tmp:
-                folder = Path(tmp)
-                net.cpu().eval()
-                torch.save(net.state_dict(), folder/"weights.pt")
-                checked = policy.export(net, folder/"model.onnx")
-                if stop():
-                    raise InterruptedError
-                method = cfg["algorithm"] if search else ("supervised" if supervised else "trajectory")
-                info = dict(key=key, variant=home.name, kind="policy", training_method="rgsc" if args.rgsc else method,
-                            algorithm=cfg["algorithm"] if search else None,
-                            id=checked["policy_id"], validation=checked, created=time.time(),
-                            metrics=stats, parent=cfg["baseline"], architecture=net.architecture,
-                            sha256={k: registry.digest(folder/k) for k in registry.FILES["policy"]})
-                registry.write(folder/"version.json", info)
-                with registry.exclusive(home):
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    folder.rename(destination)
-            progress(candidate=key, candidate_id=checked["policy_id"], eval_skipped=True)
-        journal(stats)
+        if halt:
+            raise InterruptedError
+        if number < count:
+            journal(stats)
+
+    progress(phase="export")
+    if stop():
+        raise InterruptedError
+    with tempfile.TemporaryDirectory(dir=job) as tmp:
+        folder = Path(tmp)
+        net.cpu().eval()
+        torch.save(net.state_dict(), folder/"weights.pt")
+        checked = policy.export(net, folder/"model.onnx")
+        if stop():
+            raise InterruptedError
+        method = cfg["algorithm"] if search else ("supervised" if supervised else "trajectory")
+        info = dict(key=key, variant=home.name, kind="policy", training_method="rgsc" if args.rgsc else method,
+                    algorithm=cfg["algorithm"] if search else None,
+                    id=checked["policy_id"], validation=checked, created=time.time(),
+                    metrics=stats, parent=cfg["baseline"], architecture=net.architecture,
+                    sha256={k: registry.digest(folder/k) for k in registry.FILES["policy"]})
+        registry.write(folder/"version.json", info)
+        with registry.exclusive(home):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            folder.rename(destination)
+    progress(candidate=key, candidate_id=checked["policy_id"], eval_skipped=True)
+    journal(stats)

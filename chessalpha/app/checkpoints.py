@@ -28,7 +28,7 @@ def catalog(home):
             continue
         cfg = registry.read(job / "config.json", {})
         if (cfg.get("uid") != job.name or cfg.get("variant") != home.name
-                or cfg.get("kind") not in ("nnue", "policy", "rounds")):
+                or cfg.get("kind") not in ("nnue", "policy", "rounds", "trajectory")):
             continue
         kind = "nnue" if cfg["kind"] == "nnue" else "policy"
         route = cfg.get("algorithm", "puct") if cfg["kind"] == "rounds" else None

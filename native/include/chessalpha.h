@@ -77,6 +77,25 @@ CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
 /* Diagnostic feature indices and full / incremental FP32 scores. */
 CA_API int32_t CA_CALL ca_game_evaluate(const ca_game*, char*, uint64_t, uint64_t*);
 /* Policy planes, legal actions and optional diagnostic model output. */
+/* Native intersection boards and resumable batched search. All float
+ * buffer lengths are element counts. Only cancel may race a running tree. */
+typedef struct ca_stones ca_stones;
+typedef struct ca_stone_tree ca_stone_tree;
+CA_API int32_t CA_CALL ca_stones_create(const char*,ca_stones**);
+CA_API int32_t CA_CALL ca_stones_destroy(ca_stones*);
+CA_API int32_t CA_CALL ca_stones_move(ca_stones*,int32_t); /* -1 undo */
+CA_API int32_t CA_CALL ca_stones_read(const ca_stones*,int32_t,char*,uint64_t,uint64_t*);
+CA_API int32_t CA_CALL ca_stones_encode(const ca_stones*,float*,uint64_t);
+CA_API int32_t CA_CALL ca_stone_tree_create(const ca_stones*,const ca_runtime*,const char*,ca_stone_tree**);
+CA_API int32_t CA_CALL ca_stone_tree_destroy(ca_stone_tree*);
+CA_API int32_t CA_CALL ca_stone_tree_run(ca_stone_tree*);
+CA_API int32_t CA_CALL ca_stone_tree_cancel(ca_stone_tree*);
+/* row >= 0: pending move path. -1: final report. -2: compact training target. */
+CA_API int32_t CA_CALL ca_stone_tree_read(const ca_stone_tree*,int32_t,char*,uint64_t,uint64_t*);
+/* External training alternates inputs [N,6,H,W] with predictions
+ * [N,2+actions] containing value, batch size and dense logits or priors. */
+CA_API int32_t CA_CALL ca_stone_tree_inputs(const ca_stone_tree*,float*,uint64_t,uint32_t*);
+CA_API int32_t CA_CALL ca_stone_tree_feed(ca_stone_tree*,const double*,uint64_t,int32_t);
 /* Six row-major planes supplied by the intersection rules adapter. */
 CA_API int32_t CA_CALL ca_placement_policy(const ca_runtime*, const char*, const float*, uint64_t,
                                            char*, uint64_t, uint64_t*);

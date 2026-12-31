@@ -6,6 +6,7 @@
 #include "pipeline/dataset.hpp"
 #include "pipeline/notation.hpp"
 #include "pipeline/selfplay.hpp"
+#include "stones/search.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,8 @@ struct ca_runtime {
     ca::Scheduler scheduler;
     explicit ca_runtime(int threads):scheduler(threads) {}
 };
+struct ca_stones:ca::stones::Board {using Board::Board;};
+struct ca_stone_tree:ca::stones::Search {using Search::Search;};
 struct ca_dataset {
     ca_runtime* parent;
     std::variant<ca::Dataset,ca::replay::Reader> reader;
@@ -308,6 +311,105 @@ int32_t CA_CALL ca_game_encode(const ca_game* g,ca_tensor* out,uint32_t check_wi
             if (check_wins) write_json(Json::array({actions,wins}),dst,size,needed);
             else write_json(actions,dst,size,needed);
         },board);
+    });
+}
+
+int32_t CA_CALL ca_stones_create(const char* raw,ca_stones** out) {
+    return protect([&] {
+        require(out,"null stone board");
+        *out=nullptr;
+        auto j=parse(raw,{"go","board","turn","passes"});
+        *out=new ca_stones(j.at("go").get<bool>(),j.at("board").get<std::string>(),
+                           limit(j,"turn",0,0,1),limit(j,"passes",0,0,2));
+    });
+}
+int32_t CA_CALL ca_stones_destroy(ca_stones* b) {delete b;return CA_OK;}
+int32_t CA_CALL ca_stones_move(ca_stones* b,int32_t move) {
+    return protect([&] {
+        require(b,"null stone board");
+        if (move==-1) b->undo(); else b->play(move);
+    });
+}
+int32_t CA_CALL ca_stones_read(const ca_stones* b,int32_t mode,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(b && needed && (dst || !size),"invalid stone board");
+        Json data;
+        if (mode==0) {
+            std::string board(b->cells,'.');
+            for (int i=0;i<b->cells;++i) if (b->at(i)>=0) board[i]=b->at(i)?'x':'X';
+            data={{"board",board},{"turn",b->pos().turn?"b":"w"},{"passes",b->pos().passes},
+                  {"result",!b->outcome?"*":b->outcome==1?"1-0":b->outcome==-1?"0-1":"1/2-1/2"},
+                  {"reason",!b->outcome?"ongoing":b->go?"area":b->outcome==2?"full":"five"}};
+            if (b->go && b->outcome) {
+                auto& s=b->final_score;
+                data["points"]={s.black,s.white};
+                Json life={{"alive",Json::array()},{"dead",Json::array()},{"unsettled",Json::array()}};
+                for (int i=0;i<b->cells;++i) if (b->at(i)>=0)
+                    life[s.alive[i]?"alive":s.dead[i]?"dead":"unsettled"].push_back(b->text(i));
+                data["life"]=std::move(life);
+            }
+        } else if (mode==1) {
+            std::vector<double> scores;
+            auto actions=b->actions(&scores);
+            data=Json::array();
+            for (size_t i=0;i<actions.size();++i) data.push_back({b->text(actions[i]),scores[i]});
+        } else if (mode==2 || mode==3) {
+            data=Json::array();
+            if (!b->outcome) for (int i:b->forced(mode==3)) data.push_back(b->text(i));
+        } else throw std::invalid_argument("invalid stone read");
+        write_json(data,dst,size,needed);
+    });
+}
+int32_t CA_CALL ca_stones_encode(const ca_stones* b,float* dst,uint64_t length) {
+    return protect([&] {
+        require(b && dst && length==uint64_t(6*b->cells),"invalid observation buffer");
+        b->encode(dst,b->actions());
+    });
+}
+int32_t CA_CALL ca_stone_tree_create(const ca_stones* b,const ca_runtime* runtime,const char* raw,
+                                     ca_stone_tree** out) {
+    return protect([&] {
+        require(out,"null tree pointer");
+        *out=nullptr;
+        require(b && raw,"invalid stone tree");
+        ca::pv::Service service;
+        if (runtime) service=b->go?runtime->go:runtime->gomoku;
+        *out=new ca_stone_tree(*b,Json::parse(raw),std::move(service));
+    });
+}
+int32_t CA_CALL ca_stone_tree_destroy(ca_stone_tree* t) {delete t;return CA_OK;}
+int32_t CA_CALL ca_stone_tree_run(ca_stone_tree* t) {
+    return protect([&] {require(t,"null tree");t->run();});
+}
+int32_t CA_CALL ca_stone_tree_cancel(ca_stone_tree* t) {
+    return protect([&] {require(t,"null tree");t->cancel();});
+}
+int32_t CA_CALL ca_stone_tree_inputs(const ca_stone_tree* t,float* out,uint64_t length,uint32_t* count) {
+    return protect([&] {
+        require(t && out && count,"invalid stone inputs");
+        size_t stride=6*t->cells();
+        require(length>=stride*t->pending.size(),"short observation buffer");
+        for (auto& leaf:t->pending) {
+            require(leaf.input.size()==stride,"no external observations");
+            std::copy(leaf.input.begin(),leaf.input.end(),out);
+            out+=stride;
+        }
+        *count=uint32_t(t->pending.size());
+    });
+}
+int32_t CA_CALL ca_stone_tree_feed(ca_stone_tree* t,const double* values,uint64_t length,int32_t logits) {
+    return protect([&] {require(t,"null tree");t->feed(values,length,logits!=0);});
+}
+int32_t CA_CALL ca_stone_tree_read(const ca_stone_tree* t,int32_t row,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(t && needed && (dst || !size),"invalid stone tree output");
+        if (row==-1 || row==-2) write_json(t->report(row==-2),dst,size,needed);
+        else {
+            require(row>=0 && size_t(row)<t->pending.size(),"invalid leaf row");
+            Json path=Json::array();
+            for (auto* edge:t->pending[row].path) path.push_back(edge->action);
+            write_json(path,dst,size,needed);
+        }
     });
 }
 

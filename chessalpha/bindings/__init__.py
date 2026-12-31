@@ -90,6 +90,21 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_job_wait": [handle, C.c_uint32],
         "ca_job_destroy": [handle],
     }
+    if hasattr(dll, "ca_stones_create"):
+        signatures.update(
+            ca_stones_create=[string, C.POINTER(handle)],
+            ca_stones_destroy=[handle],
+            ca_stones_move=[handle, C.c_int32],
+            ca_stones_read=[handle, C.c_int32, *output],
+            ca_stones_encode=[handle, C.POINTER(C.c_float), C.c_uint64],
+            ca_stone_tree_create=[handle, handle, string, C.POINTER(handle)],
+            ca_stone_tree_destroy=[handle],
+            ca_stone_tree_run=[handle],
+            ca_stone_tree_cancel=[handle],
+            ca_stone_tree_read=[handle, C.c_int32, *output],
+            ca_stone_tree_inputs=[handle, C.POINTER(C.c_float), C.c_uint64, C.POINTER(C.c_uint32)],
+            ca_stone_tree_feed=[handle, C.POINTER(C.c_double), C.c_uint64, C.c_int32],
+        )
     if hasattr(dll, "ca_placement_policy"):
         signatures["ca_placement_policy"] = [handle, string, C.POINTER(C.c_float), C.c_uint64, *output]
         if hasattr(dll, "ca_placement_batch"):
@@ -196,8 +211,8 @@ class Runtime(_Resource):
             raise ValueError("invalid inference GPU index")
         self._leaf_batch = min(64, batch_size or min(8, threads)) if inference_gpu >= 0 else 1
         self._placement = set(policies or {}) & {"go", "gomoku"}
-        if self._placement and self._leaf_batch > 1 and not hasattr(dll, "ca_placement_batch"):
-            raise VersionError("请重新构建引擎以启用围棋和五子棋批量推理")
+        if self._placement and not hasattr(dll, "ca_stone_tree_create"):
+            raise VersionError("请重新构建引擎以启用围棋和五子棋原生搜索")
         if self._placement and not hasattr(dll, "ca_placement_policy"):
             raise VersionError("请重新构建引擎以启用围棋和五子棋策略")
         if policies:
@@ -253,7 +268,7 @@ class Runtime(_Resource):
                 self._open()
                 return StoneGame(variant, start, moves, rules,
                                  self._placement_policy if variant in self._placement else None,
-                                 self._placement_batch if variant in self._placement else None, self._leaf_batch)
+                                 leaf_batch=self._leaf_batch, runtime=self)
         config = {"schema": 1, "variant": variant, "start": start, "moves": list(moves)}
         if rules is not None:
             config["rules"] = rules

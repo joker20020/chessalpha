@@ -57,25 +57,35 @@ def regret_targets(qs, rewards):
     return targets
 
 
-def _game(variant, cfg, rng, pool, start):
-    opening = pool.sample(rng) if pool else ()
-    game = StoneGame(variant, start=start, moves=opening)
-    moves, samples, qs = [], [], []
-    best = None
+def _game(variant, cfg, rng, pool, start, slot):
+    if not slot:
+        slot.update(opening=pool.sample(rng) if pool else (), moves=[], samples=[], qs=[])
+    else:
+        rng.setstate(slot["rng"])
+    opening, moves = slot["opening"], slot["moves"]
+    samples, qs, best = slot["samples"], slot["qs"], slot.get("best")
+    game = StoneGame(variant, start=start, moves=(*opening, *moves))
 
     def observe(board, pred):
         nonlocal best
-        if board.history and "rgsc" in pred:
+        if "rgsc" in pred:
             value, rank = pred["rgsc"]
             if not best or rank > best[0]:
-                best = rank, value, tuple(m for m, _, _ in board.history)
+                history = board.history
+                if history:
+                    best = rank, value, tuple(m for m, _, _ in history)
 
     while game.result == "*" and len(moves) < cfg["plies"]:
-        planes, actions = game.observation()
-        report = yield from tree(game, cfg, rng=rng, observe=observe if pool and not opening else None)
-        target = torch.tensor([e["pi"] for e in report["visits"]])
+        # Only completed plies are committed. Recreate the in-flight native tree
+        # from this boundary and its original exploration stream on resume.
+        slot.update(rng=rng.getstate(), best=best, visits=0)
+        planes = torch.empty(policy.SHAPES[variant][:3], dtype=torch.float32)
+        actions = game.encode_into(planes)
+        report = yield from tree(game, cfg, rng=rng, observe=observe if pool and not opening else None,
+                                 compact=True)
+        target = torch.tensor(report["target"])
         move = report["bestmove"]
-        samples.append((torch.tensor(planes).view(*policy.SHAPES[variant][:3]),
+        samples.append((planes,
                         torch.tensor(list(actions.values())), target, list(actions).index(move),
                         False, game.turn))
         moves.append(move)
@@ -95,53 +105,79 @@ def _game(variant, cfg, rng, pool, start):
 
 @torch.no_grad()
 def _predict(net, boards, ranked):
-    planes, actions = zip(*(board.observation() for board in boards))
-    x = torch.tensor(planes, device=next(net.parameters()).device).view(-1, *policy.SHAPES[net.variant][:3])
+    # Native leaves supply contiguous CPU planes. Keep dense outputs until
+    # the tree masks illegal actions and normalizes the legal logits.
+    x = torch.stack([torch.frombuffer(board.planes, dtype=torch.float32) for board in boards])
+    x = x.view(-1, *policy.SHAPES[net.variant][:3]).to(next(net.parameters()).device)
     h = net.body(x)
-    logits = net.policy(h).cpu()
+    logits = net.policy(h)
     wdl = net.value(h).softmax(1)
-    values = (wdl[:, 0]-wdl[:, 2]).tolist()
+    values = wdl[:, :1] - wdl[:, 2:3]
+    dense = torch.cat((values, torch.full_like(values, len(boards)), logits), dim=1)
+    rows = dense.to(device="cpu", dtype=torch.float64).numpy()
     regrets = net.rgsc(h).tolist() if ranked else None
-    for i, legal in enumerate(actions):
-        p = logits[i, list(legal.values())].softmax(0).tolist()
-        pred = dict(priors=dict(zip(legal, p)), value=values[i], policy_id="training")
+    for i, row in enumerate(rows):
+        pred = dict(dense=row, policy_id="training")
         if ranked:
             pred["rgsc"] = regrets[i]
         yield pred
 
 
-def collect(net, cfg, number, entries, stop, progress):
+def collect(net, cfg, number, entries, stop, progress, *, state=None):
     net.eval()
     pool = RegretPool(cfg, entries) if cfg["rgsc"] else None
     ranked = bool(pool and int(net.rgsc.updates))
-    rows, records = [], []
-    batches = requests = 0
+    if state is None:
+        state = {}
+    rows, records = state.setdefault("rows", []), state.setdefault("records", [])
+    batches, requests = state.get("batches", 0), state.get("requests", 0)
+    wave = state.setdefault("wave", {})
     # Use small waves so later games in this round can restart from earlier ones.
     width = min(cfg["batch"], cfg["games"], 32)
     if pool:
         width = min(width, max(1, cfg["games"]//2))
-    for offset in range(0, cfg["games"], width):
+    while len(records) < cfg["games"]:
+        if not wave:
+            for i in range(len(records), min(len(records)+width, cfg["games"])):
+                wave[i] = {}
         pending = {}
-        for i in range(offset, min(offset+width, cfg["games"])):
+        slots = {}
+        for i, slot in wave.items():
             rng = Random(cfg["seed"] + number*cfg["games"] + i)
-            job = _game(net.variant, cfg, rng, pool, cfg["starts"][i % len(cfg["starts"])])
+            job = _game(net.variant, cfg, rng, pool, cfg["starts"][i % len(cfg["starts"])], slot)
+            slots[job] = i
+            visits = slot.get("visits", 0)
             pending[job] = next(job)
-        while pending:
+            slot["visits"] = visits
+        # Rebuild pending trees in aligned batches, without charging those
+        # evaluations twice or resampling an RGSC opening.
+        for remaining in range(max(slot["visits"] for slot in wave.values()), 0, -1):
             if stop():
                 raise InterruptedError
-            if batches % 128 == 0:
+            jobs = [j for j in pending if wave[slots[j]]["visits"] >= remaining]
+            predictions = _predict(net, [pending[j] for j in jobs], ranked)
+            for job, prediction in zip(jobs, predictions):
+                pending[job] = job.send(prediction)
+        while pending:
+            if batches % 32 == 0:
                 progress(games=len(records), requests=requests, batches=batches, rows=len(rows))
+            if stop():
+                progress(games=len(records), requests=requests, batches=batches, rows=len(rows))
+                raise InterruptedError
             batches += 1
             requests += len(pending)
+            state.update(batches=batches, requests=requests)
             predictions = _predict(net, list(pending.values()), ranked)
             for job, prediction in zip(list(pending), predictions):
+                i = slots[job]
+                wave[i]["visits"] += 1
                 try:
                     pending[job] = job.send(prediction)
                 except StopIteration as done:
                     samples, record = done.value
                     rows.extend(samples)
                     records.append(record)
-                    del pending[job]
+                    del pending[job], wave[i]
     stats = dict(requests=requests, batches=batches, rows=len(rows), algorithm=cfg["algorithm"],
                  moves=sum(len(g["moves"]) for g in records), results=dict(Counter(g["result"] for g in records)))
     if pool:

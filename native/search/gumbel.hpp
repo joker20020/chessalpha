@@ -64,11 +64,21 @@ struct Gumbel {
                 return count(a)<count(b);
             })];
         }
+        return *pick(node,c,[](const auto&){return true;});
+    }
+    template<class Node,class Available>
+    static auto* pick(Node& node,const Config& c,Available available) {
+        auto& edges=node.edges;
         auto ps=policy(node,c);
         int total=1;
         for (auto& e:edges) total+=e.n+e.i;
-        for (size_t i=0;i<edges.size();++i) ps[i]-=double(edges[i].n+edges[i].i)/total;
-        return edges[std::max_element(ps.begin(),ps.end())-ps.begin()];
+        decltype(&edges.front()) best=nullptr;
+        double high=-INFINITY;
+        for (size_t i=0;i<edges.size();++i) if (available(edges[i])) {
+            double score=ps[i]-double(edges[i].n+edges[i].i)/total;
+            if (!best || score>high) {high=score;best=&edges[i];}
+        }
+        return best;
     }
 };
 } // namespace ca::mcts

@@ -1,4 +1,5 @@
 #include "core/position.hpp"
+#include "stones/board.hpp"
 #include "search/alpha_beta.hpp"
 #include <iostream>
 #include <random>
@@ -111,7 +112,56 @@ void quantized_layers() {
     }
 }
 
+void stone_roundtrip(bool go) {
+    using ca::stones::Board;
+    std::mt19937 rng(7812);
+    int n=go?361:225;
+    Board b(go,std::string(n,'.'),0,0);
+    // Check incremental chain membership and liberties against a fresh
+    // flood fill. Compare liberties via contents, never via chain indices.
+    auto verify=[&] {
+        std::string layout(n,'.');
+        for (int i=0;i<n;++i) if (b.at(i)>=0) layout[i]=b.at(i)?'x':'X';
+        Board rebuilt(go,layout,b.pos().turn,b.pos().passes);
+        REQUIRE(rebuilt.outcome==b.outcome);
+        if (!go) return;
+        REQUIRE(rebuilt.pos().key==b.pos().key);
+        for (int i=0;i<n;++i) if (b.at(i)>=0) {
+            auto& expected=rebuilt.chains[rebuilt.group[i]];
+            auto& actual=b.chains[b.group[i]];
+            REQUIRE(expected.stones==actual.stones && expected.libs==actual.libs);
+            REQUIRE(expected.key==actual.key);
+        }
+    };
+    for (int trial=0;trial<4;++trial) {
+        std::vector<std::vector<int>> legal;
+        for (int ply=0;ply<410 && !b.outcome;++ply) {
+            legal.push_back(b.actions());
+            auto& moves=legal.back();
+            REQUIRE(!moves.empty());
+            b.play(moves[rng()%moves.size()]);
+            verify();
+        }
+        while (!legal.empty()) {
+            b.undo();
+            REQUIRE(b.actions()==legal.back());
+            verify();
+            legal.pop_back();
+        }
+        REQUIRE(b.changes.empty());
+        REQUIRE(b.seen.size()==size_t(go));
+    }
+    if (go) {
+        // Simulate a Zobrist collision. A different board is still legal.
+        b.seen.emplace(b.geo.keys[0],0);
+        ca::stones::Board::Placement m;
+        REQUIRE(b.legal(0,m));
+    }
+}
+
 int main() try {
+    stone_roundtrip(true);
+    stone_roundtrip(false);
     quantized_layers();
     perft<ca::Chess>({1,20,400,8902,197281});
     perft<ca::Xiangqi>({1,44,1920,79666,3290240});

@@ -901,6 +901,7 @@ def execute(home, uid):
 
 def main():
     import json
+    import signal
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=default_root())
@@ -933,10 +934,20 @@ def main():
     home = namespace(opts.pop("root"), opts.pop("variant"))
     worker = opts.pop("worker")
     uid = opts.pop("resume") or create(home, **opts)
+    stop_file = job_dir(home, uid) / "stop"
     if not worker:
-        (job_dir(home, uid) / "stop").unlink(missing_ok=True)
+        stop_file.unlink(missing_ok=True)
     print(f"job {uid}", flush=True)
-    print(json.dumps(execute(home, uid)))
+    if worker or home.name not in ("go", "gomoku"):
+        print(json.dumps(execute(home, uid)))
+        return
+    # Ctrl+C must not interrupt AdamW between a parameter write and the
+    # matching cursor advance. Use the same cooperative stop as the GUI.
+    previous = signal.signal(signal.SIGINT, lambda *_: stop_file.touch())
+    try:
+        print(json.dumps(execute(home, uid)))
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 if __name__ == "__main__":

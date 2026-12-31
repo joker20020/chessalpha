@@ -329,7 +329,8 @@ PX0_NETWORK = dict(model_channels=128, model_blocks=10, se_ratio=8, compact_poli
                    policy_channels=32, value_channels=8, value_hidden=128, wdl=True, moves_left=True)
 TRAJECTORY_FIELDS = ("rounds", "games", "plies", "batch", "lr", "train_threads", "seed",
                      "model_channels", "model_blocks", "se_ratio", "policy_channels", "value_channels",
-                     "value_hidden", "check_wins", "trajectory_step")
+                     "value_hidden", "check_wins", "trajectory_step",
+                     "save_every", "save_epochs", "keep_checkpoints")
 group("单轨迹自博弈", ("trajectory",),
       ("check_wins", "优先走一步胜着", True),
       ("trajectory_step", "策略改进步长", 1., POSITIVE, 1.))
