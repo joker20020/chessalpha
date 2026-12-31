@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..bindings import Runtime, StateError
 from .labels import annotate
+from .settings import MAX_DEPTH
 
 
 @contextmanager
@@ -165,7 +166,7 @@ def prepare(
         not 0 <= valid < 1
         or label_games < 0
         or (cache and Path(cache).resolve() in (Path(source).resolve(), Path(output).resolve()))
-        or not 0 <= depth <= 64
+        or not 0 <= depth <= MAX_DEPTH
         or Path(source).resolve() == Path(output).resolve()
         or (teacher and Path(teacher).resolve() == Path(output).resolve())
     ):

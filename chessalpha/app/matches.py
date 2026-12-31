@@ -9,7 +9,7 @@ from threading import Condition, Event, Thread
 from time import perf_counter
 
 from ..training import arena, registry, settings
-from . import checkpoints
+from . import checkpoints, gpu
 from .library import labels, model_catalog
 
 BASELINES = ("random", "fast_mcts")
@@ -51,7 +51,7 @@ def baseline_budget(value):
     return int(digits) if len(digits) < 16 else digits
 
 
-def player(data, available, stones=False):
+def player(data, available, stones=False, shared_count=None):
     if stones and isinstance(data, dict) and data.get("mode") == "pattern":
         if data.get("nnue") or data.get("policy"):
             raise ValueError("棋形评估不使用模型")
@@ -69,8 +69,8 @@ def player(data, available, stones=False):
             raise ValueError("基线不使用模型")
         if mode == "fast_mcts":
             config = dict(mode=mode, nnue=None, policy=None, names={})
-            budget = baseline_budget(data.get("simulations"))
-            if budget:
+            budget = baseline_budget(data.get("simulations")) if shared_count is None else shared_count
+            if budget or shared_count is not None:
                 config["simulations"] = budget
             return config
         seed = number(data, "seed", 0, 2**31 - 1) if "seed" in data else SystemRandom().randrange(2**31)
@@ -79,7 +79,7 @@ def player(data, available, stones=False):
     if mode in ("ab", "hybrid"):
         options["depth"] = number(data, "depth", 1, 32)
     if mode in ("puct", "hybrid"):
-        options["simulations"] = number(data, "simulations", 1, 1000000)
+        options["simulations"] = number(data, "simulations", 1, 1000000) if shared_count is None else shared_count
     if mode == "puct":
         route = data.get("algorithm", "puct")
         if route not in settings.ALGORITHMS:
@@ -91,8 +91,7 @@ def player(data, available, stones=False):
             if "choices" in spec:
                 if value not in spec["choices"]:
                     raise ValueError("双树调度无效")
-            elif ((type(value) is not int if spec["integer"] else type(value) not in (int, float))
-                  or not spec["min"] <= value <= spec["max"]):
+            elif not settings.valid_number(spec, value):
                 raise ValueError(spec["label"] + " 超出范围")
             options[k] = value
     selection = {}
@@ -122,7 +121,7 @@ def player(data, available, stones=False):
         for field in ("moves_left_bonus", "draw_bias"):
             spec = settings.FIELDS[field]
             value = data.get(field, spec["default"])
-            if type(value) not in (float, int) or not spec["min"] <= value <= spec["max"]:
+            if not settings.valid_number(spec, value):
                 raise ValueError(spec["label"] + " 超出范围")
             options[field] = value
     return {**options, **selection, "names": names}
@@ -142,6 +141,17 @@ class Match:
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
         searches = any(isinstance(p, dict) and p.get("mode") not in ("random", "direct", "pattern") for p in players)
+        budget = params.get("budget", "both")
+        if budget != "both":
+            if not all(isinstance(p, dict) and (p.get("mode") in ("hybrid", "fast_mcts") or
+                       p.get("mode") == "puct" and p.get("algorithm", "puct") in ("puct", "gumbel"))
+                       for p in players):
+                raise ValueError("独立评测预算需要双方均使用 PUCT、Gumbel 或混合搜索")
+        count = number(params, "simulations", 1, 1000000) if budget == "simulations" else 0
+        ms = number(params, "time_ms", 10, 60000) if searches and budget != "simulations" else 250
+        ms, count = arena.limits(budget, ms, count)
+        device = number(params, "inference_gpu", -1, 127) if "inference_gpu" in params else -1
+        batch = number(params, "inference_batch", 0, 64) if "inference_batch" in params else 0
         model_players = [p for p in players if isinstance(p, dict) and p.get("mode") not in (*BASELINES, "pattern")]
         available = {m["key"]: m for m in catalog(self.home)} if model_players else {}
         needs_export = any(
@@ -156,10 +166,13 @@ class Match:
             "start": start,
             "games": games,
             "threads": number(params, "threads", 1, 8) if searches and not stones else 1,
-            "time_ms": number(params, "time_ms", 10, 60000) if searches else 250,
+            "budget": budget, "time_ms": ms, "simulations": count,
+            "inference_gpu": device, "inference_batch": batch,
             "plies": number(params, "plies", 1, 1024),
-            "players": [player(p, available, stones) for p in players],
+            "players": [player(p, available, stones, None if budget == "both" else count) for p in players],
         }
+        if device >= 0 and not any(p["policy"] for p in self.config["players"]):
+            raise ValueError("GPU 推理需要选择策略模型")
         self.condition = Condition()
         self.records = []
         self.worker = Thread(target=self._run, daemon=True)
@@ -169,14 +182,15 @@ class Match:
         self.exports = {}
         self.paths = []
         try:
-            if needs_export:
+            if needs_export or device >= 0:
                 if interpreter is None:
-                    raise ValueError("测试检查点需要训练组件")
+                    raise ValueError("GPU 推理需要 CUDA 训练组件" if device >= 0 else "测试检查点需要训练组件")
                 self.python = interpreter()
+            if needs_export:
                 self.temp = TemporaryDirectory(dir=self.home, prefix=".match-")
                 self.resources.callback(self.temp.cleanup)
                 self._freeze(snapshots)
-            else:
+            elif device < 0:
                 self._prepare()
         except Exception:
             self.resources.close()
@@ -221,7 +235,13 @@ class Match:
             config = None
             if p.get("algorithm", "") in ("athenan", "athenan_plus", "rcas"):
                 config = dict(settings.defaults("policy"), inference_batch=32)
-            if self.exports:
+            device = self.config["inference_gpu"]
+            if device >= 0 and p["policy"]:
+                paths = self.paths[i] if self.exports else registry.models(self.home, {k: p[k] for k in ("nnue", "policy")})
+                batch = gpu.batch_limit(self.home.name, p.get("algorithm", p["mode"]), threads,
+                                        self.config["inference_batch"])
+                engine = gpu.Engine(self.python, self.home, paths, threads, device, batch)
+            elif self.exports:
                 engine = arena.engine_from_paths(self.home, self.paths[i], threads, config)
             else:
                 engine = arena.engine(self.home, {k: p[k] for k in ("nnue", "policy")}, threads, config)
@@ -246,7 +266,10 @@ class Match:
                 raise InterruptedError
             self.data.update(
                 state="running", board=board, first=0, game=1, results=[], wins=[0, 0],
-                draws=0, truncated=0, stats=[dict(moves=0, elapsed_ms=0) for _ in self.config["players"]],
+                draws=0, truncated=0, stats=[
+                    dict(moves=0, elapsed_ms=0, batch_sum=0,
+                         inference_gpu=getattr(self.engines.get(i), "device", -1),
+                         inference_batch=getattr(self.engines.get(i), "batch", 0)) for i in range(2)],
             )
 
     def start(self):
@@ -288,7 +311,7 @@ class Match:
     def _run(self):
         try:
             with self.resources:
-                if self.exports:
+                if self.exports or self.config["inference_gpu"] >= 0:
                     self._prepare()
                 for index in range(self.config["games"]):
                     self._game(index, self.openings[index // 2])
@@ -351,6 +374,8 @@ class Match:
                     for k in ("requests", "simulations", "ubfm_expansions", "descent_expansions"):
                         if k in report:
                             stats[k] = stats.get(k, 0) + report[k]
+                    stats["batch_sum"] += report.get("effective_batch", 1) * report.get("requests", 0)
+                    stats["effective_batch"] = stats["batch_sum"] / max(1, stats.get("requests", 0))
                     stats["moves"] += 1
                     stats["elapsed_ms"] += report["elapsed_ms"]
                     stats.update(model_id=report["model_id"], policy_id=report.get("policy_id"))
@@ -400,6 +425,7 @@ class Match:
                     report = job.poll()
                     if report["state"] == "failed":
                         raise RuntimeError(report.get("error", "搜索失败"))
+                    arena.check_budget(report, self.config["budget"], self.config["simulations"])
                     if fast:
                         # For equal visits, ordering by the value sum is equivalent to mean Q.
                         if report.get("simulations") and report.get("visits"):

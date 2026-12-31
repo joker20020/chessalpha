@@ -21,6 +21,7 @@ class Node:
         self.value = value
         self.n = [0] * len(priors)
         self.w = [0.] * len(priors)
+        self.pending = [0] * len(priors)
         self.children = {}
         self.terminal = {}
 
@@ -36,14 +37,18 @@ class Node:
                 for p, n, w in zip(self.p, self.n, self.w)]
 
     def select(self, algorithm, cfg):
-        total = sum(self.n)
+        total = sum(self.n) + sum(self.pending)
+        choices = (i for i in range(len(self.n)) if not self.pending[i] or i in self.children)
         if algorithm == "gumbel":
             improved = softmax(self.scores(cfg.get("gumbel_scale", 1.)))
-            return max(range(len(self.n)), key=lambda i: improved[i] - self.n[i] / (1 + total))
+            return max(choices, default=None,
+                       key=lambda i: improved[i] - (self.n[i] + self.pending[i]) / (1 + total))
         explore = cfg.get("cpuct", 1.5) * sqrt(total + 1)
-        return max(range(len(self.n)), key=lambda i:
-                   (self.w[i] / self.n[i] if self.n[i] else self.value)
-                   + explore * self.p[i] / (1 + self.n[i]))
+        def score(i):
+            visits = self.n[i] + self.pending[i]
+            q = (self.w[i] - self.pending[i]) / visits if visits else self.value
+            return q + explore * self.p[i] / (1 + visits)
+        return max(choices, key=score, default=None)
 
 
 def fork(game):
@@ -92,13 +97,42 @@ def _root_choices(game):
     return wins or threats
 
 
-def tree(game, cfg, *, rng=None, stop=lambda: False, observe=None):
+def _leaf(game, root, candidates, balanced, route, cfg):
+    board, node, path = fork(game), root, []
+    while True:
+        if node is root and balanced:
+            i = min(candidates, key=lambda j: node.n[j] + node.pending[j])
+            if node.pending[i] and i not in node.children:
+                return None
+        else:
+            i = node.select(route, cfg)
+            if i is None:
+                return None
+        path.append((node, i))
+        if i in node.terminal:
+            return path, None, node.terminal[i]
+        board.play(node.moves[i])
+        if board.result != "*":
+            value = {"1-0": 1., "0-1": -1., "1/2-1/2": 0.}[board.result]
+            value *= 1 if board.turn == "w" else -1
+            node.terminal[i] = value
+            return path, None, value
+        if i not in node.children:
+            return path, board, None
+        node = node.children[i]
+
+
+def tree(game, cfg, *, rng=None, stop=lambda: False, observe=None, batch_size=1):
     """Yield leaf boards, accepting legal priors and mover values via send()."""
     start = perf_counter()
     game = fork(game)
     route = cfg.get("algorithm", "puct")
     limit = cfg.get("simulations", 32)
-    if route not in ("puct", "gumbel") or type(limit) is not int or limit < 1 or game.result != "*":
+    clock_only = type(limit) is int and limit == 0 and cfg.get("time_ms", 0) > 0 and rng is None
+    if clock_only:
+        limit = float("inf")
+    valid_limit = clock_only or (type(limit) is int and limit > 0)
+    if route not in ("puct", "gumbel") or not valid_limit or game.result != "*":
         raise ValueError("请选择合法搜索路线、正模拟次数及未终局局面")
     deadline = start + cfg["time_ms"]/1000 if cfg.get("time_ms") else float("inf")
     temp = cfg.get("temperature", 1.) if rng and len(game.history) < cfg.get("temperature_plies", 20) else 0.
@@ -111,6 +145,8 @@ def tree(game, cfg, *, rng=None, stop=lambda: False, observe=None):
     if forced:
         root.p = [float(m in forced)/len(forced) for m in root.moves]
     requests, completed, depth = 1, 0, 0
+    batch_sum = 1
+    seconds_per_leaf = 0.
     halving = []
     if route == "gumbel":
         noise = [-temp * log(-log(max(1e-30, rng.random()))) if temp else 0. for _ in root.moves]
@@ -131,46 +167,65 @@ def tree(game, cfg, *, rng=None, stop=lambda: False, observe=None):
     while completed < limit and (not completed or perf_counter() < deadline) and requests < 4096:
         k, left = len(candidates), limit - completed
         rounds = max(1, ceil(log2(k)))
-        quota = min(left, k * max(1, left // (k * rounds))) if route == "gumbel" and k > 1 else left
-        for _ in range(quota):
+        until = deadline
+        if clock_only and route == "gumbel" and rounds > 1:
+            now = perf_counter()
+            until = now + (deadline - now) / rounds
+        quota = left if clock_only or route != "gumbel" or k == 1 else min(left, k * max(1, left // (k * rounds)))
+        end = completed + quota
+        while completed < end:
             if stop():
                 raise InterruptedError
-            if completed and (perf_counter() >= deadline or requests >= 4096):
+            if completed and (perf_counter() >= until or requests >= 4096):
                 break
-            node, path = root, []
-            while True:
-                if node is root and (route == "gumbel" or forced):
-                    i = min(candidates, key=node.n.__getitem__)
+            # Reserve distinct leaves before submitting one batch. Outstanding
+            # visits influence selection only, never completed Q or halving ranks.
+            wave, leaves = [], []
+            wave_size = batch_size
+            if clock_only:
+                launched = perf_counter()
+                if seconds_per_leaf:
+                    # Shrink the final batch as the round deadline approaches.
+                    wave_size = max(1, min(batch_size, int((until - launched) / seconds_per_leaf)))
+            while len(wave) < wave_size and completed + len(wave) < end and requests + len(leaves) < 4096:
+                if stop():
+                    raise InterruptedError
+                if wave and perf_counter() >= until:
+                    break
+                entry = _leaf(game, root, candidates, route == "gumbel" or forced, route, cfg)
+                if entry is None:
+                    break
+                path, board, value = entry
+                for parent, action in path:
+                    parent.pending[action] += 1
+                wave.append(entry)
+                if board is not None:
+                    leaves.append(board)
+            if leaves:
+                if batch_size == 1:
+                    predictions = iter([(yield leaves[0])])
                 else:
-                    i = node.select(route, cfg)
-                path.append((node, i))
-                if i in node.terminal:
-                    value = node.terminal[i]
-                    break
-                game.play(node.moves[i])
-                if game.result != "*":
-                    value = {"1-0": 1., "0-1": -1., "1/2-1/2": 0.}[game.result]
-                    value *= 1 if game.turn == "w" else -1
-                    node.terminal[i] = value
-                    game.undo()
-                    break
-                if i not in node.children:
-                    pred = yield game
-                    requests += 1
+                    predictions = iter((yield leaves))
+                requests += len(leaves)
+            for path, board, value in wave:
+                if board is not None:
+                    pred = next(predictions)
+                    batch_sum += pred.get("batch", 1)
                     if observe:
-                        observe(game, pred)
+                        observe(board, pred)
                     value = pred["value"]
-                    node.children[i] = Node(pred["priors"], value)
-                    break
-                node = node.children[i]
-            for node, i in reversed(path):
-                if i not in node.terminal:
-                    game.undo()
-                value = -value
-                node.n[i] += 1
-                node.w[i] += value
-            completed += 1
-            depth = max(depth, len(path))
+                    parent, action = path[-1]
+                    parent.children[action] = Node(pred["priors"], value)
+                for parent, action in reversed(path):
+                    value = -value
+                    parent.pending[action] -= 1
+                    parent.n[action] += 1
+                    parent.w[action] += value
+                completed += 1
+                depth = max(depth, len(path))
+            if clock_only and leaves:
+                sample = (perf_counter() - launched) / len(leaves)
+                seconds_per_leaf = .5 * (seconds_per_leaf + sample) if seconds_per_leaf else sample
         if route == "gumbel" and k > 1:
             rank(1 if completed == limit else (k+1)//2)
 
@@ -197,7 +252,8 @@ def tree(game, cfg, *, rng=None, stop=lambda: False, observe=None):
               for m, p, n, w, pi in zip(root.moves, root.p, root.n, root.w, target)]
     report = dict(state="done", mode="puct", algorithm=route, bestmove=pv[0], pv=pv, visits=visits,
                   score=round(100*q), value=q, root_q=sum(root.w)/completed, depth=depth,
-                  simulations=completed, requests=requests, nodes=requests, effective_batch=1,
+                  simulations=completed, requests=requests, nodes=requests, effective_batch=batch_sum / requests,
+                  plan=dict(exploration=rng is not None, simulations=cfg.get("simulations", 32), time_ms=cfg.get("time_ms", 0)),
                   model_id=data["policy_id"], policy_id=data["policy_id"], request_id=cfg.get("request_id", ""),
                   stop_reason="simulations" if completed == limit else "memory" if requests >= 4096 else "time",
                   elapsed_ms=(perf_counter()-start)*1000)
@@ -226,11 +282,16 @@ class SearchJob(AbstractContextManager):
         self.worker.start()
 
     def _run(self, game, cfg):
-        it = tree(game, cfg, stop=self.cancelled.is_set)
+        network = game.predict and not cfg.get("bootstrap")
+        batch_size = game.leaf_batch if network and game.predict_batch else 1
+        it = tree(game, cfg, stop=self.cancelled.is_set, batch_size=batch_size)
         try:
             board = next(it)
             while not self.cancelled.is_set():
-                data = board.policy() if board.predict and not cfg.get("bootstrap") else bootstrap(board)
+                if isinstance(board, list):
+                    data = game.predict_batch(board)
+                else:
+                    data = board.policy() if network else bootstrap(board)
                 board = it.send(data)
             raise InterruptedError
         except StopIteration as end:

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ..bindings import Runtime
 from ..training import registry
-from . import checkpoints, matches, search, validation
+from . import checkpoints, gpu, matches, search, validation
 from .records import Records
 from .review import Review
 from .training import Trainer
@@ -40,6 +40,8 @@ class Studio:
         self.versions = {}
         self.classical_override = None
         self.runtime = None
+        self.gpu = None
+        self.retired = []
         self.records = Records(db)
         self.emit = emit
         self.version = self.seq = 0
@@ -259,7 +261,16 @@ class Studio:
             running=self.active is not None,
         )
 
+    def _release_gpu(self):
+        if self.gpu:
+            self.retired.append(self.gpu)
+            self.gpu = None
+        if not self.watchers:
+            while self.retired:
+                self.retired.pop().close()
+
     def _reset_review(self):
+        self._release_gpu()
         snap = self.game.snapshot()
         self.play_configs[snap["variant"] in ("go", "gomoku")] = self.config
         self.review.reset(snap, self.config, self.runtime, snap["variant"] in self.policies)
@@ -281,7 +292,24 @@ class Studio:
         options = search.options(config, variant in self.policies, variant)
         if options and options["threads"] + self.review.threads > 8:
             self.review.cancel()
-        job = self.game.search(request_id=uuid4().hex, **options)
+        device = config.get("inference_gpu", -1)
+        if device >= 0 and variant in self.policies and options.get("mode") != "ab" and not options.get("bootstrap"):
+            threads = options.get("threads", 1)
+            route = options.get("fusion", {}).get("tree", {}).get("strategy", "puct") if options else "direct"
+            batch = gpu.batch_limit(variant, route, threads, config.get("inference_batch", 0))
+            if self.gpu is None:
+                home = registry.namespace(self.trainer.root, variant)
+                paths = registry.models(home, self.versions[variant])
+                paths["policy"] = self.policies[variant]
+                if variant in self.default_models and self.classical_override != variant:
+                    paths.setdefault("nnue", self.default_models[variant])
+                self.gpu = gpu.Engine(self.trainer.interpreter(), home, paths, threads, device, batch)
+            # Rebuild the complete branch, including repetition and ko history.
+            moves = [self.tree[i]["move"] for i in path(self.tree, self.cursor)]
+            with self.gpu.game(variant, start=self.start, rules=self.game.snapshot()["rules"], moves=moves) as game:
+                job = game.search(request_id=uuid4().hex, **options)
+        else:
+            job = self.game.search(request_id=uuid4().hex, **options)
         self.active = job
         self.progress = {**job.poll(), "config": self.config}
         worker = Thread(target=self._watch, args=(job, self.version, apply), daemon=True)
@@ -309,10 +337,22 @@ class Studio:
                 self.emit(snapshot)
                 if done:
                     return
-        finally:
-            job.close()
+        except RuntimeError as exc:
             with self.lock:
-                self.watchers.discard(current_thread())
+                if self.active is job:
+                    self.active = None
+                    self.progress = dict(state="failed", error=str(exc), config=self.config)
+                    self._release_gpu()
+                    self.emit(self._snapshot())
+        finally:
+            try:
+                job.close()
+            finally:
+                with self.lock:
+                    self.watchers.discard(current_thread())
+                    if not self.watchers:
+                        while self.retired:
+                            self.retired.pop().close()
 
     def dispatch(self, action, params):
         with self.lock:
@@ -464,6 +504,7 @@ class Studio:
         if self.match:
             self.match.close()
         self.game.close()
+        self._release_gpu()
         self.runtime.close()
         self.records.close()
         self.trainer.close()

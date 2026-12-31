@@ -76,7 +76,7 @@ void require(bool ok,const char* msg) {
     if (!ok) throw ApiError{CA_INVALID,msg};
 }
 
-int limit(const Json& j,const char* name,int fallback,int low,int high) {
+int limit(const Json& j,const char* name,int fallback,int low,int high=std::numeric_limits<int>::max()) {
     if (!j.contains(name)) return fallback;
     const auto& n=j.at(name);
     require(n.is_number_integer() && n>=low && n<=high,"invalid search limit");
@@ -129,7 +129,7 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
         *out=nullptr;
         auto j=parse(raw,{"threads","models","policies","ort","batch_size","queue_size","batch_us",
                           "inference_gpu","inference_gpus"});
-        auto r=std::make_unique<ca_runtime>(limit(j,"threads",1,1,32));
+        auto r=std::make_unique<ca_runtime>(limit(j,"threads",1,1));
         if (j.contains("models")) {
             require(j.at("models").is_object(),"expected model paths");
             for (auto& [name,path]:j.at("models").items()) {
@@ -141,10 +141,10 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
         if (j.contains("policies")) {
             require(j.at("policies").is_object(),"expected policy paths");
             int n=r->scheduler.capacity();
-            r->batching={{"batch_size",limit(j,"batch_size",std::min(8,n),1,128)},
-                {"queue_size",limit(j,"queue_size",64,1,4096)},{"batch_us",limit(j,"batch_us",500,0,100000)}};
-            int gpu=limit(j,"inference_gpu",-1,-1,127);
-            int devices=limit(j,"inference_gpus",1,1,gpu<0?1:128-gpu);
+            r->batching={{"batch_size",limit(j,"batch_size",std::min(8,n),1)},
+                {"queue_size",limit(j,"queue_size",64,1)},{"batch_us",limit(j,"batch_us",500,0)}};
+            int gpu=limit(j,"inference_gpu",-1,-1);
+            int devices=limit(j,"inference_gpus",1,1,gpu<0?1:std::numeric_limits<int>::max()-gpu);
             int batch=r->batching.at("batch_size").get<int>();
             // Preserve exact CPU manifests for interrupted jobs.
             if (gpu>=0) r->batching["inference_gpu"]=gpu;
@@ -158,8 +158,8 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
                     models.push_back(std::make_shared<ca::pv::Onnx>(j.at("ort").get<std::string>(),
                                                         path.get<std::string>(),name,gpu+i,batch));
                 service=std::make_shared<ca::pv::Batcher>(std::move(models),
-                    batch,limit(j,"queue_size",64,1,4096),
-                    limit(j,"batch_us",500,0,100000));
+                    batch,limit(j,"queue_size",64,1),
+                    limit(j,"batch_us",500,0));
             }
         }
         *out=r.release();
@@ -337,6 +337,26 @@ int32_t CA_CALL ca_placement_policy(const ca_runtime* r,const char* variant,cons
     });
 }
 
+int32_t CA_CALL ca_placement_batch(const ca_runtime* r,const char* variant,const float* planes,
+                                   uint64_t length,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(r && variant && planes && needed && (dst || !size),"invalid placement batch");
+        std::string_view name(variant);
+        const uint64_t stride=name=="go"?6*361:name=="gomoku"?6*225:0;
+        require(stride && length && length%stride==0 && length/stride<=64,"incorrect placement batch");
+        auto service=name=="go"?r->go:r->gomoku;
+        require(bool(service),"no placement policy");
+        ca::pv::Batch inputs;
+        for (uint64_t i=0;i<length;i+=stride)
+            inputs.emplace_back(planes+i,planes+i+stride);
+        auto rows=service->siblings(std::move(inputs),0,ca::pv::Time::max(),{},true);
+        Json data=Json::array();
+        for (auto& row:rows)
+            data.push_back({{"logits",row.result.logits},{"value",row.result.value},{"batch",row.batch}});
+        write_json(data,dst,size,needed);
+    });
+}
+
 int32_t CA_CALL ca_game_policy(const ca_game* g,char* dst,uint64_t size,uint64_t* needed) {
     return protect([&] {
         require(g && needed && (dst || !size),"invalid policy argument");
@@ -482,7 +502,7 @@ int32_t CA_CALL ca_job_submit(ca_runtime* r,const ca_game* g,const char* raw,ca_
         auto opt=ca::mcts::alpha_beta(j);
         int max=r->scheduler.capacity();
         opt.threads=limit(j,"threads",max,1,max);
-        opt.depth=limit(j,"depth",4,annotate?0:1,64);
+        opt.depth=limit(j,"depth",4,annotate?0:1,ca::MAX_PLY-1);
         opt.time_ms=limit(j,"time_ms",0,0,3600000);
         opt.max_nodes=limit(j,"nodes",0,0,2000000000);
         auto task=std::make_shared<ca::Task>(fork_board(g->board),opt,j.value("request_id",""));

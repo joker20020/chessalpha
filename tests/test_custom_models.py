@@ -272,7 +272,8 @@ class CustomModels(unittest.TestCase):
 
     def test_shape_validation(self):
         self.assertEqual(settings.normalize("policy", {})["model_channels"], 64)
-        for options in ({"model_channels": 0}, {"model_blocks": 100},
+        self.assertEqual(settings.normalize("policy", {"model_blocks": 100})["model_blocks"], 100)
+        for options in ({"model_channels": 0}, {"model_blocks": -1},
                         {"policy_channels": 0}, {"value_hidden": True}):
             with self.assertRaises(ValueError):
                 settings.normalize("policy", options)

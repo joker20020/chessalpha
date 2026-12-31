@@ -336,7 +336,7 @@ class TestNNUE(Files):
                     Runtime(models={variant: other})
 
     def test_legacy_checkpoint_and_architecture_limits(self):
-        for bad in ({"nnue_width": 0}, {"nnue_hidden": True}, {"nnue_hidden2": 257}, {"lr": 1}):
+        for bad in ({"nnue_width": 0}, {"nnue_hidden": True}, {"nnue_hidden2": -1}, {"lr": 1}):
             with self.assertRaises(ValueError):
                 NNUE("chess", **bad)
         self.make([{"moves": []}], depth=1)
@@ -346,6 +346,14 @@ class TestNNUE(Files):
         torch.save(state, self.ckpt)
         self.assertIn("-v1-", export_checkpoint(self.ckpt, self.weights)["model_id"])
         train(self.shard, "chess", self.ckpt, epochs=2, resume=True, device="cpu")
+
+    def test_wide_nnue_export_and_inference(self):
+        # Both input layers exceed the previous fixed scratch buffers.
+        net = NNUE("xiangqi", nnue_width=1033, nnue_hidden=2051, nnue_hidden2=273)
+        self.assertLess(export(net, self.weights)["max_error"], .1)
+        with Runtime(models={"xiangqi": self.weights}) as rt, rt.game("xiangqi") as game:
+            data = game.evaluate()
+            self.assertLess(abs(data["score"] - data["int8_score"]), 8)
 
     def test_int8_search_and_reference_across_moves(self):
         torch.manual_seed(123)

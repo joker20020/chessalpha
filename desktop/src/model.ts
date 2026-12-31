@@ -10,6 +10,8 @@ export type Config = {
   mode?: "auto" | "ab" | "puct" | "hybrid"
   bootstrap?: boolean
   simulations?: number
+  inference_gpu?: number
+  inference_batch?: number
   threads: number
   depth: number
   time_ms: number
@@ -49,6 +51,7 @@ export type Report = Prediction & {
   halving?: number[]
   in_flight?: number
   effective_batch?: number
+  inference_gpu?: number
   b_rate?: number
   d_reason?: string
   d_depth?: number

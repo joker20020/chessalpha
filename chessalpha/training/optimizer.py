@@ -32,11 +32,11 @@ def parallel(model, devices):
 def options(warmup_steps, weight_decay, grad_clip, adam_beta1, adam_beta2, adam_eps):
     if not (
         warmup_steps >= 0
-        and 0 <= weight_decay <= 1
-        and 0 <= grad_clip <= 10000
+        and 0 <= weight_decay < math.inf
+        and 0 <= grad_clip < math.inf
         and 0 <= adam_beta1 < 1
         and 0 <= adam_beta2 < 1
-        and 0 < adam_eps <= 1
+        and 0 < adam_eps < math.inf
     ):
         raise ValueError("invalid optimizer parameters")
     return {

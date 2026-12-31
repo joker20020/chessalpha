@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InferenceSettings from "./InferenceSettings.vue"
 import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, onUnmounted, ref } from "vue"
 import { ChevronRight, Pause, Play, RefreshCw, Settings2, Square, Swords } from "lucide-vue-next"
@@ -22,7 +23,7 @@ import { variants, intersection, sidesFor } from "./model"
 const stoneModes = { puct: "树搜索 · PUCT / Gumbel", pattern: "棋形评估", direct: modes.direct, random: modes.random }
 const modeName = (p: Player) => p.mode === "pattern" ? stoneModes.pattern : modes[p.mode]
 const phases = {
-  preparing: "正在转换检查点",
+  preparing: "正在准备模型与推理设备",
   running: "对局中", paused: "已暂停", stopping: "正在停止", stopped: "已停止",
   done: "对局结束", failed: "对局失败",
 }
@@ -61,6 +62,10 @@ type Series = {
     plies: number
     threads: number
     time_ms: number
+    budget: "both" | "time" | "simulations"
+    simulations: number
+    inference_gpu: number
+    inference_batch: number
   }
   error?: string
   board: Pick<Snapshot, "variant" | "turn" | "fen" | "legal_moves" | "last_move" | "ply" | "life" | "points">
@@ -69,7 +74,7 @@ type Series = {
   wins: number[]
   draws: number
   truncated: number
-  stats: (Prediction & { moves: number; elapsed_ms: number; requests?: number; simulations?: number })[]
+  stats: (Prediction & { moves: number; elapsed_ms: number; inference_gpu: number; inference_batch: number; effective_batch?: number; requests?: number; simulations?: number })[]
   results: { first: number; winner: number | null; reason: string; plies: number }[]
 }
 const letter = (index: number) => index === 0 ? "A" : "B"
@@ -81,6 +86,7 @@ const defaults = (mode: Player["mode"]): Player => ({
 })
 const form = ref<Series["config"]>({
   variant: props.game.variant, start: "startpos", games: 2, plies: 512, threads: 2,
+  budget: "both", simulations: 128, inference_gpu: -1, inference_batch: 0,
   time_ms: 250, players: [defaults("ab"), defaults("hybrid")],
 })
 const models = ref<Model[]>([])
@@ -103,6 +109,11 @@ const usesPolicy = (p: Player) => p.mode === "hybrid" || p.mode === "puct" || p.
 const usesModels = (p: Player) => p.mode === "ab" || usesPolicy(p)
 const usesNNUE = (p: Player) => !intersection(form.value.variant) && (p.mode === "ab" || p.mode === "hybrid" || (p.mode === "puct" && !p.policy))
 const route = (p: Player) => p.mode === "puct" ? p.algorithm : "puct"
+const independent = computed(() => form.value.players.every(p => p.mode === "fast_mcts" ||
+  p.mode === "hybrid" || (p.mode === "puct" && !minimax(route(p)))))
+const budget = computed(() => independent.value ? form.value.budget : "both")
+const hasPolicy = computed(() => form.value.players.some(p => usesPolicy(p) && p.policy))
+const serial = computed(() => !form.value.players.some(p => usesPolicy(p) && p.mode !== "direct" && p.policy))
 function supports(p: Player, output: string) {
   if (intersection(form.value.variant) || p.mode === "direct" || route(p) !== "puct") return false
   const names = models.value.find(m => m.key === p.policy)?.outputs
@@ -118,12 +129,12 @@ const target = ref(props.target)
 const identical = computed(() => {
   if (form.value.players.some(p => p.mode === "random")) return false
   const compare = (p: Player, index: number) => p.mode === "direct" ? [p.mode, p.policy]
-    : p.mode === "fast_mcts" ? [p.mode, fastBudget(index)] : [
+    : p.mode === "fast_mcts" ? [p.mode, budget.value === "both" && fastBudget(index)] : [
     p.mode, route(p),
     route(p) === "rcas" && rcasFields.map(f => p[f.key]),
     route(p) === "gumbel" && [p.gumbel_candidates, p.gumbel_scale],
     route(p) === "athenan_plus" && [p.dual_mode, !singleTree(p.dual_mode) && p.descent_ratio, p.policy_bonus, p.proof_bonus, p.uncertainty],
-    usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && p.simulations,
+    usesNNUE(p) && p.nnue, p.mode !== "ab" && p.policy, p.mode !== "ab" && budget.value === "both" && p.simulations,
     p.mode !== "puct" && p.depth, usesNNUE(p) && !!p.nnue && p.nnue_int8,
     supports(p, "moves_left") && p.moves_left_bonus, supports(p, "draw") && p.draw_bias,
   ]
@@ -139,7 +150,7 @@ function describe(p: Player) {
     p.nnue && (p.nnue_int8 ? "INT8" : "FP32"),
     p.mode !== "ab" && (p.policy ? p.names!.policy : "无权重引导"),
     p.mode !== "puct" && "深度 " + p.depth,
-    p.mode !== "ab" && p.simulations + (minimax(route(p)) ? " 次扩展" : " 次模拟"),
+    p.mode !== "ab" && !!p.simulations && p.simulations + (minimax(route(p)) ? " 次扩展" : " 次模拟"),
     route(p) === "rcas" && "筛查 " + p.rcas_depth + " 层 · 触发 " + p.rcas_gap + " 分 · 引导 " + p.rcas_guidance,
     route(p) === "athenan_plus" && dualModes[p.dual_mode],
     supports(p, "moves_left") && "步数偏好 " + p.moves_left_bonus,
@@ -157,8 +168,8 @@ async function configure() {
   } else if (cfg) {
     fastSimulations.value = cfg.players.map(p => p.mode === "fast_mcts" && p.simulations ? String(p.simulations) : "")
     form.value = {
-      ...cfg,
-      players: cfg.players.map(p => p.mode === "fast_mcts" ? defaults(p.mode) : { ...defaults(p.mode), ...p }),
+      ...cfg, time_ms: cfg.time_ms || 250, simulations: cfg.simulations || 128,
+      players: cfg.players.map(p => p.mode === "fast_mcts" ? defaults(p.mode) : { ...defaults(p.mode), ...p, simulations: p.simulations || 128 }),
     }
     position.value = cfg.start === "startpos" ? "standard" : "custom"
     if (position.value === "custom") fen.value = cfg.start
@@ -245,7 +256,9 @@ function start() {
     if (p.mode === "fast_mcts") return { mode: p.mode, simulations: fastBudget(i) || undefined }
     return { ...p, nnue: usesNNUE(p) ? p.nnue : null, policy: usesPolicy(p) ? p.policy : null }
   })
-  void action("start", { ...form.value, start, players })
+  void action("start", { ...form.value, start, players, budget: budget.value,
+    inference_gpu: hasPolicy.value ? form.value.inference_gpu : -1,
+    inference_batch: hasPolicy.value && form.value.inference_gpu >= 0 && !serial.value ? form.value.inference_batch : 0 })
 }
 function chooseOther() {
   target.value = undefined
@@ -292,6 +305,21 @@ onUnmounted(() => {
     <small v-if="intersection(form.variant)">黑方先行，棋形评估逐一比较合法落点。可与随机落子换边测试。</small>
     <small v-else-if="form.players.some(p => !usesSharedLimits(p) || !usesModels(p))">搜索限时和线程数不影响策略直出或随机走子。建议多局换边，并关注截断局数。</small>
     <small v-else>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
+    <div v-if="independent" class="row">
+      <label>评测预算
+        <select v-model="form.budget" id="match-budget">
+          <option value="both">双上限 · 先到为准</option>
+          <option value="simulations">固定模拟次数 · 不限时</option>
+          <option value="time">固定时间 · 不限模拟次数</option>
+        </select>
+      </label>
+      <label v-if="budget === 'simulations'">双方每步模拟次数
+        <input v-model.number="form.simulations" id="match-count" type="number" min="1" max="1000000" required />
+      </label>
+      <small v-if="budget === 'simulations'">统一搜索次数，比较同等模拟预算下的表现。</small>
+      <small v-else-if="budget === 'time'">统一搜索时限，比较实战表现和每步完成的模拟数。</small>
+    </div>
+    <small v-else>双方都选择 PUCT、Gumbel、融合或快速 MCTS 后，可固定双方模拟次数或时间。</small>
     <div class="contestants">
       <section v-for="(player, i) in form.players" :key="i">
         <div class="row">
@@ -314,11 +342,11 @@ onUnmounted(() => {
         </template>
         <template v-else-if="player.mode === 'fast_mcts'">
           <small>各着法初始概率相同，用基础评估判断局面，按访问次数选招。无需模型。</small>
-          <label>每步模拟次数（可选）
+          <label v-if="budget === 'both'">每步模拟次数（可选）
             <input :id="'match-fast-' + i" type="text" inputmode="numeric" pattern="[0-9]*"
               v-model.trim="fastSimulations[i]" placeholder="留空不限次数" title="请输入非负整数，留空或填 0 表示不限次数" />
           </label>
-          <small>留空或填 0 时只按时间搜索。填写正整数后，达到次数或每步限时就走子。所有线程合计计数。</small>
+          <small v-if="budget === 'both'">留空或填 0 时只按时间搜索。填写正整数后，达到次数或每步限时就走子。所有线程合计计数。</small>
         </template>
         <template v-else-if="player.mode === 'puct'">
           <label>算法路线
@@ -382,15 +410,16 @@ onUnmounted(() => {
           <label v-if="player.mode !== 'puct'">{{ player.mode === "ab" ? "最大深度" : "根复核深度" }}
             <input :id="'match-depth-' + i" type="number" v-model.number="player.depth" min="1" max="32" required />
           </label>
-          <label v-if="player.mode !== 'ab'">{{ minimax(route(player)) ? "每步扩展上限" : "每步模拟上限" }}
+          <label v-if="player.mode !== 'ab' && budget === 'both'">{{ minimax(route(player)) ? "每步扩展上限" : "每步模拟上限" }}
             <input :id="'match-sims-' + i" type="number" v-model.number="player.simulations" min="1" max="1000000" required />
           </label>
         </div>
       </section>
     </div>
+    <InferenceSettings v-if="hasPolicy" v-model:device="form.inference_gpu" v-model:batch="form.inference_batch" :serial="serial" :placement="intersection(form.variant)" />
     <div class="row">
       <template v-if="form.players.some(usesSharedLimits)">
-        <label>每步搜索限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
+        <label v-if="budget !== 'simulations'">每步搜索限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
         <label v-if="!intersection(form.variant)">每方搜索线程<input type="number" id="match-threads" v-model.number="form.threads" min="1" max="8" required /></label>
       </template>
       <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
@@ -441,7 +470,8 @@ onUnmounted(() => {
       <div class="results">
         <div class="row">
           <h3>{{ phases[series.state] }}<template v-if="series.state === 'running'"> · AI {{ letter(turn) }} {{ series.config.players[turn].mode === "random" ? "随机走子" : "思考中" }}</template></h3>
-          <small v-if="series.config.players.some(usesSharedLimits)">搜索 {{ series.config.time_ms }} ms / 步 · {{ series.config.threads }} 线程</small>
+          <small v-if="series.config.players.some(usesSharedLimits)">{{ series.config.budget === "simulations" ? "固定 " + series.config.simulations + " 次模拟" :
+            (series.config.budget === "time" ? "固定时间 " : "搜索限时 ") + series.config.time_ms + " ms" }} / 步 · {{ series.config.threads }} 线程</small>
         </div>
         <div class="tally">
           <span>A 胜 <b>{{ series.wins[0] }}</b></span><span>和棋 <b>{{ series.draws }}</b></span>
@@ -454,6 +484,8 @@ onUnmounted(() => {
             <small v-if="stat.moves && stat.simulations"><br />每步 {{ (stat.simulations / stat.moves).toFixed(1) }}
               {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次估值</small>
             <small v-else-if="stat.moves && series.config.players[i].mode === 'direct'"><br />{{ stat.requests }} 次网络预测 · 无搜索</small>
+            <small v-if="series.config.players[i].policy"><br />{{ stat.inference_gpu >= 0 ? "GPU " + stat.inference_gpu : "CPU" }}
+              · 有效批量 {{ stat.effective_batch?.toFixed(2) ?? "—" }}{{ stat.inference_batch ? " / " + stat.inference_batch : "" }}</small>
           </span>
         </div>
         <NetworkPrediction v-for="(stat, i) in series.stats" :key="i" :prediction="stat"

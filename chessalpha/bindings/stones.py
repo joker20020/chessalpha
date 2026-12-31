@@ -68,8 +68,10 @@ def area(board, neighbors):
 
 
 class StoneGame(AbstractContextManager):
-    def __init__(self, variant, start="startpos", moves=(), rules=None, predict=None):
+    def __init__(self, variant, start="startpos", moves=(), rules=None, predict=None, predict_batch=None, leaf_batch=1):
         self.predict = predict
+        self.predict_batch = predict_batch
+        self.leaf_batch = leaf_batch
         self.variant = variant
         self.go = variant == "go"
         self.n = n = SIZES[variant]
@@ -303,6 +305,13 @@ class StoneGame(AbstractContextManager):
                 wins.append("pass")
         return actions, wins
 
+    @staticmethod
+    def priors(logits, actions):
+        maximum = max((logits[i] for i in actions.values()), default=0.)
+        weights = {m: math.exp(logits[i] - maximum) for m, i in actions.items()}
+        total = sum(weights.values())
+        return {m: w / total for m, w in weights.items()}
+
     def policy(self):
         planes, actions = self.observation()
         mask = [0] * (len(self.board) + int(self.go))
@@ -311,11 +320,7 @@ class StoneGame(AbstractContextManager):
         data = dict(planes=planes, actions=actions, mask=mask)
         if self.predict:
             data.update(self.predict(self.variant, planes))
-            logits = data["logits"]
-            maximum = max((logits[i] for i in actions.values()), default=0.)
-            weights = {m: math.exp(logits[i] - maximum) for m, i in actions.items()}
-            total = sum(weights.values())
-            data["priors"] = {m: w / total for m, w in weights.items()}
+            data["priors"] = self.priors(data["logits"], actions)
             if "action_wdl" in data:
                 flat = data["action_wdl"]
                 data["action_wdl"] = {m: flat[3*i:3*i+3] for m, i in actions.items()}

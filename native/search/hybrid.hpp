@@ -179,10 +179,10 @@ class SearchCoordinator {
             return;
         }
     }
-    void explore() {
+    void explore(pv::Time until=pv::Time::max()) {
         LeafEvaluator<P> evaluator(tree,budget);
         try {
-            while (tree.ticket()) simulate(evaluator);
+            while ((until==pv::Time::max() || Clock::now()<until) && tree.ticket()) simulate(evaluator);
         } catch (Interrupted&) {
             if (!tree.stopped()) throw;
         } catch (...) {
@@ -264,6 +264,17 @@ class SearchCoordinator {
     void halve() {
         auto& g=tree.gumbel;
         g.start(tree.root,cfg,rng,cfg.self && position.ply()<size_t(cfg.temperature_plies) && cfg.temperature>0);
+        // Clock-only halving shares the remaining time between rounds.
+        // Stop issuing tickets at each boundary, then drain in-flight work
+        // against the move deadline before re-ranking the root.
+        while (!cfg.simulations && !tree.stopped()) {
+            auto k=g.active.size();
+            int rounds=std::max(1,int(std::ceil(std::log2(k))));
+            auto now=Clock::now();
+            auto until=now+(tree.deadline-now)/rounds;
+            dispatch(cfg.threads,[&](int){explore(until);});
+            if (k>1) g.rank(tree.root,cfg,rounds==1?1:(k+1)/2);
+        }
         while (!tree.stopped() && state.completed<cfg.simulations) {
             int k=int(g.active.size()),left=cfg.simulations-state.completed;
             int rounds=std::max(1,int(std::ceil(std::log2(k))));

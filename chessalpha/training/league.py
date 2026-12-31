@@ -108,7 +108,13 @@ def _create(home, kind, source, options):
                 cfg[name] = shape.get(name, settings.FIELDS[name]["default"])
         cfg.update(full_heads=True, wdl=True, moves_left=True, rcas_heads=home.name == "xiangqi")
         if stones:
-            cfg.update(selfplay_eval="pure", skip_eval=True, auto_promote=False, compact_policy=True)
+            # Placement jobs historically publish one final candidate without
+            # evaluation. Both the paired test and selection remain opt-in.
+            skip = kind == "trajectory" or options.get("skip_eval", True)
+            if not skip and cfg["algorithm"] not in ("puct", "gumbel"):
+                raise ValueError("落子棋评测仅支持 PUCT 和 Gumbel")
+            cfg.update(selfplay_eval="pure", skip_eval=skip, compact_policy=True, eval_threads=1,
+                       auto_promote=not skip and options.get("auto_promote", False))
     if kind in settings.DATA_JOBS and source:
         raise ValueError("数据任务只接受数据集编号")
     if kind in ("nnue", *settings.DATA_JOBS):
@@ -693,6 +699,19 @@ def execute(home, uid):
             if cfg["kind"] == "trajectory" or home.name in ("go", "gomoku"):
                 from .trajectory import run_job
                 run_job(home, job, cfg, progress, stop)
+                if home.name in ("go", "gomoku") and not cfg["skip_eval"]:
+                    folder = job / str(cfg["rounds"])
+                    key = status["candidate"]
+                    progress(phase="arena", eval_skipped=False)
+                    score = arena.evaluate(home, baseline, key, folder / "arena.json", cfg, progress, stop)
+                    if stop():
+                        raise InterruptedError
+                    promoted = cfg["auto_promote"] and score["eligible"] and (
+                        select(home, key, expected=baseline) or current(home)["selected"]["policy"] == key
+                    )
+                    result = dict(arena=score, eval_skipped=False, promoted=promoted)
+                    write(folder / "result.json", {**read(folder / "result.json"), **result})
+                    progress(**result)
                 progress(state="done", phase="complete")
                 return status
             if cfg["kind"] in settings.TRAIN and cfg["device"] != "cpu" and (

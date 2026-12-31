@@ -29,7 +29,13 @@ class Parameters(unittest.TestCase):
             {"warmup_samples": 17, "replay_rounds": 1, "games": 4, "plies": 4, "adaptive_warmup": False},
             {"policy_weight": 0, "value_weight": 0},
             {"keep_checkpoints": 0},
-            {"inference_batch": 129},
+            {"inference_batch": -1},
+            {"batch": 0},
+            {"policy_channels": 0},
+            {"lr": 0},
+            {"weight_decay": float("inf")},
+            {"adam_beta2": 1.0},
+            {"min_pairs": 0},
             {"lmr_reduction": 0},
             {"starts": []},
             {"bad": 1},
@@ -38,6 +44,44 @@ class Parameters(unittest.TestCase):
                 settings.normalize("rounds", opts)
         self.assertEqual(settings.defaults("generate")["rounds"], 1)
         settings.normalize("rounds", dict(rounds=2, warmup_samples=17, replay_rounds=1, games=4, plies=4))
+
+    def test_extended_paired_openings(self):
+        from chessalpha.training import arena
+        with Runtime() as runtime:
+            starts = arena.openings(runtime, "chess", 405)
+            self.assertEqual(starts[:4], arena.openings(runtime, "chess", 4))
+            self.assertEqual(len(set(map(tuple, starts))), 405)
+            self.assertEqual(len(starts[400]), 3)
+
+    def test_training_scales_and_thresholds(self):
+        values = dict(rounds=10001, epochs=12000, batch=4096, shuffle_rows=65536,
+                      model_blocks=40, model_channels=384, policy_channels=96,
+                      value_channels=64, value_hidden=2048, se_ratio=128,
+                      inference_batch=512, queue_size=8192, train_threads=80,
+                      lr=1e-12, weight_decay=1.2, policy_weight=200., tree_weight=6.,
+                      depth=80, leaf_depth=48, pairs=450, min_pairs=4, min_score=.45)
+        cfg = settings.normalize("rounds", values)
+        self.assertEqual({k: cfg[k] for k in values}, values)
+        self.assertEqual(settings.normalize("rounds", {})["min_pairs"], 100)
+        self.assertEqual(registry.version_dir(self.home, "a"*32 + "-10001").name, "a"*32 + "-10001")
+
+    @unittest.skipUnless(HAS_TRAIN, "requires training dependencies")
+    def test_large_batch_and_policy_channels_in_job(self):
+        from chessalpha.training import policy
+        uid = league.create(self.home, "rounds", rounds=1, bootstrap=True, games=1, active=1,
+                            threads=1, simulations=2, plies=3, train_threads=1, device="cpu",
+                            batch=2048, shuffle_rows=20000, inference_batch=256, queue_size=8192,
+                            starts=["7k/8/6K1/8/8/8/8/7R b - - 99 1"], skip_eval=True,
+                            compact_policy=True, model_channels=8, model_blocks=1, se_ratio=128,
+                            policy_channels=64, value_channels=48, value_hidden=1025, epochs=1)
+        status = league.execute(self.home, uid)
+        self.assertEqual(status["state"], "done", status.get("error"))
+        folder = registry.version_dir(self.home, status["candidate"])
+        net = policy.load_weights("chess", folder/"weights.pt")
+        self.assertEqual(net.architecture["policy_channels"], 64)
+        with Runtime(policies={"chess": folder/"model.onnx"}, batch_size=256, queue_size=8192) as rt:
+            with rt.game("chess") as game:
+                self.assertTrue(game.policy()["priors"])
 
     def test_round_window_and_capacity_compose(self):
         window = league.ReplayWindow({"replay_rounds": 2, "replay_capacity": 10})

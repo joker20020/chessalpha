@@ -272,7 +272,7 @@ void decode(const Json& game,const Json& meta,std::vector<Row>* rows=nullptr) {
         }
         if (step.contains("tree_samples")) {
             auto& samples=step.at("tree_samples");
-            check(minimax && samples.is_array() && samples.size()<=16 && samples.size()<=tree.at("tree_samples"));
+            check(minimax && samples.is_array() && samples.size()<=tree.at("tree_samples"));
             for (auto& sample:samples) {
                 check(sample.is_array() && sample.size()==3 && sample[0].is_array() &&
                       !sample[0].empty() && sample[0].size()<=64);
@@ -416,7 +416,7 @@ public:
             size_t rows=0,truncated=0,index=0;
             for (auto& info:manifest.at("games")) {
                 check(info.at("index")==index++ && info.at("rows").is_number_unsigned() &&
-                      info.at("rows")>0 && info.at("rows")<=2048*18 &&
+                      info.at("rows")>0 && info.at("rows")<=std::numeric_limits<int>::max() &&
                       ids.insert(info.at("id").get<std::string>()).second);
                 rows+=info.at("rows").get<size_t>();
                 truncated+=info.at("result")=="*";
@@ -428,8 +428,7 @@ public:
         }
         check(!items.empty());
         if (cfg.contains("shuffle_rows")) {
-            check(cfg.at("shuffle_rows").is_number_unsigned() && cfg.at("shuffle_rows")>=1 &&
-                  cfg.at("shuffle_rows")<=16384);
+            check(cfg.at("shuffle_rows").is_number_unsigned() && cfg.at("shuffle_rows")>=1);
             shuffle_rows=cfg.at("shuffle_rows").get<size_t>();
             signature["shuffle_rows"]=shuffle_rows;
         }
@@ -498,13 +497,13 @@ public:
             static_cast<float*>(b[3].data)[written]=row.value;
             static_cast<uint8_t*>(b[4].data)[written]=row.valid;
             if (count==8) {
-                std::copy(row.targets.begin(),row.targets.end(),static_cast<float*>(b[6].data)+6*written);
+                std::copy(row.targets.begin(),row.targets.end(),static_cast<float*>(b[6].data)+size_t(6)*written);
                 auto replies=static_cast<uint8_t*>(b[7].data)+size_t(a)*written;
                 std::fill_n(replies,a,0);
                 for (int id:row.replies) replies[id]=1;
             }
             if (count>=6) {
-                auto* extra=static_cast<float*>(b[5].data)+extra_width*written;
+                auto* extra=static_cast<float*>(b[5].data)+size_t(extra_width)*written;
                 extra[0]=row.q;
                 extra[1]=row.draw;
                 extra[2]=row.remaining;

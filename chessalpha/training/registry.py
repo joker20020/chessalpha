@@ -67,7 +67,7 @@ def current(home):
 
 
 def version_dir(home, key):
-    if not re.fullmatch(r"[0-9a-f]{32}-[1-9][0-9]{0,3}", key):
+    if not re.fullmatch(r"[0-9a-f]{32}-[1-9][0-9]*", key):
         raise ValueError("无效版本号")
     return home / "versions" / key
 
@@ -132,8 +132,8 @@ def export_model(home, key, directory):
 
 
 def publish_export(source, output, expected):
-    if not 0 < source.stat().st_size <= 512 * 1024**2:
-        raise ValueError("模型为空或超过桌面端 512 MiB 导入上限")
+    if not source.stat().st_size:
+        raise ValueError("模型为空")
     if output.is_symlink() or (output.exists() and digest(output) != expected):
         raise ValueError("导出目录已有不同内容的同名文件，请先移走该文件")
     if output.exists():

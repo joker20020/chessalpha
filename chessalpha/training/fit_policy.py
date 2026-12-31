@@ -111,14 +111,14 @@ def train(
         or min(save_every, save_epochs, updates_per_round, replay_capacity) < 0
         or not math.isfinite(lr)
         or lr <= 0
-        or not 0 < lr_decay <= 1
-        or not 0 <= rcas_aux_weight <= 5
-        or not 0 <= tree_weight <= 5
+        or not 0 < lr_decay < math.inf
+        or not 0 <= rcas_aux_weight < math.inf
+        or not 0 <= tree_weight < math.inf
         or not 0 <= q_ratio <= 1
-        or not 0 <= moves_weight <= 100
+        or not 0 <= moves_weight < math.inf
         or not 0 <= ema_decay < 1
         or min(policy_weight, value_weight) < 0
-        or not 0 < policy_weight + value_weight <= 200
+        or not 0 < policy_weight + value_weight < math.inf
     ):
         raise ValueError("invalid training configuration")
     torch.set_num_threads(threads)

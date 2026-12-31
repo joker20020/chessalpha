@@ -121,7 +121,8 @@ type Job = {
   lr?: number
   promoted?: boolean
   eval_skipped?: boolean
-  arena?: { wins: number; draws: number; losses: number; truncated: number; ci: number[] }
+  arena?: { wins: number; draws: number; losses: number; truncated: number; ci: number[]
+    budget?: string; stats?: { moves: number; simulations: number; elapsed_ms: number }[] }
 }
 type Status = {
   job?: Job
@@ -263,22 +264,31 @@ const stoneRoute = ref<"trajectory" | "puct" | "gumbel" | "pretrain">("trajector
 const pretraining = computed(() => variant.value === "go" && stoneRoute.value === "pretrain")
 const goDatasets = computed(() => datasets.value.filter(d => d.splits?.train.games && !d.shard))
 const treeTraining = computed(() => placement.value && ["puct", "gumbel"].includes(stoneRoute.value))
+const stoneEvalKeys = computed(() => {
+  if (!treeTraining.value && !pretraining.value) return []
+  const f = trajectoryForm.value
+  if (f.skip_eval) return ["skip_eval"]
+  return ["skip_eval", "eval_budget", "pairs", "eval_plies", "inference_gpu", "inference_batch",
+    ...(f.eval_budget === "time" ? [] : ["eval_simulations"]),
+    ...(f.eval_budget === "simulations" ? [] : ["eval_ms"]),
+    "auto_promote", ...(f.auto_promote ? ["min_pairs", "min_score"] : [])]
+})
 const trajectoryKeys = computed(() => {
   const keys = (schema.value?.trajectory_fields ?? []).filter(k =>
     trajectorySource.value === "scratch" || schema.value!.fields[k].group !== "策略网络结构")
   if (pretraining.value)
-    return ["epochs", "limit", ...keys.filter(k => !["games", "rounds", "plies", "check_wins", "trajectory_step"].includes(k))]
+    return ["epochs", "limit", ...stoneEvalKeys.value, ...keys.filter(k => !["games", "rounds", "plies", "check_wins", "trajectory_step"].includes(k))]
   if (!treeTraining.value) return keys
   const search = stoneRoute.value === "puct" ? ["cpuct", "noise", "alpha"] : ["gumbel_candidates", "gumbel_scale"]
   if (stoneRoute.value === "gumbel" && trajectoryForm.value.rgsc)
     search.push("rgsc_probability", "rgsc_capacity", "rgsc_temperature", "rgsc_alpha")
   return [...keys.filter(k => !["check_wins", "trajectory_step"].includes(k)),
-    "simulations", "temperature", "temperature_plies", ...search]
+    "simulations", "temperature", "temperature_plies", ...search, ...stoneEvalKeys.value]
 })
 const trajectoryShape = computed(() => trajectorySource.value === "scratch" ? trajectoryForm.value
   : localPolicies.value.find(m => m.key === trajectorySource.value)?.architecture)
 const trajectoryBasic = computed(() => pretraining.value ? ["epochs", "limit"] : ["rounds", "games", "plies", treeTraining.value ? "simulations" : "trajectory_step"])
-const trajectoryAdvanced = computed(() => trajectoryKeys.value.filter(k => !trajectoryBasic.value.includes(k) && k !== "check_wins"))
+const trajectoryAdvanced = computed(() => trajectoryKeys.value.filter(k => !trajectoryBasic.value.includes(k) && k !== "check_wins" && !stoneEvalKeys.value.includes(k)))
 const px0Stages = computed(() => {
   if (kind.value !== "rounds") return
   const presets = schema.value && [...schema.value.px0_stages, ...schema.value.algorithm_presets]
@@ -441,7 +451,7 @@ const seRatio = computed({
 function setResidual(se: boolean) {
   if (inherit.value || se === seEnabled.value) return
   const ratio = Number(fields.value.se_ratio)
-  if (Number.isInteger(ratio) && ratio > 0 && ratio <= 64) previousSE.set(formKey.value, ratio)
+  if (Number.isSafeInteger(ratio) && ratio > 0) previousSE.set(formKey.value, ratio)
   fields.value.se_ratio = se ? previousSE.get(formKey.value) ?? 8 : 0
 }
 const updates = computed(() => (trainsPolicy.value ? Number(fields.value.updates_per_round) : 0))
@@ -469,7 +479,7 @@ const notes: Record<string, string> = {
   "B 战术融合": "在满足触发条件的叶节点做短程搜索。节点预算用尽后使用策略网络估值。",
   "Alpha-Beta 搜索": "控制教师标注或战术搜索。关闭置换表、静态搜索或 LMR 时，对应细项不生效。",
   "D 根节点复核": "只在评测中对双方同时启用。自博弈始终按访问分布选招，不做根节点改判。",
-  评测与晋级: "每对评测交换先后手。至少 100 对且通过置信区间与战术检查才可自动晋级。",
+  评测与晋级: "每对评测交换先后手。晋级最低对数默认 100，样本过少时评测结果可能不稳定。",
 }
 const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-active" }
 const manager = ref(!!props.history),
@@ -547,6 +557,9 @@ const applicable = computed(() =>
     ([key, spec]) =>
       spec.modes.includes(kind.value) &&
       relevant(route.value, spec.group, key, fields.value.dual_mode) &&
+      !(key === "eval_budget" && minimax(route.value)) &&
+      !(key === "eval_ms" && !minimax(route.value) && fields.value.eval_budget === "simulations") &&
+      !(key === "eval_simulations" && !minimax(route.value) && fields.value.eval_budget === "time") &&
       (spec.group !== "RGSC 遗憾引导" || key === "rgsc" || fields.value.rgsc) &&
       (spec.group !== "RCAS 学习" || (showRcasHeads.value &&
         (key === "rcas_heads" || hasRcasHeads.value || fields.value.rcas_heads))) &&
@@ -592,16 +605,19 @@ const problem = computed(() => {
     if (inherit.value && initialPolicy.value?.imported)
       return "外部 ONNX 仅支持推理。请勾选「不继承初始权重，从头训练新网络」，或切换初始策略。"
     if (trainsPolicy.value && !inherit.value && seEnabled.value &&
-        (!Number.isInteger(f.se_ratio) || +f.se_ratio < 1 || +f.se_ratio > 64))
-      return "SE 压缩比需填写 1 至 64 的整数。"
+        (!Number.isSafeInteger(f.se_ratio) || +f.se_ratio < 1))
+      return "SE 压缩比需填写正整数。"
   }
   const options = trajectory.value
     ? trajectoryKeys.value.map(k => [k, schema.value!.fields[k]] as const) : applicable.value
   for (const [k, s] of options) {
     if (s.min == null) continue
     const n = f[k]
-    if (typeof n !== "number" || !Number.isFinite(n) || n < s.min || n > s.max! || (s.integer && !Number.isInteger(n)))
-      return s.label + " 需填写 " + s.min + " 至 " + s.max + (s.integer ? " 的整数" : " 的数值")
+    if (typeof n !== "number" || !Number.isFinite(n) || (s.integer && !Number.isSafeInteger(n)))
+      return s.label + (s.integer ? " 需填写有效整数" : " 需填写有限数值")
+    if (n < s.min) return s.label + (s.min === Number.MIN_VALUE ? " 必须大于 0" : " 不能小于 " + s.min)
+    if (s.max != null && n > s.max)
+      return s.label + (s.max === 0.9999999999999999 ? " 必须小于 1" : " 不能超过 " + s.max)
   }
   if (trajectory.value) return ""
   if (kind.value === "nnue" && f.nnue_pikafish) {
@@ -650,6 +666,8 @@ function newTrajectory() {
   stoneRoute.value = "trajectory"
   trajectoryForm.value = { ...schema.value.defaults.trajectory }
   if (placement.value) Object.assign(trajectoryForm.value, {
+    skip_eval: true, auto_promote: false, eval_budget: "simulations", eval_simulations: 32,
+    eval_plies: variant.value === "go" ? 1024 : 225, inference_gpu: -1, inference_batch: 8,
     epochs: 1, limit: 0, games: 8, rounds: 3, batch: 64, model_blocks: 4, model_channels: 64, simulations: 16, gumbel_candidates: 8,
     plies: variant.value === "go" ? 1024 : 225,
   })
@@ -811,6 +829,9 @@ async function reuse(type: string, options: Record<string, unknown>) {
     if (type === "policy") source.value = String(options.dataset ?? "")
     stoneRoute.value = type === "policy" ? "pretrain" : type === "trajectory" ? "trajectory" : options.algorithm === "gumbel" ? "gumbel" : "puct"
     trajectoryForm.value.rgsc = !!options.rgsc
+    trajectoryForm.value.skip_eval = options.skip_eval !== false
+    trajectoryForm.value.auto_promote = !!options.auto_promote
+    trajectoryForm.value.eval_budget = String(options.eval_budget ?? "both")
     trajectorySource.value = String(options.candidate ?? "scratch")
     for (const key of trajectoryKeys.value) {
       const value = options[key]
@@ -1139,8 +1160,8 @@ onUnmounted(() => {
           </div>
           <div v-if="fields.relabel" class="section">
             <div class="fields">
-              <label>教师搜索深度<input id="label-depth" type="number" min="1" max="64" v-model.number="fields.depth" /></label>
-              <label>标注局数 · 0 全部<input id="label-games" type="number" min="0" max="200000" v-model.number="fields.label_games" /></label>
+              <label>教师搜索深度<input id="label-depth" type="number" min="1" :max="schema?.fields.depth.max" v-model.number="fields.depth" /></label>
+              <label>标注局数 · 0 全部<input id="label-games" type="number" min="0" v-model.number="fields.label_games" /></label>
               <label>教师分占比<input id="label-beta" type="number" min="0" max="1" step="any" v-model.number="fields.beta" /></label>
             </div>
             <small>保留原训练集和验证集划分，原文件不变。全量标注可能需要数小时，支持停止后恢复。</small>
@@ -1211,6 +1232,31 @@ onUnmounted(() => {
         <div class="flags">
           <label v-if="!treeTraining && !pretraining"><input id="param-check_wins" type="checkbox" v-model="trajectoryForm.check_wins" />优先走一步胜着</label>
         </div>
+        <details v-if="treeTraining || pretraining">
+          <summary>训练后评测 · {{ trajectoryForm.skip_eval ? "跳过" : "换边对局" }}</summary>
+          <div class="flags">
+            <label><input id="stone-skip-eval" type="checkbox" v-model="trajectoryForm.skip_eval" />跳过评测</label>
+            <label v-if="!trajectoryForm.skip_eval"><input type="checkbox" v-model="trajectoryForm.auto_promote" />允许合格版本自动晋级</label>
+          </div>
+          <template v-if="!trajectoryForm.skip_eval">
+            <small>最终候选与{{ trajectorySource === 'scratch' ? '棋形引导搜索' : '初始模型' }}换边对局，{{ pretraining ? '使用 PUCT' : '沿用训练搜索路线' }}。推理设备填 −1 使用 CPU，0 起为 GPU 编号。</small>
+            <div class="fields">
+              <label>评测预算
+                <select id="param-eval_budget" v-model="trajectoryForm.eval_budget">
+                  <option value="both">双上限 · 先到为准</option>
+                  <option value="simulations">固定模拟次数 · 不限时</option>
+                  <option value="time">固定时间 · 不限模拟次数</option>
+                </select>
+              </label>
+              <template v-for="k in stoneEvalKeys" :key="k">
+                <label v-if="schema.fields[k].min != null">{{ schema.fields[k].label }}
+                  <input :id="'param-' + k" type="number" v-model.number="trajectoryForm[k]"
+                    :min="schema.fields[k].min" :max="schema.fields[k].max" :step="schema.fields[k].integer ? 1 : 'any'" />
+                </label>
+              </template>
+            </div>
+          </template>
+        </details>
         <div class="nnue-preview" v-if="trajectoryShape">
           <b>{{ trajectoryShape.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ trajectoryShape.model_channels }} 通道 × {{ trajectoryShape.model_blocks }} 块</b>
           <small>{{ placement ? "交叉点策略" : trajectoryShape.compact_policy ? "着法注意力" : "全连接策略" }} · 局面胜和负 · 剩余步数 · 逐着胜和负<template v-if="treeTraining && stoneRoute === 'gumbel' && trajectoryForm.rgsc"> · RGSC 遗憾值与排序</template></small>
@@ -1344,7 +1390,7 @@ onUnmounted(() => {
             </div>
             <label v-if="seEnabled" class="inline">SE 压缩比
               <input v-if="!inherit" id="param-se_ratio" v-model.number="seRatio"
-                type="number" min="1" max="64" step="1" required />
+                type="number" min="1" step="1" required />
               <b v-else>{{ network.se_ratio }}</b>
             </label>
           </div>
@@ -1437,6 +1483,14 @@ onUnmounted(() => {
           <p v-if="name === '更新与回放' && variant === 'chess'">
             左右镜像仅用于双方均已失去王车易位权的局面，升变和吃过路兵会同步翻转。
           </p>
+          <label v-if="group.eval_budget">评测预算
+            <select id="param-eval_budget" v-model="fields.eval_budget">
+              <option value="both">双上限 · 先到为准</option>
+              <option value="simulations">固定模拟次数 · 不限时</option>
+              <option value="time">固定时间 · 不限模拟次数</option>
+            </select>
+            <small>仅用于候选模型与基准的换边对局。战术题单独计数，自博弈参数保持不变。</small>
+          </label>
           <label v-if="name === '增强搜索' && !generating">双树调度
             <select v-model="fields.dual_mode">
               <option v-for="(text, key) in dualModes" :key="key" :value="key">{{ text }}</option>
@@ -1477,7 +1531,10 @@ onUnmounted(() => {
         <div class="flags" v-if="trainsPolicy && device !== 'cpu'">
           <label><input type="checkbox" v-model="fields.amp" />CUDA 混合精度</label>
         </div>
-        <small v-if="trainsPolicy && !fields.skip_eval">每对评测交换先后手。少于 100 对时只保存候选模型，需手动选用。</small>
+        <small v-if="trainsPolicy && !fields.skip_eval && fields.auto_promote">
+          每对评测交换先后手。晋级至少需要 {{ fields.min_pairs }} 对。
+          <strong v-if="+fields.pairs < +fields.min_pairs">当前每轮只评测 {{ fields.pairs }} 对，无法自动晋级。</strong>
+        </small>
       </details>
       </template>
       <small v-if="problem" class="error">{{ problem }}</small>
@@ -1651,6 +1708,12 @@ onUnmounted(() => {
         评测 {{ job.arena.wins }} 胜 {{ job.arena.draws }} 和 {{ job.arena.losses }} 负 ·
         {{ job.arena.truncated }} 截断　95% 区间 {{ job.arena.ci.map(percent).join(" – ") }} ·
         {{ job.promoted ? "已晋级" : "未晋级" }}
+        <template v-if="job.arena.stats && job.arena.budget !== 'both'">
+          <br />{{ job.arena.budget === "time" ? "固定时间" : "固定模拟次数" }}
+          <template v-for="(s, i) in job.arena.stats" :key="i">
+            <span v-if="s.moves"> · {{ i ? "候选" : "基准" }}每步 {{ (s.simulations / s.moves).toFixed(1) }} 次模拟，{{ (s.elapsed_ms / s.moves).toFixed(1) }} ms</span>
+          </template>
+        </template>
       </p>
       <p v-else-if="job.phase === 'arena'">已完成 {{ job.pairs_done }} 对</p>
       <p v-else-if="job.eval_skipped">已跳过评测，候选模型已保存，可手动选用。</p>

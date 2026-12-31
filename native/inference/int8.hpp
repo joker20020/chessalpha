@@ -13,8 +13,7 @@
 #endif
 
 namespace ca::nnue {
-// U8 activations, symmetric per-neuron S8 weights. Even the longest row
-// (2048 * 255 * 127) fits in a signed 32-bit sum. Pad only the weights.
+// U8 activations, symmetric per-neuron S8 weights. Pad only the weights.
 struct Dense8 {
     unsigned cols=0,rows=0,pitch=0;
     std::vector<int8_t> weights;
@@ -22,7 +21,7 @@ struct Dense8 {
 
     void pack(const float* src,unsigned n,unsigned m) {
         cols=n; rows=m; pitch=(n+31)&~31u;
-        weights.assign(pitch*rows,0);
+        weights.assign(size_t(pitch)*rows,0);
         scales.resize(rows);
         bias.assign(src+n*m,src+n*m+m);
         for (unsigned j=0;j<m;++j) {
@@ -30,15 +29,15 @@ struct Dense8 {
             for (unsigned i=0;i<n;++i) peak=std::max(peak,std::abs(src[j*n+i]));
             scales[j]=peak/(127.f*255.f);
             if (peak>0) for (unsigned i=0;i<n;++i)
-                weights[j*pitch+i]=int8_t(std::round((src[j*n+i]/peak)*127.f));
+                weights[size_t(j)*pitch+i]=int8_t(std::round((src[j*n+i]/peak)*127.f));
         }
     }
 
     using Kernel=void(*)(const Dense8&,const uint8_t*,float*);
     static void scalar(const Dense8& layer,const uint8_t* x,float* out) {
         for (unsigned j=0;j<layer.rows;++j) {
-            int sum=0;
-            const auto* w=layer.weights.data()+j*layer.pitch;
+            int64_t sum=0;
+            const auto* w=layer.weights.data()+size_t(j)*layer.pitch;
             for (unsigned i=0;i<layer.cols;++i) sum+=int(x[i])*w[i];
             out[j]=layer.bias[j]+sum*layer.scales[j];
         }
@@ -55,7 +54,7 @@ struct Dense8 {
         const auto mask=_mm256_set1_epi8(127),ones=_mm256_set1_epi16(1);
         for (unsigned j=0;j<layer.rows;++j) {
             auto sum=_mm256_setzero_si256();
-            auto w=layer.weights.data()+j*layer.pitch;
+            auto w=layer.weights.data()+size_t(j)*layer.pitch;
             for (unsigned i=0;i<layer.pitch;i+=32) {
                 auto a=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x+i));
                 auto b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+i));
@@ -73,7 +72,7 @@ struct Dense8 {
     static void vnni(const Dense8& layer,const uint8_t* x,float* out) {
         for (unsigned j=0;j<layer.rows;++j) {
             auto sum=_mm256_setzero_si256();
-            auto w=layer.weights.data()+j*layer.pitch;
+            auto w=layer.weights.data()+size_t(j)*layer.pitch;
             for (unsigned i=0;i<layer.pitch;i+=32) {
                 auto a=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x+i));
                 auto b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+i));

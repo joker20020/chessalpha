@@ -22,7 +22,7 @@ inline std::filesystem::path utf8_path(const std::string& path) {
     return std::filesystem::path(std::u8string(path.begin(),path.end()));
 }
 static_assert(sizeof(float)==4 && std::endian::native==std::endian::little);
-constexpr unsigned MaxWidth=1024, MaxHidden=256, Encoding=1;
+constexpr unsigned Encoding=1;
 using Indices=std::array<std::array<int32_t,32>,2>;
 
 
@@ -186,13 +186,19 @@ public:
         if (h[1]!=0x01020304 || h[2]!=(xq?2u:1u) || h[3]!=(modern?2:Encoding) ||
             h[4]!=count || h[7]!=1 || h[8]!=1 || h[9]!=100 ||
             (legacy && (width!=256 || hidden!=32)) ||
-            !width || width>MaxWidth || !hidden || hidden>MaxHidden || second>MaxHidden)
+            !width || !hidden)
             throw ModelError("model variant, format, dimensions or feature version mismatch");
-        bias=count*width;
+        // Validate dimensions against the 32-bit byte count before allocating.
+        // Bound each factor before multiplying so a malformed header cannot wrap.
+        const size_t n=h[10]/sizeof(float);
+        if (h[10]%sizeof(float) || width>n/count || hidden>n || second>n)
+            throw ModelError("invalid CA-NNUE dimensions");
+        bias=size_t(count)*width;
         matrices=bias+width+count*psqt;
-        head_size=(inputs()+1)*hidden+(expanded(hidden)+1)*second+outputs()+1;
-        const size_t n=matrices+heads*head_size;
-        if (h[10]!=n*sizeof(float)) throw ModelError("CA-NNUE payload length mismatch");
+        head_size=(size_t(inputs())+1)*hidden+(size_t(expanded(hidden))+1)*second+outputs()+1;
+        if (matrices>n || head_size>(n-matrices)/heads || matrices+heads*head_size!=n ||
+            std::filesystem::file_size(utf8_path(path))!=size_t(file.tellg())+h[10])
+            throw ModelError("CA-NNUE payload length mismatch");
         weights.resize(n);
         if (!file.read(reinterpret_cast<char*>(weights.data()),h[10]) || file.peek()!=EOF ||
             crc32(weights.data(),h[10],crc32(h.data(),crc*sizeof(uint32_t)))!=h[crc])
@@ -251,7 +257,10 @@ public:
     // routing, clipped products, skip connection and final projection.
     template<bool Fast>
     float evaluate(std::span<const float> acc,bool black,std::array<float,3>* parts=nullptr) const {
-        std::array<float,MaxWidth*2> input;
+        // Reuse scratch storage on each search thread, sized to this network.
+        thread_local std::vector<float> input,hidden_out;
+        input.resize(inputs());
+        hidden_out.resize(expanded(hidden)+expanded(second));
         unsigned half=inputs()/2;
         for (unsigned side=0;side<2;++side) {
             auto sum=acc.data()+(side^black)*view_size();
@@ -267,10 +276,13 @@ public:
             unsigned cols=dense.cols,rows=dense.rows;
             const float* offsets=matrix+cols*rows;
             if constexpr (Fast) {
-                std::array<uint8_t,MaxWidth*2> bytes;
+                thread_local std::vector<uint8_t> bytes;
+                bytes.resize(dense.pitch);
                 activate8(in,bytes.data(),cols);
                 std::fill(bytes.data()+cols,bytes.data()+dense.pitch,0);
-                kernel(dense,bytes.data(),out);
+                // SIMD reductions use signed 32-bit lanes. Very wide layers need 64 bits.
+                if (cols>INT32_MAX/(255*127)) Dense8::scalar(dense,bytes.data(),out);
+                else kernel(dense,bytes.data(),out);
             } else {
                 for (unsigned j=0;j<rows;++j) {
                     float value=offsets[j];
@@ -286,7 +298,6 @@ public:
             }
             return difference;
         };
-        std::array<float,4*MaxHidden> hidden_out;
         auto* first=hidden_out.data();
         float shortcut=layer(input.data(),first,stacks[head].first,flags&pika::Skip);
         auto* next=first+expanded(hidden);

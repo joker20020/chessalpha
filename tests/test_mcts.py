@@ -88,8 +88,13 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(result["plan"]["simulations"], 0)
                 self.assertGreater(result["simulations"], 0)
                 self.check_result(result, result["simulations"])
-                for bad in (dict(time_ms=0), dict(profile="selfplay"), dict(mode="hybrid"),
-                            dict(fusion={"tree": {"strategy": "gumbel"}}),
+                for extra in (dict(mode="hybrid"), dict(fusion={"tree": {"strategy": "gumbel", "gumbel_candidates": 8}})):
+                    result = run(game, **(options | extra))
+                    self.assertEqual(result["stop_reason"], "time")
+                    self.assertGreater(result["simulations"], 0)
+                    if "fusion" in extra:
+                        self.assertEqual(result["halving"], [8, 4, 2, 1])
+                for bad in (dict(time_ms=0), dict(profile="selfplay"),
                             dict(fusion={"tree": {"strategy": "athenan"}})):
                     with self.subTest(bad=bad), self.assertRaises(ValueError):
                         game.search(**(options | bad))

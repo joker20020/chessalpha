@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InferenceSettings from "./InferenceSettings.vue"
 import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, ref } from "vue"
 import { routes, minimax, dualModes, relevant, helpText, type Route } from "./routes"
@@ -92,7 +93,7 @@ const hints: Record<string, string> = {
 }
 function outOfRange(value: unknown, f: Field) {
   return f.min != null && (typeof value !== "number" || !Number.isFinite(value) ||
-    value < f.min || value > f.max! || (f.integer && !Number.isInteger(value)))
+    value < f.min || (f.max != null && value > f.max) || (f.integer && !Number.isInteger(value)))
 }
 const invalid = computed(() => {
   const c = config.value
@@ -102,7 +103,7 @@ const invalid = computed(() => {
     return "模拟上限需为 1–1000000 的整数。"
   for (const group of Object.values(groups.value)) {
     for (const [k, f] of Object.entries(group)) {
-      if (outOfRange(c[k], f)) return f.label + " 范围为 " + f.min + "–" + f.max
+      if (outOfRange(c[k], f)) return f.label + (f.max == null ? " 需不小于 " + f.min : " 范围为 " + f.min + "–" + f.max)
     }
   }
   return ""
@@ -155,6 +156,7 @@ function apply() {
         </option>
       </ModelSelect>
     </label>
+    <InferenceSettings v-if="policy" v-model:device="config.inference_gpu" v-model:batch="config.inference_batch" placement :serial="!stoneSearch" />
     <template v-if="stoneSearch && ready">
       <div class="grid">
         <label>每步模拟上限<input id="simulations" type="number" min="1" max="1000000" v-model.number="config.simulations"/></label>
@@ -221,6 +223,8 @@ function apply() {
         </ModelSelect>
       </label>
     </div>
+    <InferenceSettings v-if="engine !== 'ab' && hasPolicy && !bootstrap"
+      v-model:device="config.inference_gpu" v-model:batch="config.inference_batch" />
     <small v-if="engine === 'puct'">{{ routes[route].hint }}</small>
     <small>切换模型仅影响当前对局。新开局使用「训练与模型」中选用的版本。</small>
     <div class="grid">

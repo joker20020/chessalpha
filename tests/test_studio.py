@@ -56,7 +56,7 @@ class SessionTests(unittest.TestCase):
         config = self.session.config.copy()
         for k in ("tt", "ordering", "pvs", "lmr", "quiescence"):
             self.assertTrue(schema[k]["default"])
-        for bad in ({"cpuct": -1}, {"tt": 1}, {"leaf_depth": 33}, {"nodes": -1},
+        for bad in ({"cpuct": -1}, {"tt": 1}, {"leaf_depth": 256}, {"nodes": -1},
                     {"verify_reserve": 1}, {"tt_entries": 1.5}, {"noise": .4}):
             with self.assertRaises(ValueError):
                 self.command("configure", config={**config, **bad})

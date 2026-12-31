@@ -92,6 +92,8 @@ def load_library(path=None, *, expected=ABI_VERSION):
     }
     if hasattr(dll, "ca_placement_policy"):
         signatures["ca_placement_policy"] = [handle, string, C.POINTER(C.c_float), C.c_uint64, *output]
+        if hasattr(dll, "ca_placement_batch"):
+            signatures["ca_placement_batch"] = signatures["ca_placement_policy"]
     if hasattr(dll, "ca_game_encode"):
         signatures["ca_game_encode"] = [handle, C.POINTER(Tensor), C.c_uint32, *output]
     for name, args in signatures.items():
@@ -190,9 +192,12 @@ class Runtime(_Resource):
         handle = C.c_void_p()
         paths = {k: os.fspath(v) for k, v in (models or {}).items()}
         settings = {"schema": 1, "threads": threads, "models": paths}
-        if type(inference_gpu) is not int or not -1 <= inference_gpu <= 127:
+        if type(inference_gpu) is not int or inference_gpu < -1:
             raise ValueError("invalid inference GPU index")
+        self._leaf_batch = min(64, batch_size or min(8, threads)) if inference_gpu >= 0 else 1
         self._placement = set(policies or {}) & {"go", "gomoku"}
+        if self._placement and self._leaf_batch > 1 and not hasattr(dll, "ca_placement_batch"):
+            raise VersionError("请重新构建引擎以启用围棋和五子棋批量推理")
         if self._placement and not hasattr(dll, "ca_placement_policy"):
             raise VersionError("请重新构建引擎以启用围棋和五子棋策略")
         if policies:
@@ -247,7 +252,8 @@ class Runtime(_Resource):
             with self._lock:
                 self._open()
                 return StoneGame(variant, start, moves, rules,
-                                 self._placement_policy if variant in self._placement else None)
+                                 self._placement_policy if variant in self._placement else None,
+                                 self._placement_batch if variant in self._placement else None, self._leaf_batch)
         config = {"schema": 1, "variant": variant, "start": start, "moves": list(moves)}
         if rules is not None:
             config["rules"] = rules
@@ -256,6 +262,16 @@ class Runtime(_Resource):
     def _placement_policy(self, variant, planes):
         data = (C.c_float * len(planes))(*planes)
         return self._read(self._dll.ca_placement_policy, variant.encode(), data, len(data), capacity=131072)
+
+    def _placement_batch(self, boards):
+        observations = [board.observation() for board in boards]
+        flat = [x for planes, _ in observations for x in planes]
+        data = (C.c_float * len(flat))(*flat)
+        rows = self._read(self._dll.ca_placement_batch, boards[0].variant.encode(), data, len(data),
+                          capacity=16384 * len(boards))
+        for board, (_, actions), row in zip(boards, observations, rows, strict=True):
+            row["priors"] = board.priors(row["logits"], actions)
+        return rows
 
     def selfplay(self, variant, output, *, request_id, **options):
         with self._lock:

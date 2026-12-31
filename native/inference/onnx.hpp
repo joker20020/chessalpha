@@ -91,7 +91,7 @@ public:
         }
         std::ifstream stream(nnue::utf8_path(file),std::ios::binary|std::ios::ate);
         auto size=stream.tellg();
-        if (size<=0 || size>512*1024*1024) throw nnue::ModelError("invalid ONNX model size");
+        if (size<=0 || size>INT32_MAX) throw nnue::ModelError("invalid ONNX model size");
         std::vector<char> data(static_cast<size_t>(size));
         if (!stream.seekg(0).read(data.data(),size)) throw nnue::ModelError("cannot read ONNX model");
         std::string format=std::string("ca-pv-v1-")+variant;

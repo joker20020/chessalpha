@@ -37,6 +37,23 @@ class Matches(unittest.TestCase):
             time.sleep(0.01)
         self.fail("match did not finish")
 
+    def test_independent_budgets_override_per_side_caps(self):
+        players = [dict(mode="puct", algorithm=a, simulations=1) for a in ("puct", "gumbel")]
+        self.start(players=players, budget="simulations", simulations=17, time_ms=0, plies=2)
+        fixed = self.finish()
+        self.assertEqual(fixed["config"]["time_ms"], 0)
+        for stats in fixed["stats"]:
+            self.assertEqual(stats["simulations"], 17 * stats["moves"])
+        self.start(players=players, budget="time", time_ms=40, plies=2)
+        timed = self.finish()
+        for p, stats in zip(timed["config"]["players"], timed["stats"]):
+            self.assertEqual(p["simulations"], 0)
+            self.assertGreater(stats["simulations"], stats["moves"])
+        for invalid in (dict(budget="time"), dict(players=players, budget="simulations", simulations=0),
+                        dict(players=players, inference_gpu=0), dict(players=players, budget="unknown")):
+            with self.assertRaises(ValueError):
+                self.start(**invalid)
+
     def test_mate_reversed_colours_and_replay_leave_board_intact(self):
         original = self.studio.dispatch("snapshot", {})
         for variant, fen in arena.TACTICS.items():
@@ -295,6 +312,28 @@ class Matches(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NNUE"):
             self.start(players=[dict(mode="puct", policy=models[0]["key"],
                                      nnue=models[1]["key"], simulations=8)] * 2)
+
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_gpu_match_with_cpu_baseline(self):
+        import torch
+        from chessalpha.training.policy import PolicyValue, export
+        from tests.test_px0 import SHAPE
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        file = self.root / "chess.onnx"
+        model_id = export(PolicyValue("chess", **SHAPE), file)["policy_id"]
+        key = registry.import_model(self.root / "training/chess", file)
+        players = [dict(mode="puct", policy=key, algorithm="gumbel"), dict(mode="fast_mcts")]
+        self.start(players=players, threads=4, inference_gpu=0, inference_batch=8,
+                   budget="simulations", simulations=32, plies=2)
+        neural, baseline = self.finish()["stats"]
+        self.assertEqual(neural["policy_id"], model_id)
+        self.assertEqual(neural["inference_gpu"], 0)
+        self.assertEqual(neural["inference_batch"], 4)
+        self.assertGreater(neural["effective_batch"], 1)
+        self.assertEqual(baseline["inference_gpu"], -1)
+        self.assertEqual(neural["simulations"], baseline["simulations"])
 
     @unittest.skipUnless(HAS_TRAIN, "training group required")
     def test_two_external_policies_are_used_by_their_own_side(self):

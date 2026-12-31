@@ -26,7 +26,7 @@ inline void keys(const Json& j,std::string path,std::initializer_list<std::strin
         require(std::find(names.begin(),names.end(),key)!=names.end(),path+"."+key);
 }
 template<class T>
-T param(const Json& j,const char* key,T fallback,T low,T high) {
+T param(const Json& j,const char* key,T fallback,T low,T high=std::numeric_limits<T>::max()) {
     if (!j.contains(key)) return fallback;
     auto& v=j.at(key);
     require((std::is_integral_v<T>?v.is_number_integer():v.is_number()) && v>=low && v<=high,key);
@@ -40,11 +40,11 @@ inline Options alpha_beta(const Json& j) {
     opt.pvs=j.value("pvs",true);
     opt.lmr=j.value("lmr",true);
     opt.quiescence=j.value("quiescence",true);
-    opt.tt_entries=param(j,"tt_entries",65536,1,4194304);
-    opt.q_depth=param(j,"q_depth",8,1,64);
-    opt.lmr_depth=param(j,"lmr_depth",3,2,64);
-    opt.lmr_after=param(j,"lmr_after",3,1,256);
-    opt.lmr_reduction=param(j,"lmr_reduction",1,1,32);
+    opt.tt_entries=param(j,"tt_entries",65536,1);
+    opt.q_depth=param(j,"q_depth",8,1,MAX_PLY-1);
+    opt.lmr_depth=param(j,"lmr_depth",3,2,MAX_PLY-1);
+    opt.lmr_after=param(j,"lmr_after",3,1);
+    opt.lmr_reduction=param(j,"lmr_reduction",1,1);
     return opt;
 }
 // One observer for all Gumbel searches of an ordinary RGSC game. It never
@@ -105,21 +105,21 @@ struct Config {
             limits[field]=j.at(field);
         }
         c.search=alpha_beta(j);
-        c.temperature_plies=param(j,"temperature_plies",20,0,2048);
+        c.temperature_plies=param(j,"temperature_plies",20,0);
         require(c.self || !j.contains("temperature_plies"),"temperature_plies");
-        c.ab=param(limits,"ab_nodes",100000,0,1000000000);
-        c.ms=param(limits,"time_ms",0,0,3600000);
-        c.tree_mb=param(limits,"tree_mb",128,1,4096);
+        c.ab=param(limits,"ab_nodes",100000,0);
+        c.ms=param(limits,"time_ms",0,0);
+        c.tree_mb=param(limits,"tree_mb",128,1);
         c.threads=param(parallel,"workers_per_tree",param(j,"threads",max,1,max),1,max);
         require(!j.contains("threads") || !parallel.contains("workers_per_tree"),"parallel.workers_per_tree");
-        c.loss=param(parallel,"virtual_loss",param(j,"virtual_loss",1.,0.,100.),0.,100.);
+        c.loss=param(parallel,"virtual_loss",param(j,"virtual_loss",1.,0.),0.);
         require(!j.contains("virtual_loss") || !parallel.contains("virtual_loss"),"parallel.virtual_loss");
         c.virtual_visits=parallel.value("virtual_visits",true);
-        c.cpuct=param(j,"cpuct",1.5,0.,100.);
+        c.cpuct=param(j,"cpuct",1.5,0.);
         c.seed=param(j,"seed",42,0,2147483647);
-        c.temperature=param(j,"temperature",1.,0.,10.);
+        c.temperature=param(j,"temperature",1.,0.);
         c.noise=param(j,"noise",.25,0.,1.);
-        c.alpha=param(j,"alpha",.3,.01,100.);
+        c.alpha=param(j,"alpha",.3,std::numeric_limits<double>::denorm_min());
         require(c.self || (!j.contains("temperature") && !j.contains("alpha") && !j.contains("noise")),"exploration");
         // Registration points. Reserved IDs deliberately have no factory yet.
         for (auto [slot,id,reserved]:std::initializer_list<std::array<const char*,3>>{
@@ -138,13 +138,13 @@ struct Config {
                     c.noise=0;
                     auto& tree=f[slot];
                     if (c.minimax()) {
-                        c.tree_samples=param(part,"tree_samples",4,0,16);
+                        c.tree_samples=param(part,"tree_samples",4,0);
                         tree["tree_samples"]=c.tree_samples;
                         if (c.algorithm=="rcas") {
-                            c.rcas_depth=param(part,"rcas_depth",2,2,5);
-                            c.rcas_gap=param(part,"rcas_gap",100,0,1000);
-                            c.rcas_margin=param(part,"rcas_margin",60,0,1000);
-                            c.rcas_nodes=param(part,"rcas_nodes",50000,1,10000000);
+                            c.rcas_depth=param(part,"rcas_depth",2,2,MAX_PLY-1);
+                            c.rcas_gap=param(part,"rcas_gap",100,0);
+                            c.rcas_margin=param(part,"rcas_margin",60,0);
+                            c.rcas_nodes=param(part,"rcas_nodes",50000,1);
                             c.rcas_guidance=param(part,"rcas_guidance",1.,0.,1.);
                             if (c.rcas_guidance!=1.) tree["rcas_guidance"]=c.rcas_guidance;
                             c.rcas_audit=param(part,"rcas_audit",.05,0.,1.);
@@ -154,40 +154,40 @@ struct Config {
                             c.dual_mode=part.value("dual_mode","parallel");
                             require(c.dual_mode=="parallel" || c.dual_mode=="serial" || c.dual_mode=="adaptive" ||
                                     c.dual_mode=="ubfm" || c.dual_mode=="descent","dual_mode");
-                            c.proof_bonus=param(part,"proof_bonus",.03,0.,2.);
-                            c.policy_bonus=param(part,"policy_bonus",.35,0.,5.);
-                            c.descent_ratio=param(part,"descent_ratio",.35,0.,.9);
-                            c.uncertainty=param(part,"uncertainty",.15,0.,2.);
+                            c.proof_bonus=param(part,"proof_bonus",.03,0.);
+                            c.policy_bonus=param(part,"policy_bonus",.35,0.);
+                            c.descent_ratio=param(part,"descent_ratio",.35,0.,1.);
+                            c.uncertainty=param(part,"uncertainty",.15,0.);
                             tree.update({{"dual_mode",c.dual_mode},{"policy_bonus",c.policy_bonus},{"proof_bonus",c.proof_bonus},
                                 {"descent_ratio",c.descent_ratio},{"uncertainty",c.uncertainty}});
                         }
                     } else {
-                        c.candidates=param(part,"gumbel_candidates",16,2,128);
-                        c.gumbel_scale=param(part,"gumbel_scale",1.,.01,10.);
+                        c.candidates=param(part,"gumbel_candidates",16,2);
+                        c.gumbel_scale=param(part,"gumbel_scale",1.,std::numeric_limits<double>::denorm_min());
                         tree.update({{"gumbel_candidates",c.candidates},{"gumbel_scale",c.gumbel_scale}});
                     }
                     continue;
                 }
-                c.cpuct_factor=param(part,"cpuct_factor",0.,0.,100.);
-                c.cpuct_base=param(part,"cpuct_base",19652.,1.,1.e8);
-                c.fpu_reduction=param(part,"fpu_reduction",0.,0.,2.);
-                c.moves_left_bonus=param(part,"moves_left_bonus",profile=="play"?.03:0.,0.,.2);
-                c.draw_bias=param(part,"draw_bias",0.,-.5,.5);
+                c.cpuct_factor=param(part,"cpuct_factor",0.,0.);
+                c.cpuct_base=param(part,"cpuct_base",19652.,1.);
+                c.fpu_reduction=param(part,"fpu_reduction",0.,0.);
+                c.moves_left_bonus=param(part,"moves_left_bonus",profile=="play"?.03:0.,0.);
+                c.draw_bias=param(part,"draw_bias",0.,-1.,1.);
                 if (profile=="play" && !c.bootstrap) f[slot]["moves_left_bonus"]=c.moves_left_bonus;
             } else keys(part,std::string("fusion.")+slot,{"strategy"});
             auto name=part.value("strategy",id);
             require(name!=reserved && name==id,std::string("fusion.")+slot+".strategy: "+name);
             f[slot]["strategy"]=name;
         }
-        // Timed bootstrap PUCT can run to the deadline (zero) or a user count.
-        // Other strategies still require their original bounded budget.
+        // A zero count means clock-only. Minimax allocates a finite expansion
+        // budget between trees and self-play needs a reproducible visit target.
         c.recycle_tree=c.ms>0 && profile=="eval" && c.bootstrap && !c.tactical && c.algorithm=="puct";
         c.simulations=c.recycle_tree
             ? param<int64_t>(limits,"simulations",256,0,std::numeric_limits<int64_t>::max())
-            : param(limits,"simulations",256,1,10000000);
+            : param(limits,"simulations",256,c.ms && !c.self && !c.minimax()?0:1,profile=="play" ? 10000000 : std::numeric_limits<int>::max());
         auto& leaf=f["leaf"];
-        c.leaf_nodes=param(leaf,"nodes",512,1,10000000);
-        c.leaf_depth=param(leaf,"depth",2,1,32);
+        c.leaf_nodes=param(leaf,"nodes",512,1);
+        c.leaf_depth=param(leaf,"depth",2,1,MAX_PLY-1);
         c.mix=param(leaf,"mix",.35,0.,1.);
         if (c.tactical) leaf.update({{"nodes",c.leaf_nodes},{"depth",c.leaf_depth},{"mix",c.mix}});
         c.disagreement=param(leaf,"disagreement",.35,0.,2.);
@@ -203,10 +203,10 @@ struct Config {
         require(choice==decision || (!c.self && c.verify && c.tactical),"fusion.final.strategy");
         if (c.verify) {
             keys(final,"fusion.final",{"strategy","depth","reserve","margin","top_k"});
-            c.depth=param(final,"depth",param(j,"depth",4,1,32),1,32);
-            c.reserve=param(final,"reserve",.25,0.,.95);
+            c.depth=param(final,"depth",param(j,"depth",4,1,MAX_PLY-1),1,MAX_PLY-1);
+            c.reserve=param(final,"reserve",.25,0.,std::nextafter(1.,0.));
             c.margin=param(final,"margin",.25,0.,2.);
-            c.top=param(final,"top_k",3,2,32);
+            c.top=param(final,"top_k",3,2);
             final.update({{"depth",c.depth},{"reserve",c.reserve},{"margin",c.margin},{"top_k",c.top}});
         } else if (!c.self && !c.tactical && c.algorithm=="puct") {
             keys(final,"fusion.final",{"strategy","avoid_immediate_loss"});

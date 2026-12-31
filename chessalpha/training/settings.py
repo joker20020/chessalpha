@@ -9,50 +9,58 @@ TREE = ("generate", "policy", "rounds")
 ALL = ("nnue", "generate", "policy", "rounds")
 DATA_JOBS = ("nnue_play", "label")
 FIELDS = {}
+# These fields cross a signed C++ int boundary. Other counts need only a minimum.
+INT_MAX = (1 << 31) - 1
+MAX_DEPTH = 255  # native MAX_PLY - 1
+FLOAT_MAX = math.nextafter(math.inf, 0.)
+BELOW_ONE = math.nextafter(1., 0.)
+POSITIVE = math.nextafter(0., 1.)
 
 
 def group(title, modes, *specs):
     for name, label, default, *bounds in specs:
         entry = {"group": title, "modes": modes, "label": label, "default": default}
         if bounds:
-            entry.update(min=bounds[0], max=bounds[1], integer=type(default) is int)
+            entry.update(min=bounds[0], integer=type(default) is int)
+            if len(bounds) == 2:
+                entry["max"] = bounds[1]
         FIELDS[name] = entry
 
 
 group(
     "基本参数",
     PLAY,
-    ("rounds", "自博弈轮数", 8, 1, 9999),
-    ("games", "每轮局数", 32, 1, 100000),
-    ("plies", "每局最大半回合数", 512, 1, 2048),
-    ("simulations", "每步模拟数", 96, 1, 10000000),
+    ("rounds", "自博弈轮数", 8, 1),
+    ("games", "每轮局数", 32, 1, INT_MAX),
+    ("plies", "每局最大半回合数", 512, 1, INT_MAX),
+    ("simulations", "每步模拟数", 96, 1, INT_MAX),
     ("bootstrap", "允许无权重引导", False),
 )
-group("基本参数", TRAIN, ("epochs", "训练遍数", 2, 1, 10000))
+group("基本参数", TRAIN, ("epochs", "训练遍数", 2, 1))
 group("基本参数", POLICY, ("amp", "CUDA 混合精度", False))
 group("基本参数", POLICY, ("skip_eval", "跳过评测", False))
-group("优化器", ("rounds",), ("final_lr_ratio", "末轮学习率倍率 · 余弦衰减", 1.0, 0.0001, 1.0))
+group("优化器", ("rounds",), ("final_lr_ratio", "末轮学习率倍率 · 余弦衰减", 1.0, POSITIVE))
 group("基本参数", ("rounds",), ("follow_candidate", "下轮沿用实验候选", True))
 group("并行与批推理", ("rounds",), ("actor_learner", "并行采样与训练 · Actor–Learner", False))
 group("并行与批推理", TRAIN,
-      ("train_gpu", "训练起始 GPU 编号", 0, 0, 127),
-      ("train_gpus", "训练卡数 · 0 全部", 1, 0, 128))
-group("并行与批推理", PLAY, ("inference_gpus", "自博弈推理卡数 · 0 全部", 1, 0, 128))
-group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0, 200000))
+      ("train_gpu", "训练起始 GPU 编号", 0, 0, INT_MAX),
+      ("train_gpus", "训练卡数 · 0 全部", 1, 0, INT_MAX))
+group("并行与批推理", PLAY, ("inference_gpus", "自博弈推理卡数 · 0 全部", 1, 0, INT_MAX))
+group("基本参数", ("import",), ("limit", "最多导入局数", 0, 0))
 group(
     "NNUE 自博弈",
     ("nnue_play",),
-    ("opening_plies", "开局采样步数", 12, 0, 2048),
-    ("top_moves", "开局候选着法数", 5, 1, 64),
-    ("score_margin", "候选最大分差", 60, 0, 2000),
+    ("opening_plies", "开局采样步数", 12, 0),
+    ("top_moves", "开局候选着法数", 5, 1),
+    ("score_margin", "候选最大分差", 60, 0),
 )
 
 group(
     "NNUE 网络结构",
     ("nnue",),
-    ("nnue_width", "每视角累加器宽度", 256, 1, 1024),
-    ("nnue_hidden", "第一隐藏层宽度", 32, 1, 256),
-    ("nnue_hidden2", "第二隐藏层宽度 · 0 关闭", 0, 0, 256),
+    ("nnue_width", "每视角累加器宽度", 256, 1),
+    ("nnue_hidden", "第一隐藏层宽度", 32, 1),
+    ("nnue_hidden2", "第二隐藏层宽度 · 0 关闭", 0, 0),
     ("nnue_pikafish", "Pikafish 风格网络", False),
     ("nnue_heads", "按子力分配的输出头数", 8, 1, 16),
     ("nnue_material", "按进攻子力拆分输入桶", True),
@@ -76,12 +84,12 @@ group(
     "策略网络结构",
     POLICY,
     ("fresh_policy", "不继承初始权重，从头训练新网络", False),
-    ("model_channels", "主干通道数", 64, 1, 256),
-    ("model_blocks", "残差块数", 6, 0, 32),
-    ("policy_channels", "策略头通道数", 8, 1, 32),
-    ("value_channels", "价值头通道数", 2, 1, 32),
-    ("value_hidden", "价值头隐藏层宽度", 128, 1, 1024),
-    ("se_ratio", "SE 通道压缩比 · 0 关闭", 0, 0, 64),
+    ("model_channels", "主干通道数", 64, 1),
+    ("model_blocks", "残差块数", 6, 0),
+    ("policy_channels", "策略头通道数", 8, 1),
+    ("value_channels", "价值头通道数", 2, 1),
+    ("value_hidden", "价值头隐藏层宽度", 128, 1),
+    ("se_ratio", "SE 通道压缩比 · 0 关闭", 0, 0),
     ("compact_policy", "起点与终点注意力策略头", False),
     ("wdl", "胜和负三分类价值头", False),
     ("moves_left", "预测剩余半回合数", False),
@@ -101,56 +109,56 @@ def architecture(config):
 group(
     "更新与回放",
     POLICY,
-    ("updates_per_round", "每轮更新次数 · 0 按遍", 0, 0, 10000000),
-    ("shuffle_rows", "打乱窗口 · 局面", 512, 1, 16384),
+    ("updates_per_round", "每轮更新次数 · 0 按遍", 0, 0),
+    ("shuffle_rows", "打乱窗口 · 局面", 512, 1),
     ("mirror", "左右镜像增强 · 50%", False),
 )
 group(
     "更新与回放",
     ("rounds",),
-    ("replay_capacity", "回放容量 · 局面，0 不限", 50000, 0, 1000000000),
-    ("replay_rounds", "保留最近轮数 · 0 不限", 6, 0, 9999),
-    ("warmup_samples", "回放预热 · 最少局面数", 0, 0, 1000000000),
+    ("replay_capacity", "回放容量 · 局面，0 不限", 50000, 0),
+    ("replay_rounds", "保留最近轮数 · 0 不限", 6, 0),
+    ("warmup_samples", "回放预热 · 最少局面数", 0, 0),
     ("adaptive_warmup", "预热不足时自动扩展回放轮数", True),
 )
 
 group(
     "优化器",
     TRAIN,
-    ("batch", "训练批大小", 128, 1, 1024),
-    ("lr", "目标学习率", 0.0005, 1e-10, 10.0),
-    ("warmup_steps", "学习率预热更新次数", 50, 0, 10000000),
-    ("weight_decay", "权重衰减", 0.01, 0.0, 1.0),
-    ("grad_clip", "梯度范数上限 · 0 关闭", 1.0, 0.0, 10000.0),
-    ("adam_beta1", "AdamW β₁", 0.9, 0.0, 0.99999999),
-    ("adam_beta2", "AdamW β₂", 0.999, 0.0, 0.99999999),
-    ("adam_eps", "AdamW ε", 1e-8, 1e-12, 1.0),
-    ("train_threads", "PyTorch CPU 线程", 2, 1, 64),
+    ("batch", "训练批大小", 128, 1, (1 << 32) - 1),
+    ("lr", "目标学习率", 0.0005, POSITIVE),
+    ("warmup_steps", "学习率预热更新次数", 50, 0),
+    ("weight_decay", "权重衰减", 0.01, 0.0),
+    ("grad_clip", "梯度范数上限 · 0 关闭", 1.0, 0.0),
+    ("adam_beta1", "AdamW β₁", 0.9, 0.0, BELOW_ONE),
+    ("adam_beta2", "AdamW β₂", 0.999, 0.0, BELOW_ONE),
+    ("adam_eps", "AdamW ε", 1e-8, POSITIVE),
+    ("train_threads", "PyTorch CPU 线程", 2, 1, INT_MAX),
 )
 group(
     "优化器",
     POLICY,
     ("q_ratio", "搜索价值 Q 占比", 0.0, 0.0, 1.0),
-    ("moves_weight", "剩余步数损失权重", 0.1, 0.0, 100.0),
-    ("ema_decay", "EMA 衰减 · 0 关闭", 0.0, 0.0, 0.999999),
-    ("lr_decay", "每遍学习率倍率", 0.96, 0.0001, 1.0),
-    ("policy_weight", "策略损失权重", 1.0, 0.0, 100.0),
-    ("value_weight", "价值损失权重", 1.0, 0.0, 100.0),
+    ("moves_weight", "剩余步数损失权重", 0.1, 0.0),
+    ("ema_decay", "EMA 衰减 · 0 关闭", 0.0, 0.0, BELOW_ONE),
+    ("lr_decay", "每遍学习率倍率", 0.96, POSITIVE),
+    ("policy_weight", "策略损失权重", 1.0, 0.0),
+    ("value_weight", "价值损失权重", 1.0, 0.0),
 )
 group(
     "检查点",
     TRAIN,
-    ("save_every", "每隔多少次更新保存 · 0 关闭", 500, 0, 10000000),
-    ("save_epochs", "每隔多少遍保存 · 0 关闭", 1, 0, 10000),
-    ("keep_checkpoints", "保留训练检查点数", 2, 1, 1000),
+    ("save_every", "每隔多少次更新保存 · 0 关闭", 500, 0),
+    ("save_epochs", "每隔多少遍保存 · 0 关闭", 1, 0),
+    ("keep_checkpoints", "保留训练检查点数", 2, 1),
 )
 
 group(
     "模型保留",
     ("rounds",),
     ("auto_prune_models", "自动清理过期候选模型", True),
-    ("keep_models", "保留最近模型数", 2, 1, 9999),
-    ("keep_model_every", "每隔多少轮保留 · 0 关闭", 10, 0, 9999),
+    ("keep_models", "保留最近模型数", 2, 1),
+    ("keep_model_every", "每隔多少轮保留 · 0 关闭", 10, 0),
     ("keep_best_model", "保留最佳评测模型", True),
 )
 
@@ -158,58 +166,58 @@ group("基本参数", ("nnue",), ("relabel", "重新生成教师评分", False))
 group(
     "NNUE 标注",
     ("nnue",),
-    ("label_games", "标注局数上限 · 0 全部", 0, 0, 200000),
-    ("depth", "教师搜索深度 · 0 仅用胜负", 2, 0, 64),
-    ("valid", "验证集比例", 0.1, 0.0, 0.999999),
+    ("label_games", "标注局数上限 · 0 全部", 0, 0),
+    ("depth", "教师搜索深度 · 0 仅用胜负", 2, 0, MAX_DEPTH),
+    ("valid", "验证集比例", 0.1, 0.0, BELOW_ONE),
     ("beta", "教师分占比", 0.7, 0.0, 1.0),
     ("use_teacher", "用当前选用的 NNUE 标注", False),
 )
 
 group("并行与批推理", ALL, ("seed", "随机种子", 42, 0, 2147483647))
-group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索线程总数", 8, 1, 32))
+group("并行与批推理", ("nnue", "rounds", "generate"), ("threads", "搜索线程总数", 8, 1, INT_MAX))
 group(
     "并行与批推理",
     PLAY,
-    ("active", "并发局数", 2, 1, 32),
-    ("workers_per_tree", "每树线程 · 0 自动分配", 0, 0, 32),
-    ("write_queue", "待写入队列 · 局", 4, 1, 256),
+    ("active", "并发局数", 2, 1, INT_MAX),
+    ("workers_per_tree", "每树线程 · 0 自动分配", 0, 0, INT_MAX),
+    ("write_queue", "待写入队列 · 局", 4, 1, INT_MAX),
 )
 group(
     "并行与批推理",
     TREE,
-    ("inference_batch", "批推理上限 · 0 自动", 4, 0, 128),
-    ("inference_gpu", "推理 GPU 编号 · -1 使用 CPU", -1, -1, 127),
-    ("batch_us", "组批等待 · 微秒", 0, 0, 100000),
-    ("queue_size", "推理队列容量", 64, 1, 4096),
+    ("inference_batch", "批推理上限 · 0 自动", 4, 0, INT_MAX),
+    ("inference_gpu", "推理 GPU 编号 · -1 使用 CPU", -1, -1, INT_MAX),
+    ("batch_us", "组批等待 · 微秒", 0, 0, INT_MAX),
+    ("queue_size", "推理队列容量", 64, 1, INT_MAX),
 )
 group(
     "MCTS 搜索",
     TREE,
-    ("cpuct_factor", "动态探索增量系数 · 0 关闭", 0.0, 0.0, 100.0),
-    ("cpuct_base", "动态探索基数", 19652, 1, 100000000),
-    ("fpu_reduction", "首次访问估值折减 · 0 关闭", 0.0, 0.0, 2.0),
-    ("moves_left_bonus", "剩余步数偏好 · 0 关闭", 0.03, 0.0, 0.2),
-    ("draw_bias", "WDL 和棋偏好 · 0 中性", 0.0, -0.5, 0.5),
-    ("cpuct", "PUCT 探索系数", 1.5, 0.0, 100.0),
-    ("tree_mb", "单树内存上限 · MiB", 128, 1, 4096),
+    ("cpuct_factor", "动态探索增量系数 · 0 关闭", 0.0, 0.0),
+    ("cpuct_base", "动态探索基数", 19652, 1, INT_MAX),
+    ("fpu_reduction", "首次访问估值折减 · 0 关闭", 0.0, 0.0),
+    ("moves_left_bonus", "剩余步数偏好 · 0 关闭", 0.03, 0.0),
+    ("draw_bias", "WDL 和棋偏好 · 0 中性", 0.0, -1.0, 1.0),
+    ("cpuct", "PUCT 探索系数", 1.5, 0.0),
+    ("tree_mb", "单树内存上限 · MiB", 128, 1, INT_MAX),
     ("virtual_visits", "计入虚访问", True),
-    ("virtual_loss", "虚损失强度", 1.0, 0.0, 100.0),
+    ("virtual_loss", "虚损失强度", 1.0, 0.0),
 )
 group(
     "MCTS 搜索",
     PLAY,
     ("noise", "根噪声占比 ε", 0.25, 0.0, 1.0),
-    ("alpha", "Dirichlet α", 0.3, 0.01, 100.0),
-    ("temperature", "采样温度 τ", 1.0, 0.0, 10.0),
-    ("temperature_plies", "温度采样半回合数", 20, 0, 2048),
+    ("alpha", "Dirichlet α", 0.3, POSITIVE),
+    ("temperature", "采样温度 τ", 1.0, 0.0),
+    ("temperature_plies", "温度采样半回合数", 20, 0, INT_MAX),
 )
 
 group(
     "B 战术融合",
     TREE,
-    ("ab_nodes", "每步 AB 总节点 · 0 关闭", 100000, 0, 1000000000),
-    ("leaf_nodes", "单次叶搜索节点", 512, 1, 10000000),
-    ("leaf_depth", "叶搜索深度", 2, 1, 32),
+    ("ab_nodes", "每步 AB 总节点 · 0 关闭", 100000, 0, INT_MAX),
+    ("leaf_nodes", "单次叶搜索节点", 512, 1, INT_MAX),
+    ("leaf_depth", "叶搜索深度", 2, 1, MAX_DEPTH),
     ("leaf_mix", "AB 估值占比", 0.35, 0.0, 1.0),
     ("disagreement", "估值分歧阈值", 0.35, 0.0, 2.0),
     ("on_check", "被将时触发", True),
@@ -221,38 +229,40 @@ group(
     "Alpha-Beta 搜索",
     ALL,
     ("tt", "置换表", True),
-    ("tt_entries", "每线程置换表条目数", 65536, 1, 4194304),
+    ("tt_entries", "每线程置换表条目数", 65536, 1, INT_MAX),
     ("ordering", "走法排序", True),
     ("pvs", "主变化搜索 PVS", True),
     ("quiescence", "静态搜索", True),
-    ("q_depth", "静态搜索深度", 8, 1, 64),
+    ("q_depth", "静态搜索深度", 8, 1, MAX_DEPTH),
     ("lmr", "后期着法减深 LMR", True),
-    ("lmr_depth", "LMR 最小深度", 3, 2, 64),
-    ("lmr_after", "LMR 跳过前几着", 3, 1, 256),
-    ("lmr_reduction", "LMR 额外减深", 1, 1, 32),
+    ("lmr_depth", "LMR 最小深度", 3, 2, MAX_DEPTH),
+    ("lmr_after", "LMR 跳过前几着", 3, 1, INT_MAX),
+    ("lmr_reduction", "LMR 额外减深", 1, 1, INT_MAX),
     ("nnue_int8", "NNUE 隐藏层 INT8 推理", False),
 )
 group(
     "D 根节点复核",
     POLICY,
     ("eval_verify", "评测时启用 D 复核", False),
-    ("verify_depth", "复核搜索深度", 4, 1, 32),
-    ("verify_top", "候选着法数", 3, 2, 32),
-    ("verify_reserve", "预留预算占比", 0.25, 0.0, 0.95),
+    ("verify_depth", "复核搜索深度", 4, 1, MAX_DEPTH),
+    ("verify_top", "候选着法数", 3, 2, INT_MAX),
+    ("verify_reserve", "预留预算占比", 0.25, 0.0, BELOW_ONE),
     ("verify_margin", "复核领先阈值", 0.25, 0.0, 2.0),
 )
+FIELDS["eval_budget"] = dict(group="评测与晋级", modes=POLICY, label="评测预算", default="both",
+                             choices=("both", "simulations", "time"))
 group(
     "评测与晋级",
     POLICY,
-    ("pairs", "评测开局对数", 1, 1, 400),
-    ("eval_ms", "每步毫秒", 150, 10, 60000),
-    ("eval_plies", "每局半回合上限", 512, 1, 2048),
-    ("eval_threads", "评测搜索线程", 1, 1, 32),
-    ("eval_simulations", "评测每步模拟上限", 64, 1, 10000000),
-    ("tactical_simulations", "战术题模拟数", 96, 1, 10000000),
+    ("pairs", "评测开局对数", 1, 1),
+    ("eval_ms", "每步毫秒", 150, 1, INT_MAX),
+    ("eval_plies", "每局半回合上限", 512, 1, INT_MAX),
+    ("eval_threads", "评测搜索线程", 1, 1, INT_MAX),
+    ("eval_simulations", "评测每步模拟上限", 64, 1, INT_MAX),
+    ("tactical_simulations", "战术题模拟数", 96, 1, INT_MAX),
     ("auto_promote", "允许合格版本自动晋级", True),
-    ("min_pairs", "晋级最低对数", 100, 100, 400),
-    ("min_score", "置信区间下界须超过", 0.5, 0.5, 1.0),
+    ("min_pairs", "晋级最低对数", 100, 1),
+    ("min_score", "置信区间下界须超过", 0.5, 0.0, 1.0),
 )
 
 ALGORITHMS = ("puct", "gumbel", "athenan", "athenan_plus", "rcas")
@@ -260,30 +270,30 @@ DUAL_MODES = ("ubfm", "descent", "serial", "parallel", "adaptive")
 FIELDS["algorithm"] = dict(group="基本参数", modes=TREE, label="搜索路线", default="puct", choices=ALGORITHMS)
 FIELDS["dual_mode"] = dict(group="增强搜索", modes=TREE, label="双树调度", default="parallel", choices=DUAL_MODES)
 group("Gumbel 搜索", TREE,
-      ("gumbel_candidates", "根候选上限", 16, 2, 128),
-      ("gumbel_scale", "价值缩放", 1., 0.01, 10.))
+      ("gumbel_candidates", "根候选上限", 16, 2, INT_MAX),
+      ("gumbel_scale", "价值缩放", 1., POSITIVE))
 group("RGSC 遗憾引导", PLAY,
       ("rgsc", "RGSC 遗憾引导自博弈", False),
       ("rgsc_probability", "从遗憾池重开的概率", .5, 0., 1.),
-      ("rgsc_capacity", "遗憾池容量 · 局面", 100, 1, 1000),
-      ("rgsc_temperature", "遗憾池采样温度", .1, .01, 10.),
+      ("rgsc_capacity", "遗憾池容量 · 局面", 100, 1, INT_MAX),
+      ("rgsc_temperature", "遗憾池采样温度", .1, POSITIVE),
       ("rgsc_alpha", "重开结果的更新权重", .5, 0., 1.))
 group("增强搜索", TREE,
-      ("descent_ratio", "Descent 预算占比", .35, 0., .9),
-      ("proof_bonus", "胜负证明引导", .03, 0., 2.),
-      ("policy_bonus", "策略引导强度", .35, 0., 5.),
-      ("uncertainty", "估值变化奖励", .15, 0., 2.))
-group("树内学习", PLAY, ("tree_samples", "每步内部样本上限", 4, 0, 16))
-group("树内学习", POLICY, ("tree_weight", "内部价值损失权重", .25, 0., 5.))
+      ("descent_ratio", "Descent 预算占比", .35, 0., 1.),
+      ("proof_bonus", "胜负证明引导", .03, 0.),
+      ("policy_bonus", "策略引导强度", .35, 0.),
+      ("uncertainty", "估值变化奖励", .15, 0.))
+group("树内学习", PLAY, ("tree_samples", "每步内部样本上限", 4, 0, INT_MAX))
+group("树内学习", POLICY, ("tree_weight", "内部价值损失权重", .25, 0.))
 group("RCAS 学习", POLICY,
       ("rcas_heads", "风险、收益与条件应答预测", False),
-      ("rcas_aux_weight", "RCAS 辅助损失权重", .5, 0., 5.))
+      ("rcas_aux_weight", "RCAS 辅助损失权重", .5, 0.))
 group("反驳搜索", TREE,
       ("rcas_guidance", "预测引导强度", 1., 0., 1.),
-      ("rcas_depth", "战术筛查深度", 2, 2, 5),
-      ("rcas_nodes", "筛查节点上限", 50000, 1, 10000000),
-      ("rcas_gap", "深搜触发分差", 100, 0, 1000),
-      ("rcas_margin", "换招最小优势", 60, 0, 1000))
+      ("rcas_depth", "战术筛查深度", 2, 2, MAX_DEPTH),
+      ("rcas_nodes", "筛查节点上限", 50000, 1, INT_MAX),
+      ("rcas_gap", "深搜触发分差", 100, 0, INT_MAX),
+      ("rcas_margin", "换招最小优势", 60, 0, INT_MAX))
 group("反驳搜索", PLAY,
       ("rcas_audit", "低风险随机抽检率", .05, 0., 1.),
       ("rcas_target", "目标深搜比例", 0., 0., 1.))
@@ -322,7 +332,7 @@ TRAJECTORY_FIELDS = ("rounds", "games", "plies", "batch", "lr", "train_threads",
                      "value_hidden", "check_wins", "trajectory_step")
 group("单轨迹自博弈", ("trajectory",),
       ("check_wins", "优先走一步胜着", True),
-      ("trajectory_step", "策略改进步长", 1., .000001, 1.))
+      ("trajectory_step", "策略改进步长", 1., POSITIVE, 1.))
 
 
 def defaults(kind):
@@ -365,6 +375,23 @@ def quick(kind):
     }
 
 
+def valid_number(spec, value):
+    if type(value) is not int and (spec["integer"] or type(value) is not float):
+        return False
+    if not spec["integer"] and not -FLOAT_MAX <= value <= FLOAT_MAX:
+        return False
+    return value >= spec["min"] and ("max" not in spec or value <= spec["max"])
+
+
+def number_range(spec):
+    low = spec["min"]
+    if "max" not in spec:
+        return "大于 0" if low == POSITIVE else f"不小于 {low}"
+    if spec["max"] == BELOW_ONE:
+        return f"不小于 {low} 且小于 1"
+    return f"{low}–{spec['max']}"
+
+
 def normalize(kind, options):
     cfg = defaults(kind)
     cfg.update(device="auto", selfplay_eval="current", teacher_key=None, candidate=None, replay=None, dataset=None, starts=["startpos"])
@@ -380,13 +407,11 @@ def normalize(kind, options):
         elif "min" not in f:
             if type(val) is not bool:
                 raise ValueError(f["label"] + " 必须为开关")
-        elif (
-            (type(val) is not int if f["integer"] else type(val) not in (int, float))
-            or not f["min"] <= val <= f["max"]
-            or not math.isfinite(val)
-        ):
-            raise ValueError(f"{f['label']} ({k}) 范围为 {f['min']}–{f['max']}")
+        elif not valid_number(f, val):
+            raise ValueError(f"{f['label']} ({k}) 需为{number_range(f)}的{'整数' if f['integer'] else '数值'}")
     route = cfg["algorithm"]
+    if cfg["eval_budget"] != "both" and route not in ("puct", "gumbel"):
+        raise ValueError("独立评测预算仅适用于 PUCT 和 Gumbel")
     if cfg["rgsc"] and (kind not in PLAY or route != "gumbel"):
         raise ValueError("RGSC 仅适用于 Gumbel AlphaZero 自博弈")
     if cfg["rgsc"]:
@@ -448,10 +473,10 @@ def normalize(kind, options):
         starts = cfg["starts"]
         if (
             not isinstance(starts, list)
-            or not 1 <= len(starts) <= 1024
+            or not starts
             or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in starts)
         ):
-            raise ValueError("起始局面需要 1–1024 条 FEN")
+            raise ValueError("起始局面至少需要 1 条 FEN")
     if kind == "rounds":
         window = cfg["rounds"] if cfg["adaptive_warmup"] else cfg["replay_rounds"] or cfg["rounds"]
         cap = cfg["games"] * cfg["plies"] * min(window, cfg["rounds"])

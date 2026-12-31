@@ -58,24 +58,24 @@ function start() {
       <small>{{ playing ? '双方使用同一评估器进行 Alpha-Beta 搜索，保留每个局面的最佳分。没有 NNUE 时可从基础评估开始。'
         : '用所选模型重新搜索局面。模型仅用于本次评分，不改变对局设置。' }}</small>
       <div class="params">
-        <label>搜索深度<input required id="data-depth" type="number" min="1" max="64" v-model.number="depth" /></label>
-        <label>并行线程<input required id="data-threads" type="number" min="1" max="32" v-model.number="threads" /></label>
+        <label>搜索深度<input required id="data-depth" type="number" min="1" max="255" v-model.number="depth" /></label>
+        <label>并行线程<input required id="data-threads" type="number" min="1" v-model.number="threads" /></label>
         <template v-if="playing">
-          <label>对局数<input required id="data-games" type="number" min="1" max="100000" v-model.number="games" /></label>
-          <label>每局最多步数<input required id="data-plies" type="number" min="1" max="2048" v-model.number="plies" /></label>
+          <label>对局数<input required id="data-games" type="number" min="1" v-model.number="games" /></label>
+          <label>每局最多步数<input required id="data-plies" type="number" min="1" v-model.number="plies" /></label>
         </template>
-        <label v-else>标注局数上限 · 0 全部<input required id="data-limit" type="number" min="0" max="200000" v-model.number="limit" /></label>
+        <label v-else>标注局数上限 · 0 全部<input required id="data-limit" type="number" min="0" v-model.number="limit" /></label>
         <template v-if="!preserve">
-          <label>验证集比例 (%)<input required id="data-valid" type="number" min="0" max="99.99" step="0.01" v-model.number="valid" /></label>
+          <label>验证集比例 (%)<input required id="data-valid" type="number" min="0" max="99.99999999999999" step="any" v-model.number="valid" /></label>
           <label>随机种子<input required type="number" min="0" max="2147483647" v-model.number="seed" /></label>
         </template>
       </div>
       <details v-if="playing">
         <summary>开局多样性与起始局面</summary>
         <div class="params">
-          <label>开局采样步数<input required type="number" min="0" max="2048" v-model.number="opening" /></label>
-          <label>候选着法数<input required type="number" min="1" max="64" v-model.number="top" /></label>
-          <label>与最佳着法最大分差<input required type="number" min="0" max="2000" v-model.number="margin" /></label>
+          <label>开局采样步数<input required type="number" min="0" v-model.number="opening" /></label>
+          <label>候选着法数<input required type="number" min="1" v-model.number="top" /></label>
+          <label>与最佳着法最大分差<input required type="number" min="0" v-model.number="margin" /></label>
         </div>
         <small>开局在分差范围内随机选招，此后走最佳着法。重复棋局只保留一份。</small>
         <label>起始 FEN · 每行一个，轮流使用<textarea rows="2" v-model="starts" placeholder="留空使用标准开局" /></label>

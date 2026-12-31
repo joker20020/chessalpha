@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/position.hpp"
+#include "../search/alpha_beta.hpp"
 #include "../include/chessalpha.h"
 #include <nlohmann/json.hpp>
 #include <random>
@@ -127,7 +127,7 @@ public:
               header.at("variant")== (xq?"xiangqi":"chess") &&
               header.at("rules")== (xq?Xiangqi::rules:Chess::rules) &&
               header.at("id").is_string() && header.at("depth").is_number_unsigned() &&
-              header.at("depth")<=64 && (header.at("depth")==0 || header.at("teacher").is_string()) &&
+              header.at("depth")<MAX_PLY && (header.at("depth")==0 || header.at("teacher").is_string()) &&
               header.at("games").is_array() && beta>=0 && beta<=1 &&
               (cfg.at("split")=="train" || cfg.at("split")=="valid"));
         uint64_t offset=16+size;

@@ -206,6 +206,68 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual(job.poll()["state"], "cancelled")
                 self.assertEqual(before, game.snapshot())
 
+    @unittest.skipUnless(HAS_TRAIN, "training group required")
+    def test_desktop_gpu_leaf_batches(self):
+        import sys
+        import torch
+        from chessalpha.app.gpu import Engine
+        from chessalpha.training import policy, trajectory
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        for variant in ("go", "gomoku"):
+            model = trajectory.network(variant, model_channels=8, model_blocks=1,
+                                       compact_policy=True, rgsc_heads=True)
+            path = self.root / (variant + ".onnx")
+            policy.export(model.eval(), path)
+            with Engine(sys.executable, self.root / variant, {"policy": path}, 1, 0, 8) as engine:
+                with engine.game(variant, moves=["a1", "b2"]) as game:
+                    position = game.snapshot()
+                    for algo in ("puct", "gumbel"):
+                        for count, ms in ((32, 0), (0, 150)):
+                            with game.search(algorithm=algo, simulations=count, time_ms=ms) as job:
+                                self.assertTrue(job.wait(5000))
+                                result = job.poll()
+                            self.assertEqual(result["state"], "done", result.get("error"))
+                            self.assertEqual(result["inference_gpu"], 0)
+                            self.assertEqual(result["stop_reason"], "time" if ms else "simulations")
+                            self.assertIn(result["bestmove"], position["legal_moves"])
+                            self.assertGreater(result["effective_batch"], 1.)
+                            self.assertLessEqual(result["effective_batch"], 8.)
+                            if count:
+                                self.assertEqual(result["simulations"], count)
+                    self.assertEqual(game.snapshot(), position)
+
+    def test_batched_search_and_clock(self):
+        from chessalpha.bindings.stones import StoneGame
+
+        for variant in ("go", "gomoku"):
+            waves = []
+
+            def predict(kind, x):
+                return dict(policy_id="test", logits=[0.] * (len(x)//6 + int(kind == "go")), value=0.)
+
+            def batch(boards):
+                self.assertEqual(len({tuple(b.history) for b in boards}), len(boards))
+                waves.append(len(boards))
+                return [dict(b.policy(), batch=len(boards)) for b in boards]
+
+            with StoneGame(variant, predict=predict, predict_batch=batch, leaf_batch=4) as game:
+                before = game.snapshot()
+                for algo in ("puct", "gumbel"):
+                    for count, ms in ((13, 0), (0, 70)):
+                        with game.search(algorithm=algo, simulations=count, time_ms=ms) as job:
+                            self.assertTrue(job.wait(5000))
+                            result = job.poll()
+                        self.assertEqual(result["state"], "done", result.get("error"))
+                        self.assertEqual(result["stop_reason"], "time" if ms else "simulations")
+                        self.assertEqual(result["simulations"], sum(e["n"] for e in result["visits"]))
+                        if count:
+                            self.assertEqual(result["simulations"], count)
+                            self.assertGreater(result["effective_batch"], 1)
+                        self.assertEqual(game.snapshot(), before)
+                self.assertEqual(max(waves), 4)
+
     def test_forced_win_and_block(self):
         for moves, expected in [("a1 a2 b1 b2 c1 c2 d1 d2", "e1"),
                                 ("a1 a2 b1 b2 c1 c2 d1", "e1")]:
@@ -230,9 +292,16 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(first["state"], "done", first.get("error"))
             self.assertGreater(first["requests"], first["moves"])
             uid = league.create(home, "rounds", algorithm="gumbel", rgsc=True, rgsc_probability=1.,
-                                candidate=first["candidate"], **config)
+                                candidate=first["candidate"], skip_eval=False, eval_budget="simulations",
+                                eval_plies=2, eval_simulations=5, **config)
             final = league.execute(home, uid)
             self.assertEqual(final["state"], "done", final.get("error"))
+            self.assertEqual(final["arena"]["truncated"], 2)
+            self.assertFalse(final["promoted"])
+            log = registry.read(league.job_dir(home, uid) / "1" / "arena.json")
+            self.assertEqual(log["spec"]["ms"], 0)
+            for duel in log["pairs"][0]["games"]:
+                self.assertEqual([s["simulations"] for s in duel["stats"]], [5, 5])
             self.assertEqual(final["rgsc_stats"]["replay"], 1)
             self.assertGreater(final["rgsc_updates"], 0)
             key = final["candidate"]

@@ -28,7 +28,7 @@ FIELDS["nnue_int8"] = {
     "label": "NNUE 隐藏层 INT8 加速", "default": True,
 }
 include(("algorithm", *settings.ROUTE_KEYS["gumbel"], *settings.ROUTE_KEYS["athenan_plus"], *settings.ROUTE_KEYS["rcas"]), "puct")
-BASIC = {"depth", "time_ms", "threads", "mode", "simulations", "bootstrap"}
+BASIC = {"inference_gpu", "inference_batch", "depth", "time_ms", "threads", "mode", "simulations", "bootstrap"}
 
 
 def validate(config):
@@ -40,6 +40,9 @@ def validate(config):
         or type(config.get("bootstrap", False)) is not bool
     ):
         raise ValueError("搜索参数无效")
+    for key, low, high in (("inference_gpu", -1, 127), ("inference_batch", 0, 64)):
+        if key in config and (type(config[key]) is not int or not low <= config[key] <= high):
+            raise ValueError(f"搜索参数 {key} 超出范围")
     for key, high in (("depth", 32), ("time_ms", 60000), ("threads", 8), ("simulations", 1000000)):
         value = config.get(key, 256)
         if type(value) is not int or not 1 <= value <= high:
@@ -52,11 +55,8 @@ def validate(config):
         elif "min" not in spec:
             if type(value) is not bool:
                 raise ValueError(spec["label"] + " 必须为开关")
-        elif (
-            (type(value) is not int if spec["integer"] else type(value) not in (int, float))
-            or not spec["min"] <= value <= spec["max"]
-        ):
-            raise ValueError(f'{spec["label"]} 范围为 {spec["min"]}–{spec["max"]}')
+        elif not settings.valid_number(spec, value):
+            raise ValueError(f'{spec["label"]} 应{settings.number_range(spec)}')
 
 
 def resolve_mode(config, has_policy):

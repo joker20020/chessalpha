@@ -10,7 +10,9 @@
 
 勾选 RGSC 后，在 Gumbel 搜索中对各局面的遗憾值和排序分建模。标签为从该步到终局的实走 Q 与实际回报之差的均方值。首次从已结束对局挑选误差最高的非初始局面。排序头学到有效样本后，可从搜索树内挑选候选局面。遗憾池保存完整走子历史，按优先级采样重开，并用新结果修正优先级。恢复点包含遗憾池、模型、优化器和随机数状态。RGSC 不参与对弈选招。
 
-树搜索采用 Python 单树串行模拟，训练时跨对局合并叶节点评估。每棵树最多评估 4096 个局面，对弈还受每手限时约束。每轮训练一遍本轮结束的对局，未结束的对局不产生标签。仅末轮发布候选，手动选用。单轨迹与两条树搜索路线之间可继承本地权重。
+训练时跨对局合并叶节点评估。桌面端与训练后评测选择 GPU 后，还会在同一棵树中预留不同叶子并合并推理。待评估的访问只影响路径选择，完成估值后才计入价值、访问数和 Gumbel 排名。每棵树最多评估 4096 个局面，对弈还受每手限时约束。每轮训练一遍本轮结束的对局，未结束的对局不产生标签。仅末轮发布候选，默认手动选用。单轨迹与两条树搜索路线之间可继承本地权重。
+
+两种落子棋的 PUCT、Gumbel 训练及围棋棋谱预训练支持「训练后评测」。取消「跳过评测」可让最终候选与初始模型换边对局，从零训练时对手使用棋形引导。预训练后使用 PUCT，其余沿用训练路线。这里没有象棋战术题，晋级仍检查开局对数、得分置信下界、截断局和当前选用版本。两个棋种默认关闭评测与自动晋级。命令行可添加 `--no-skip-eval --eval-budget simulations --eval-simulations 32 --pairs 2 --inference-gpu 0 --inference-batch 8`，需要自动晋级时显式指定 `--auto-promote`。
 
 以下命令在各自棋种目录创建小规模 CPU 训练任务。通过 `--candidate` 指定同棋种的本地版本编号可继承权重。
 
@@ -72,6 +74,10 @@ python -m chessalpha.training.league --root runs/route-test --variant xiangqi --
 
 ## 选择训练规模
 
+训练批大小、推理批大小、网络通道数、残差块数、隐藏层宽度、训练遍数及回放窗口等都可以超过原有预设范围。桌面端和命令行共用校验规则。比如可设置 `--batch 2048 --policy-channels 64 --value-channels 64 --model-blocks 40`。数值不会按显存自动缩小。增大批量或网络前，请留意内存、显存和磁盘用量。固定训练遍数时，批量加倍会使更新次数大致减半。
+
+参数仍需满足类型、概率范围、线程配额、模型格式及原生整数表示范围。原生搜索的最大深度是 255，Pikafish 的子力路由有 16 个阶段，最多分配 16 个输出头。基础 NNUE 与 Pikafish 的推理工作区按实际维度分配。自定义结构仅在新建网络时生效，续训沿用原始权重尺寸。
+
 - 「恢复常规参数」用于持续训练。建议先用有结果的实战数据训练策略模型，选用后进行自博弈。每轮沿用实验候选默认开启，正式晋级仍按评测门槛决定。8 轮共 256 局，按实际对局长度和推理速度可能需要数小时。建议先用少量局数试跑检查设备和磁盘。
 - 「快速测试」将自博弈调到 2 轮、每轮 4 局、每步 16 次模拟，使用 4 个搜索线程、训练批大小 32、1 遍。只生成棋谱时为 1 轮。两套内置参数都可继续修改后另存。
 - [数据管理与本机验证](data-management.md)说明如何找到历史任务、查看训练指标和使用实战候选。
@@ -82,9 +88,9 @@ python -m chessalpha.training.league --root runs/route-test --variant xiangqi --
 
 | 参数 | 命令行选项 | 范围 | 默认值 |
 |---|---|---:|---:|
-| 每视角累加器宽度 | `--nnue-width` | 1–1024 | 256 |
-| 第一隐藏层宽度 | `--nnue-hidden` | 1–256 | 32 |
-| 第二隐藏层宽度 | `--nnue-hidden2` | 0–256 | 0，关闭 |
+| 每视角累加器宽度 | `--nnue-width` | 正整数 | 256 |
+| 第一隐藏层宽度 | `--nnue-hidden` | 正整数 | 32 |
+| 第二隐藏层宽度 | `--nnue-hidden2` | 非负整数 | 0，关闭 |
 
 例如，填入 384、48、16 得到 768 → 48 → 16 → 1。可在 `python -m chessalpha.training train` 或 `python -m chessalpha.training.league --kind nnue` 的现有训练命令中追加 `--nnue-width 384 --nnue-hidden 48 --nnue-hidden2 16`。加宽网络会增加 CPU 搜索时的评估开销。比较棋力时，建议在「AI 对局」中固定每步时间和线程数，交换先后手测试。
 
@@ -153,7 +159,7 @@ python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.
 
 ## 切换残差块类型
 
-在「训练与模型 → 策略与价值」或「自博弈训练」的主面板，找到「残差块类型」。**ResNet** 使用普通残差块。**SE-ResNet** 会在每个残差块内加入通道注意力，首次切换时压缩比为 8，可填 1–64 的整数。要调整残差块数，展开「高级设置与预设 → 策略网络结构」。块数为 0 时两种类型都不生效。
+在「训练与模型 → 策略与价值」或「自博弈训练」的主面板，找到「残差块类型」。**ResNet** 使用普通残差块。**SE-ResNet** 会在每个残差块内加入通道注意力，首次切换时压缩比为 8，可填正整数。要调整残差块数，展开「高级设置与预设 → 策略网络结构」。块数为 0 时两种类型都不生效。
 
 续训时会显示并锁定初始模型的类型。要切换，请勾选「不继承初始权重，从头训练新网络」，原模型仍会保留。命令行沿用 `--se-ratio 0` 表示 ResNet，正整数表示 SE-ResNet。
 
@@ -173,7 +179,7 @@ python -m chessalpha.training prepare xiangqi runs/source.cashard runs/d4-pilot.
 | 价值头 | `--wdl --value-channels 8 --value-hidden 128 --q-ratio 0.25` | 胜和负三分类，混合终局与搜索监督 |
 | 剩余步数 | `--moves-left --moves-weight 0.1` | 辅助训练，截断局不计入。导出后可显示预计剩余步数 |
 | 权重与学习率 | `--ema-decay 0.99 --final-lr-ratio 0.1` | 每轮内做指数滑动平均，跨轮按余弦降低目标学习率。独立策略训练仅用 EMA |
-| 搜索偏好 | `--moves-left-bonus 0.03 --draw-bias 0` | 步数偏好范围 0–0.2，鼓励快赢、延缓失败。和棋偏好范围 −0.5–0.5，正值求和，负值避和。仅对应输出存在时生效 |
+| 搜索偏好 | `--moves-left-bonus 0.03 --draw-bias 0` | 步数偏好取非负值，鼓励快赢、延缓失败。和棋偏好范围 −1–1，正值求和，负值避和。仅对应输出存在时生效 |
 | 搜索 | `--cpuct-factor 1.5 --cpuct-base 19652 --fpu-reduction 0.2` | 动态探索和首次访问估值。增量系数和折减设为 0 可分别关闭 |
 | 增强 | `--mirror` | 沿用棋种对应的镜像规则 |
 
@@ -283,7 +289,8 @@ uv run --locked --group cuda python -m chessalpha.training.league --root runs/gp
 - **B 战术叶搜索**　`--ab-nodes 100000 --leaf-nodes 512 --leaf-depth 2 --leaf-mix 0.35 --disagreement 0.35`。可分别关闭被将、吃子或升变、将军机会和估值分歧触发器，使用 `--no-on-check`、`--no-on-capture`、`--no-on-threat`、`--no-on-disagreement`。
 - **Alpha-Beta**　默认开启置换表、排序、PVS、静态搜索和 LMR。用 `--no-tt`、`--no-ordering`、`--no-pvs`、`--no-quiescence`、`--no-lmr` 单独关闭。可调 `--tt-entries 65536 --q-depth 8 --lmr-depth 3 --lmr-after 3 --lmr-reduction 1`。置换表条目按搜索线程计。教师、叶搜索和复核共用这些选项。
 - **D 根节点复核**　所有自博弈路线都关闭 D 复核。融合模式评测双方默认使用 B，可通过 `--eval-verify` 同时开启 D。细项为 `--verify-depth 4 --verify-top 3 --verify-reserve 0.25 --verify-margin 0.25`。
-- **评测与晋级**　`--pairs 1 --eval-ms 150 --eval-plies 512 --eval-threads 1 --eval-simulations 64 --tactical-simulations 96`。前两项分别为开局对数和每步毫秒。正式晋级要求无截断、战术成绩无退步、至少 `--min-pairs 100` 对且置信下界超过 `--min-score 0.5`。可提高门槛或通过 `--no-auto-promote` 关闭自动晋级。
+- **独立预算**　PUCT、融合 MCTS 和 Gumbel 支持 `--eval-budget simulations`（只用 `--eval-simulations`）与 `--eval-budget time`（只用 `--eval-ms`）。默认 `both` 同时限制时间和次数。纯限时的 Gumbel 按剩余轮数分配剩余时间。象棋战术题仍单独使用 `--tactical-simulations`。达到内存上限等原因导致固定预算无法完成时，评测会报错。评测文件 `arena.json` 按基准、候选顺序保存每局的步数、实际模拟次数和耗时。
+- **评测与晋级**　`--pairs 1 --eval-ms 150 --eval-plies 512 --eval-threads 1 --eval-simulations 64 --tactical-simulations 96`。前两项分别为开局对数和每步毫秒。正式晋级要求无截断、战术成绩无退步、至少 `--min-pairs 100` 对且置信下界超过 `--min-score 0.5`。最低对数可从 1 起设定，得分门槛可设为 0 到 1。样本太少时置信区间可能失真。每轮评测对数小于最低对数时，候选无法自动晋级。也可通过 `--no-auto-promote` 关闭自动晋级。
 
 ## 核对与恢复
 

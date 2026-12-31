@@ -38,7 +38,7 @@ def catalog(home):
             route, family = "gumbel", "Gumbel + RGSC"
         group = " · ".join(filter(None, ("检查点", task, family, "#" + job.name[:8])))
         for folder in job.iterdir():
-            if not re.fullmatch(r"[1-9][0-9]{0,3}", folder.name) or not retention.plain(folder, directory=True):
+            if not re.fullmatch(r"[1-9][0-9]*", folder.name) or not retention.plain(folder, directory=True):
                 continue
             for path in folder.glob("train.pt*"):
                 match = re.fullmatch(r"train\.pt(?:\.step-([0-9]{12}))?", path.name)

@@ -31,7 +31,8 @@ struct Forecast {
     int threshold(int base) const {
         // Scale the cost proxy to a 0.25 value gain per 1024 evaluations.
         double priority=.5*(risk+std::clamp(per_request*4096,0.,1.));
-        return int(std::round(base*std::max(0.,1+guidance*(.25-1.35*priority))));
+        double scaled=std::round(base*std::max(0.,1+guidance*(.25-1.35*priority)));
+        return int(std::min(scaled,double(std::numeric_limits<int>::max())));
     }
 };
 

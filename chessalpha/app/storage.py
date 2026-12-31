@@ -138,7 +138,7 @@ class Plan:
                         and home / "datasets" / folder.name / "summary.json" in entries
                     ):
                         self.groups["temporary"][path] = signature
-                elif re.fullmatch("[1-9][0-9]{0,3}", parts[2]):
+                elif re.fullmatch("[1-9][0-9]*", parts[2]):
                     if len(parts) == 4:
                         if name == "result.json" and kind == "rounds":
                             result = registry.read(path, {})

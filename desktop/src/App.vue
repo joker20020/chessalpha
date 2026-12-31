@@ -644,7 +644,7 @@ onUnmounted(() => {
           :data="game.nnue" :fast="config.nnue_int8 !== false" />
         <div v-if="report?.mode" class="tree-stats" id="tree-stats" :title="report.policy_id">
           <span>{{ minimax(route) ? "扩展" : "模拟" }} {{ report.simulations }} · 估值 {{ report.requests }}</span>
-          <span>批量 {{ report.effective_batch?.toFixed(1) }}<template v-if="report.mode === 'hybrid'"> · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</template></span>
+          <span>{{ report.inference_gpu != null ? "GPU " + report.inference_gpu : "CPU" }} · 批量 {{ report.effective_batch?.toFixed(1) }}<template v-if="report.mode === 'hybrid'"> · B {{ ((report.b_rate ?? 0)*100).toFixed(1) }}%</template></span>
           <div v-if="report.halving">根候选 {{ report.halving.join(" → ") }}</div>
           <div v-if="report.ubfm_expansions != null">UBFM {{ report.ubfm_expansions }} · Descent {{ report.descent_expansions }}
             <template v-if="report.solved != null"> · 已证{{ ["负", "和", "胜"][report.solved + 1] }} · {{ report.proof_distance }} 手</template>

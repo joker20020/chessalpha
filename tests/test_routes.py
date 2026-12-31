@@ -57,6 +57,22 @@ class Routes(unittest.TestCase):
                         self.assertIn(move, game.snapshot()["legal_moves"])
                     self.assertEqual(len(ids), 1)
 
+    def test_promotion_budgets_are_independent_of_tactics(self):
+        for route in ("gumbel", "puct"):
+            cfg = settings.normalize("rounds", dict(algorithm=route, selfplay_eval="pure",
+                                     eval_simulations=11, tactical_simulations=3))
+            identity = {"policy": "bootstrap", "nnue": "classical-v1"}
+            with Runtime() as runtime, runtime.game("xiangqi") as game:
+                for mode, clock, count in (("simulations", 1, 11), ("time", 40, None), ("time", 0, 3)):
+                    stats = dict(moves=0, simulations=0, elapsed_ms=0)
+                    arena.choose(game, identity, clock, lambda: False, dict(cfg, eval_budget=mode), stats)
+                    if count is None:
+                        self.assertGreater(stats["simulations"], 11)
+                    else:
+                        self.assertEqual(stats["simulations"], count)
+        with self.assertRaisesRegex(RuntimeError, "固定模拟未完成"):
+            arena.check_budget(dict(simulations=10, stop_reason="memory"), "simulations", 11)
+
     def test_gumbel_halving_and_drain(self):
         with Runtime(threads=4) as rt, rt.game("chess") as game:
             for n in (1, 3, 16, 65):

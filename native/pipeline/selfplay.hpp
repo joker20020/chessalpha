@@ -64,9 +64,9 @@ struct Generation {
         xq=j.at("variant")=="xiangqi";
         require(xq || j.at("variant")=="chess","variant");
         if (j.contains("rules")) require(j.at("rules")== (xq?Xiangqi::rules:Chess::rules),"rules");
-        games=param(j,"games",1,1,100000);
-        max_plies=param(j,"max_plies",320,1,2048);
-        capacity=param(j,"write_queue",4,1,256);
+        games=param(j,"games",1,1);
+        max_plies=param(j,"max_plies",320,1);
+        capacity=param(j,"write_queue",4,1);
         auto parallel=j.value("parallel",Json::object());
         active=param(parallel,"active_games",1,1,workers);
         require(active<=games,"active_games");
@@ -78,11 +78,11 @@ struct Generation {
         if (!j.contains("mode")) j["mode"]="hybrid";
         j["profile"]="selfplay";
         cfg=Config::parse(j,workers,bool(network));
-        require(active*cfg.threads<=workers,"combined worker quota");
+        require(cfg.threads<=workers/active,"combined worker quota");
         if (!cfg.bootstrap) service=network;
         require(!cfg.ms,"selfplay requires a simulation budget without a clock");
         auto starts=j.value("starts",Json::array({"startpos"}));
-        require(starts.is_array() && !starts.empty() && starts.size()<=1024,"starts");
+        require(starts.is_array() && !starts.empty(),"starts");
         for (auto& fen:starts) {
             auto text=fen.get<std::string>();
             Board board=xq?Board(Xiangqi(text)):Board(Chess(text));
@@ -101,7 +101,7 @@ struct Generation {
             auto& options=j.at("rgsc");
             keys(options,"rgsc",{"probability","temperature","capacity","alpha","buffer"});
             require(cfg.algorithm=="gumbel","RGSC requires Gumbel");
-            int size=param(options,"capacity",100,1,1000);
+            int size=param(options,"capacity",100,1);
             prior=options.value("buffer",Json::array());
             require(prior.is_array() && int(prior.size())<=size,"RGSC buffer");
             for (auto& e:prior) {
@@ -111,7 +111,7 @@ struct Generation {
                         !e.at("moves").empty() && e.at("moves").size()<=4096,"RGSC opening");
             }
             meta["rgsc"]={{"capacity",size},{"probability",param(options,"probability",.5,0.,1.)},
-                {"temperature",param(options,"temperature",.1,.01,10.)},{"alpha",param(options,"alpha",.5,0.,1.)},
+                {"temperature",param(options,"temperature",.1,std::numeric_limits<double>::denorm_min())},{"alpha",param(options,"alpha",.5,0.,1.)},
                 {"prior_crc",checksum(prior.dump())}};
         }
     }
