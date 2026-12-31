@@ -13,14 +13,18 @@ TACTICS = {
 }
 
 
+def direct_move(prediction):
+    priors = prediction.get("priors")
+    if not priors:
+        raise ValueError("策略直出需要可用的策略模型和合法着法")
+    return max(priors, key=priors.get)
+
+
 def direct_policy(game):
     """One policy call on the current board, shared by matches and dataset evaluation."""
     start = perf_counter()
     prediction = game.policy()
-    priors = prediction.get("priors")
-    if not priors:
-        raise ValueError("策略直出需要可用的策略模型和合法着法")
-    move = max(priors, key=priors.get)
+    move = direct_move(prediction)
     return dict(state="done", bestmove=move, policy_id=prediction["policy_id"],
                 model_id=prediction["policy_id"], root_q=prediction["value"],
                 requests=1, simulations=0, wdl=prediction.get("wdl"),

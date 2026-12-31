@@ -13,7 +13,8 @@ from ..bindings import Runtime
 from . import settings
 from .data import atomic_output
 
-SHAPES = {"chess": (60, 8, 8, 4184), "xiangqi": (66, 10, 9, 8100)}
+SHAPES = {"chess": (60, 8, 8, 4184), "xiangqi": (66, 10, 9, 8100),
+          "go": (6, 19, 19, 362), "gomoku": (6, 15, 15, 225)}
 PLY_SCALE = 128.0
 
 
@@ -38,6 +39,24 @@ class MoveAttention(nn.Module):
         if self.promotions is not None:
             logits = torch.cat((logits, self.promotions(q.flatten(1))), dim=1)
         return logits
+
+
+class PointHead(nn.Module):
+    """One prediction per intersection; pass has a separate pooled prediction."""
+
+    def __init__(self, width, channels, outputs, go):
+        super().__init__()
+        self.features = nn.Sequential(conv(width, channels, 1), nn.ReLU())
+        self.points = nn.Conv2d(channels, outputs, 1)
+        self.passing = nn.Linear(channels, outputs) if go else None
+        self.outputs = outputs
+
+    def forward(self, x):
+        h = self.features(x)
+        logits = self.points(h).flatten(2).transpose(1, 2)
+        if self.passing is not None:
+            logits = torch.cat((logits, self.passing(h.mean((2, 3)))[:, None, :]), dim=1)
+        return logits.squeeze(-1) if self.outputs == 1 else logits
 
 
 class MoveOutcomes(nn.Module):
@@ -159,7 +178,11 @@ class PolicyValue(nn.Module):
         self.body = nn.Sequential(
             conv(channels, width, 3), nn.ReLU(), *(Residual(width, ratio) for _ in range(blocks))
         )
-        if self.architecture.get("compact_policy"):
+        placement = variant in ("go", "gomoku")
+        if placement:
+            self.policy = PointHead(width, pi, 1, variant == "go")
+            self.architecture["compact_policy"] = True
+        elif self.architecture.get("compact_policy"):
             self.policy = MoveAttention(width, pi, h * w, variant == "chess")
         else:
             self.policy = nn.Sequential(
@@ -179,7 +202,8 @@ class PolicyValue(nn.Module):
         self.outcomes = None
         if full_heads:
             self.architecture["full_heads"] = True
-            self.outcomes = MoveOutcomes(width, pi, h * w, variant == "chess")
+            self.outcomes = (PointHead(width, pi, 3, variant == "go") if placement else
+                             MoveOutcomes(width, pi, h * w, variant == "chess"))
             self.remaining = nn.Sequential(
                 nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(width, max(hidden, 2)),
                 nn.ReLU(), nn.Linear(max(hidden, 2), 1), nn.Softplus(),
@@ -283,7 +307,9 @@ def load_weights(variant, path):
             ),
             policy_channels=(
                 weights["policy.qk.weight"].size(0) // 2
-                if "policy.qk.weight" in weights else weights["policy.0.0.weight"].size(0)
+                if "policy.qk.weight" in weights else
+                weights["policy.features.0.0.weight"].size(0) if "policy.points.weight" in weights else
+                weights["policy.0.0.weight"].size(0)
             ),
             compact_policy="policy.qk.weight" in weights,
             wdl=weights["value.5.weight"].size(0) == 3,

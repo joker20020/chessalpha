@@ -123,6 +123,8 @@ class Trainer:
                 or not 0 < size <= 1024**3
             ):
                 raise ValueError("请选择支持的非空文件，单个文件上限 1 GiB")
+            if home.name in ("go", "gomoku") and Path(name).suffix.lower() != ".onnx":
+                raise ValueError("此棋种只支持导入策略 ONNX")
             if Path(name).suffix.lower() in registry.MODEL_TYPES:
                 if size > 512 * 1024**2:
                     raise ValueError("模型文件不能超过 512 MiB")

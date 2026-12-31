@@ -38,7 +38,7 @@ function jump(ply: number) {
 
 <template>
   <div class="win-curve">
-    <div class="caption" :title="label + ' · Alpha-Beta 按局面分估算胜率，和棋计 50%。变化量单位为百分点。'">
+    <div class="caption" :title="label + ' · 胜计 100%，和计 50%，负计 0%。变化量单位为百分点。'">
       <ChartNoAxesCombined />{{ side }}估算胜率
       <strong>{{ value === undefined ? "—" : value.toFixed(1) + "%" }}</strong>
       <span v-if="delta !== undefined" class="delta" :class="{ down: delta < 0 }">{{

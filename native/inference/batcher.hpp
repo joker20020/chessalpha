@@ -87,7 +87,11 @@ class Batcher {
                 bool auxiliary=std::any_of(selected.begin(),selected.end(),[](auto& r){return r->auxiliary;});
                 output=models[device]->run(batch,auxiliary);
                 if (output.size()!=batch.size()) throw nnue::ModelError("wrong batch size");
-                for (size_t i=0;i<batch.size();++i) validate(output[i],batch[i].size()==3840?4184:8100);
+                for (size_t i=0;i<batch.size();++i) {
+                    const auto size=batch[i].size();
+                    const int actions=size==6*361?362:size==6*225?225:size==3840?4184:8100;
+                    validate(output[i],actions);
+                }
             } catch (...) { error=std::current_exception(); }
             auto end=Clock::now();
             lock.lock();

@@ -199,3 +199,139 @@ class MoveReviewTests(unittest.TestCase):
             release.set()
             rows = self.review(current)
             self.assertIn(rows[0]["best"], self.command("undo")["legal_moves"])
+
+    def test_review_follows_search_route_and_discards_previous_scores(self):
+        self.session()
+        state = self.command("play", move="b2e2")
+        original = state["review_id"]
+        config = dict(state["config"], threads=1, depth=2, simulations=8, bootstrap=True)
+        with patch("chessalpha.app.review.evaluate", side_effect=AssertionError("unexpected AB")):
+            for route in ("puct", "gumbel", "athenan", "athenan_plus", "rcas", "hybrid"):
+                config.update(mode="hybrid" if route == "hybrid" else "puct",
+                              algorithm="puct" if route == "hybrid" else route)
+                state = self.command("configure", config=config)
+                self.assertNotEqual(original, state["review_id"])
+                self.assertEqual(state["review_config"]["algorithm"], route)
+                with self.assertRaises(ValueError):
+                    self.command("review", review_id=original, leaf=1)
+                original = state["review_id"]
+                row, = self.review(state)
+                self.assertEqual((row["algorithm"], row["policy_id"]), (route, "bootstrap"))
+                self.assertLessEqual(0, row["win"])
+                self.assertLessEqual(row["win"], 100)
+                self.assertEqual(self.command("configure", config=config)["review_id"], original)
+        self.assertNotEqual(self.command("configure", config=dict(config, simulations=9))["review_id"], original)
+
+    def test_unvisited_move_uses_opponents_search_instead_of_zero_or_prior(self):
+        from chessalpha.app.review import _assess
+
+        with Runtime() as rt, rt.game("chess") as game:
+            opts = dict(mode="puct", simulations=1, bootstrap=True)
+            cancelled = Event()
+            root = dict(bestmove="e2e4", visits=[
+                dict(move="e2e4", n=2, w=.8), dict(move="a2a3", n=0, w=0, prior=.95)])
+            with patch("chessalpha.app.review._search", return_value=dict(root_q=.6)) as search:
+                row, child = _assess(game, "chess", "a2a3", False, dict(algorithm="gumbel"),
+                                     opts, cancelled, root)
+                self.assertEqual(child, dict(root_q=.6))
+                search.assert_called_once_with(game, opts, cancelled)
+                self.assertEqual(game.snapshot()["last_move"], "a2a3")
+                self.assertEqual((row["before"], row["win"], row["loss"]), (70, 20, 50))
+                self.assertEqual((row["grade"], row["source"]), ("blunder", "child"))
+
+    def test_tree_q_and_common_hybrid_verification_follow_mover(self):
+        from chessalpha.app.review import _assess
+
+        with Runtime() as rt, rt.game("chess", moves=["e2e4"]) as game:
+            report = dict(bestmove="e7e5", visits=[
+                dict(move="e7e5", n=1, q=.5), dict(move="d7d5", n=10, q=-.25)])
+            for scores, source, expected in [({"e7e5": 0}, "tree", (25, 62.5)),
+                                             ({"e7e5": 0, "d7d5": -400}, "verify", (50, 88.1))]:
+                report.update(reviews=[dict(scores=scores)])
+                row, _ = _assess(game, "chess", "d7d5", True, dict(algorithm="hybrid"), {}, Event(), report)
+                self.assertEqual((row["before"], row["win"]), expected)
+                self.assertEqual(row["source"], source)
+                self.assertEqual(row["grade"], "blunder")
+                game.undo()
+
+    def test_ai_move_uses_same_completed_gumbel_search(self):
+        self.session()
+        config = dict(self.studio.config, mode="puct", algorithm="gumbel", bootstrap=True,
+                      simulations=16, threads=1)
+        self.command("search", apply=True, config=config)
+        for worker in list(self.studio.watchers):
+            worker.join(5)
+        state = self.command("snapshot")
+        report = self.studio.tree[0]["analysis"]
+        with patch("chessalpha.app.review._search", side_effect=AssertionError("duplicate search")):
+            row, = self.review(state)
+        self.assertEqual(row["best"], state["last_move"])
+        self.assertEqual(row["grade"], "best")
+        self.assertEqual(row["win"], round(50 * (1 + report["value"]), 1))
+
+    def test_pattern_and_terminal_use_black_first(self):
+        self.session()
+        self.command("new", variant="go")
+        self.command("play", move="pass")
+        rows = self.review(self.command("play", move="pass"))
+        self.assertEqual(rows[0]["algorithm"], "pattern")
+        self.assertEqual((rows[1]["source"], rows[1]["win"]), ("terminal", 0))
+        self.command("new", variant="gomoku")
+        for m in "a1 a2 b1 b2 c1 c2 d1 d2 e1".split():
+            state = self.command("play", move=m)
+        row = self.review(state)[-1]
+        self.assertEqual((row["source"], row["grade"], row["win"]), ("terminal", "best", 100))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "training group required")
+    def test_follow_live_nnue_and_precision(self):
+        from chessalpha.training import nnue, registry
+
+        self.session()
+        home = self.studio.trainer.root / "xiangqi"
+        file = home.parent.parent / "active.nnue"
+        identity = nnue.export(nnue.NNUE("xiangqi", nnue_width=12), file)["model_id"]
+        key = registry.import_model(home, file)
+        state = self.command("play", move="b2e2")
+        config = dict(state["config"], nnue_int8=False)
+        selected = self.command("configure", config=config, nnue=key)
+        self.assertNotEqual(selected["review_id"], state["review_id"])
+        self.assertEqual(selected["review_config"]["nnue"], "follow")
+        row, = self.review(selected)
+        self.assertEqual((row["model_id"], row["nnue_backend"]), (identity, "fp32"))
+        classical = self.command("configure", config=config, nnue="classical")
+        self.assertEqual(self.review(classical)[0]["model_id"], "classical-v1")
+
+    @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("torch", "onnx", "onnxruntime")),
+                         "training group required")
+    def test_follow_actual_policy_auto_and_placement_with_and_without_action_head(self):
+        from chessalpha.training import policy, registry
+
+        self.session()
+        for variant, move, heads in [("chess", "e2e4", True), ("go", "j10", False), ("gomoku", "h8", True)]:
+            self.command("new", variant=variant)
+            home = self.studio.trainer.root / variant
+            file = home.parent.parent / (variant + ".onnx")
+            net = policy.PolicyValue(variant, model_channels=8, model_blocks=1, full_heads=heads)
+            policy.export(net, file)
+            key = registry.import_model(home, file)
+            config = dict(self.studio.config, mode="auto", simulations=8, threads=1)
+            self.command("configure", config=config, policy=key)
+            prediction = self.studio.game.policy()
+            state = self.command("play", move=move)
+            row, = self.review(state)
+            self.assertEqual(row["policy_id"], prediction["policy_id"])
+            if variant == "chess":
+                self.assertEqual(row["algorithm"], "hybrid")
+                continue
+            self.assertEqual(row["algorithm"], "direct")
+            self.assertEqual(row["best"], max(prediction["priors"], key=prediction["priors"].get))
+            if heads:
+                w, _, l = prediction["action_wdl"][move]
+                self.assertEqual(row["win"], round(50*(1+w-l), 1))
+                self.assertEqual(row["source"], "action_wdl")
+            else:
+                self.assertEqual(row["win"], round(50*(1-self.studio.game.policy()["value"]), 1))
+                self.assertEqual(row["source"], "child")
+            pattern = self.command("configure", config=config, policy="pattern")
+            self.assertNotEqual(state["review_id"], pattern["review_id"])
+            self.assertEqual(self.review(pattern)[0]["algorithm"], "pattern")

@@ -19,10 +19,10 @@ const editing = ref<number>(),
   note = ref(""),
   checked = ref<number[]>([]),
   confirm = ref<number[]>([])
-const variants = { chess: "国际象棋", xiangqi: "中国象棋" }
+import { variants } from "./model"
 const outcomes: Record<string, string> = {
-  "1-0": "红 / 白胜",
-  "0-1": "黑胜",
+  "1-0": "先手胜",
+  "0-1": "后手胜",
   "1/2-1/2": "和棋",
   "*": "未结束",
 }
@@ -106,9 +106,10 @@ function toggle() {
       >
     </div>
     <small v-if="trash">回收站内的棋谱不参与训练。恢复后可重新打开。</small>
-    <p v-if="!rows.length">
-      {{ records.length ? "未找到匹配的棋谱" : trash ? "回收站为空" : "还没有保存的棋谱" }}
-    </p>
+    <div v-if="!rows.length" class="book-empty">
+      <strong>{{ records.length ? "未找到匹配的棋谱" : trash ? "回收站为空" : "还没有保存的棋谱" }}</strong>
+      <small v-if="!records.length && !trash">在棋盘的「着法记录」中点击「保存」，或导入棋谱 JSON。</small>
+    </div>
     <article v-for="r in rows" :key="r.id">
       <div class="bar">
         <input type="checkbox" v-model="checked" :value="r.id" :aria-label="'选择 ' + r.title" />
@@ -175,6 +176,8 @@ function toggle() {
   </section>
 </template>
 <style scoped>
+.book-empty { display: grid; justify-items: center; gap: 7px; padding: 40px 0; }
+@media (max-width: 800px) { .books .bar { flex-wrap: wrap; } .books .filters input { flex-basis: 150px; } }
 .books,
 .edit {
   display: grid;

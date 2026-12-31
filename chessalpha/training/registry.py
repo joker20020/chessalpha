@@ -55,7 +55,7 @@ def exclusive(directory):
 
 
 def namespace(root, variant):
-    if variant not in ("chess", "xiangqi"):
+    if variant not in ("chess", "xiangqi", "go", "gomoku"):
         raise ValueError("未知棋种")
     return Path(root) / variant
 
@@ -77,6 +77,8 @@ def import_model(home, source):
     from ..bindings import Runtime
 
     kind = MODEL_TYPES.get(source.suffix.lower())
+    if home.name in ("go", "gomoku") and kind != "policy":
+        raise ValueError("围棋与五子棋仅支持策略 ONNX")
     if not kind or not 0 < source.stat().st_size <= 512 * 1024**2:
         raise ValueError("请选择非空的 ONNX 或 NNUE 模型，最大 512 MiB")
     key = uuid4().hex + "-1"

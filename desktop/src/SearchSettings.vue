@@ -3,7 +3,7 @@ import ModelSelect from "./ModelSelect.vue"
 import { computed, onMounted, ref } from "vue"
 import { routes, minimax, dualModes, relevant, helpText, type Route } from "./routes"
 import { Check, RotateCcw, SlidersHorizontal } from "lucide-vue-next"
-import { type NetworkShape, type Config, type Snapshot } from "./model"
+import { intersection, type NetworkShape, type Config, type Snapshot } from "./model"
 
 type Field = {
   modes: string[]
@@ -107,6 +107,23 @@ const invalid = computed(() => {
   }
   return ""
 })
+const stoneRoute = computed({
+  get: () => config.value.mode === "puct" ? config.value.algorithm ?? "puct" : "auto",
+  set: value => {
+    config.value.mode = value === "auto" ? "auto" : "puct"
+    config.value.algorithm = value === "auto" ? "puct" : value
+    config.value.bootstrap = false
+  },
+})
+const stoneFields = computed(() => stoneRoute.value === "gumbel"
+  ? ["gumbel_candidates", "gumbel_scale"] : ["cpuct"])
+const stoneSearch = computed(() => stoneRoute.value !== "auto")
+const stoneInvalid = computed(() => {
+  const c = config.value
+  return stoneSearch.value && (!Number.isInteger(c.time_ms) || c.time_ms < 1 || c.time_ms > 60000 ||
+    !Number.isInteger(c.simulations) || c.simulations! < 1 || c.simulations! > 1000000 ||
+    stoneFields.value.some(k => fields.value[k] && outOfRange(c[k], fields.value[k])))
+})
 function apply() {
   if (!ready.value || invalid.value) return
   const next = { ...config.value }
@@ -122,7 +139,46 @@ function apply() {
 </script>
 
 <template>
-  <div class="search-form">
+  <div v-if="intersection(variant)" class="search-form">
+    <label>搜索方式
+      <select id="search-route" v-model="stoneRoute" @change="config.simulations = 32">
+        <option value="auto">{{ policy ? "策略直出" : "单步棋形评估" }}</option>
+        <option value="puct">PUCT</option>
+        <option value="gumbel">Gumbel AlphaZero</option>
+      </select>
+    </label>
+    <label>策略与价值
+      <ModelSelect id="search-policy" :models="policies" v-model="policy">
+        <option value="">基础棋形评估</option>
+        <option v-if="initialPolicy && !policies.some(m => m.key === initialPolicy)" :value="initialPolicy">
+          已加载的策略模型
+        </option>
+      </ModelSelect>
+    </label>
+    <template v-if="stoneSearch && ready">
+      <div class="grid">
+        <label>每步模拟上限<input id="simulations" type="number" min="1" max="1000000" v-model.number="config.simulations"/></label>
+        <label>每步限时（毫秒）<input id="limit" type="number" min="1" max="60000" v-model.number="config.time_ms"/></label>
+        <label v-for="k in stoneFields" :key="k">{{ fields[k]!.label }}
+          <input :id="'search-' + k" type="number" :step="fields[k]!.integer ? 1 : 'any'" :min="fields[k]!.min"
+            :max="fields[k]!.max" v-model.number="config[k]" />
+        </label>
+      </div>
+      <small>对弈和复盘共用此搜索设置。{{ policy ? "使用网络提供的策略与价值。" : "未选择网络，使用棋形引导搜索。" }}</small>
+      <small v-if="stoneRoute === 'gumbel'">实战按序淘汰候选。RGSC 遗憾引导在自博弈训练中启用。</small>
+      <p v-if="stoneInvalid" role="alert">请检查模拟次数、限时和搜索参数范围。</p>
+    </template>
+    <small v-else>{{ policy ? "策略直出选取概率最高的合法着法。" : "按棋形评估每个合法落点。" }}</small>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <div class="row">
+      <button @click="config = { ...defaults(), ...game.config }; policy = initialPolicy">撤销更改</button>
+      <button id="apply-settings" class="primary" :disabled="busy || !ready || stoneInvalid"
+        @click="emit('apply', config, undefined, policy === initialPolicy ? undefined : policy || 'pattern')">
+        <Check/>应用到本局
+      </button>
+    </div>
+  </div>
+  <div v-else class="search-form">
     <div class="grid">
       <label>搜索方式
         <select id="engine" v-model="config.mode">
@@ -220,7 +276,7 @@ function apply() {
 .search-form, section { display: grid; gap: 13px; min-width: 0; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
 .grid label, .grid select { min-width: 0; }
-.grid input, .grid select { height: 37px; }
+.grid input, .grid select { min-height: 37px; }
 .grid input[type="range"] { padding: 0; margin: 0; }
 .actions, section { border-top: 1px solid var(--border); padding-top: 14px; }
 .flags { display: flex; flex-wrap: wrap; gap: 10px 18px; }
@@ -230,4 +286,5 @@ function apply() {
 small { line-height: 1.5; color: #536c64; }
 .apply { position: sticky; bottom: -24px; background: white; padding: 10px 0; }
 .apply p { margin-bottom: 8px; color: #a32d30; }
+@media (max-width: 520px) { .grid { grid-template-columns: 1fr; } .actions { flex-wrap: wrap; } }
 </style>

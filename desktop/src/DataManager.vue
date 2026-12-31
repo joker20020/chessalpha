@@ -10,6 +10,7 @@ import DatasetValidation from "./DatasetValidation.vue"
 import StorageCleanup from "./StorageCleanup.vue"
 import type { MatchTarget, NetworkShape, Variant } from "./model"
 
+import { intersection, variants } from "./model"
 const tabs = { job: "训练记录", dataset: "数据集", validation: "算法验证", model: "模型", trash: "回收站", storage: "存储清理" }
 type Category = keyof typeof tabs
 type Item = {
@@ -97,10 +98,12 @@ const props = defineProps<{
   gpuAvailable: boolean
   modelOnly: boolean
   openPlay?: boolean
+  datasetsFirst?: boolean
   rpc: <T>(action: string, p: object) => Promise<T>
 }>()
 const emit = defineEmits<{
   variant: [Variant]
+  section: ["data" | "history"]
   back: []
   refresh: [clearedReplay?: boolean | string[]]
   importModel: []
@@ -137,7 +140,7 @@ watch(() => [dataJob.value?.uid, dataJob.value?.state].join("/"), async () => {
   }
 })
 const items = ref<Item[]>([]),
-  tab = ref<Category>(props.openPlay ? "dataset" : "job"),
+  tab = ref<Category>(props.openPlay || props.datasetsFirst ? dataTab() : "job"),
   item = ref<Item>(),
   detail = ref<Info>()
 const itemLocked = computed(() => item.value?.category === "model" ? props.modelBusy : props.locked)
@@ -291,6 +294,16 @@ function back() {
   confirm.value = editing.value = false
   error.value = ""
 }
+function dataTab() {
+  return intersection(props.variant) ? "model" : "dataset"
+}
+const visibleTabs = computed(() => {
+  const keys = Object.keys(tabs) as Category[]
+  return intersection(props.variant) ? keys.filter(t => (props.variant === "go" || t !== "dataset") && t !== "validation") : keys
+})
+watch(() => props.datasetsFirst, data => {
+  if (!data || tab.value === "job") choose(data ? dataTab() : "job")
+})
 function choose(t: Category) {
   source.value = ""
   back()
@@ -298,6 +311,7 @@ function choose(t: Category) {
   filter.value = ""
   resetModels()
   tab.value = t
+  emit("section", t === "job" ? "history" : "data")
 }
 async function run(f: () => Promise<void>) {
   if (busy.value) return
@@ -377,7 +391,7 @@ onMounted(() => run(async () => {
 <template>
   <div class="manager">
     <div class="row">
-      <button id="return-training" :disabled="busy" @click="emit('back')"><ChevronLeft />返回训练</button>
+      <button id="return-training" :disabled="busy" @click="emit('back')"><ChevronLeft />训练与模型</button>
       <select
         id="history-variant"
         :value="variant"
@@ -385,21 +399,20 @@ onMounted(() => run(async () => {
         aria-label="记录棋种"
         @change="emit('variant', ($event.target as HTMLSelectElement).value as Variant)"
       >
-        <option value="xiangqi">中国象棋</option>
-        <option value="chess">国际象棋</option>
+        <option v-for="(name, key) in variants" :value="key" :key="key">{{ name }}</option>
       </select>
       <button v-if="tab !== 'storage'" id="manage-refresh" @click="run(refresh)" :disabled="busy || !!item"><RefreshCw />刷新</button>
     </div>
     <div class="tools8">
       <button
-        v-for="(name, id) in tabs"
+        v-for="id in visibleTabs"
         :key="id"
         :id="'manage-' + id"
         :disabled="busy"
         :class="{ on: tab === id }"
         @click="choose(id)"
       >
-        {{ name }}<template v-if="id !== 'storage' && id !== 'validation'"> ·
+        {{ tabs[id] }}<template v-if="id !== 'storage' && id !== 'validation'"> ·
           {{ items.filter((i) => (id === "trash" ? i.trash : !i.trash && i.category === id)).length }}
         </template>
       </button>
@@ -426,7 +439,8 @@ onMounted(() => run(async () => {
         />
         <button v-if="tab === 'model'" id="manage-import-model" :disabled="busy || modelBusy"
           @click="emit('importModel')"><Upload />导入模型</button>
-        <template v-if="tab === 'dataset'">
+        <template v-if="tab === 'dataset' && !intersection(variant)">
+          <button id="data-import" :disabled="locked || busy" @click="emit('use','import','')"><Upload/>导入数据</button>
           <button id="data-validation" :disabled="busy || !datasets.length" @click="validateDataset()">算法验证</button>
           <button id="data-play" :disabled="locked || busy" @click="build('play')">NNUE 自博弈</button>
           <button id="data-label" class="on" :disabled="locked || busy || !datasets.length"
@@ -460,6 +474,10 @@ onMounted(() => run(async () => {
       <div v-if="!rows.length && !busy && tab === 'model' && (query || modelCategory !== 'all' || modelSource !== 'all')" class="row">
         <small>没有符合条件的模型</small>
         <button @click="resetModels">清除筛选</button>
+      </div>
+      <div class="no-data" v-else-if="!busy && !rows.length && !query && !filter && (tab === 'dataset' || tab === 'model')">
+        <strong>{{ tab === "dataset" ? "还没有数据集" : "还没有模型" }}</strong>
+        <small>{{ tab === "dataset" ? (variant === "go" ? "请先按项目说明准备围棋预训练棋谱。" : "导入已有棋谱，或用 NNUE 自博弈生成数据。") : "可导入已有模型，也可在「训练与模型」中训练新版本。" }}</small>
       </div>
       <small v-else-if="!rows.length">{{
         busy ? "正在加载…" : "当前棋种没有匹配记录，可切换棋种或清除筛选。"
@@ -643,12 +661,12 @@ onMounted(() => run(async () => {
         >
           复用参数
         </button>
-        <button v-if="item.category === 'dataset'" id="detail-validation"
+        <button v-if="item.category === 'dataset' && !intersection(variant)" id="detail-validation"
           @click="validateDataset(item.key)">用此数据集验证算法</button>
-        <button v-if="item.category === 'dataset'" id="detail-label"
+        <button v-if="item.category === 'dataset' && !intersection(variant)" id="detail-label"
           :disabled="locked" @click="build('label', item.key)">生成教师评分</button>
         <button
-          v-if="item.category === 'dataset'"
+          v-if="item.category === 'dataset' && !intersection(variant)"
           :disabled="locked"
           @click="emit('use', 'nnue', item.key)"
         >
@@ -659,7 +677,7 @@ onMounted(() => run(async () => {
           :disabled="locked"
           @click="emit('use', 'policy', item.key)"
         >
-          训练策略
+          {{ variant === 'go' ? '棋谱预训练' : '训练策略' }}
         </button>
         <button
           v-if="item.category === 'model'" id="manage-model-selection"
@@ -748,6 +766,9 @@ onMounted(() => run(async () => {
   </div>
 </template>
 <style scoped>
+.no-data { display: grid; justify-items: center; gap: 6px; padding: 44px 12px; text-align: center; }
+.manager .tools8 + .line > input[type=search] { min-width: 190px; }
+
 .manager,
 .info8 {
   display: grid;

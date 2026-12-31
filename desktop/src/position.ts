@@ -1,4 +1,4 @@
-import type { Variant } from "./model"
+import { size, type Variant } from "./model"
 
 export const stones: Record<string, string> = {
   K: "帅", A: "仕", B: "相", N: "马", C: "炮", R: "车", P: "兵",
@@ -7,16 +7,16 @@ export const stones: Record<string, string> = {
 
 // FEN rows always start at the top. Flipping only affects rendering.
 export function boardCells(variant: Variant, fen: string) {
-  const top = variant === "xiangqi" ? 9 : 8
+  const top = size(variant)
   return fen.split(" ")[0].split("/").flatMap((row, y) =>
-    [...row.replace(/[1-9]/g, n => " ".repeat(+n))].map((piece, x) => ({
+    [...row.replace(/[0-9]+/g, n => " ".repeat(+n))].map((piece, x) => ({
       name: String.fromCharCode(97 + x) + (top - y), x, y, piece: piece.trim(),
     })),
   )
 }
 
 export function emptyPosition(variant: Variant, turn: string) {
-  const rows = variant === "xiangqi" ? Array(10).fill("9") : Array(8).fill("8")
+  const rows = variant === "xiangqi" ? Array(10).fill("9") : Array(size(variant)).fill(String(size(variant)))
   return [rows.join("/"), turn, "-", "-", 0, 1].join(" ")
 }
 

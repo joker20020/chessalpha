@@ -90,6 +90,8 @@ def load_library(path=None, *, expected=ABI_VERSION):
         "ca_job_wait": [handle, C.c_uint32],
         "ca_job_destroy": [handle],
     }
+    if hasattr(dll, "ca_placement_policy"):
+        signatures["ca_placement_policy"] = [handle, string, C.POINTER(C.c_float), C.c_uint64, *output]
     if hasattr(dll, "ca_game_encode"):
         signatures["ca_game_encode"] = [handle, C.POINTER(Tensor), C.c_uint32, *output]
     for name, args in signatures.items():
@@ -190,6 +192,9 @@ class Runtime(_Resource):
         settings = {"schema": 1, "threads": threads, "models": paths}
         if type(inference_gpu) is not int or not -1 <= inference_gpu <= 127:
             raise ValueError("invalid inference GPU index")
+        self._placement = set(policies or {}) & {"go", "gomoku"}
+        if self._placement and not hasattr(dll, "ca_placement_policy"):
+            raise VersionError("请重新构建引擎以启用围棋和五子棋策略")
         if policies:
             if inference_gpu >= 0:
                 # Load the CUDA/cuDNN libraries shipped with the training environment
@@ -237,10 +242,20 @@ class Runtime(_Resource):
         return self._read(self._dll.ca_record_parse, payload, capacity=24576)
 
     def game(self, variant="chess", *, start="startpos", moves=(), rules=None):
+        if variant in ("go", "gomoku"):
+            from .stones import StoneGame
+            with self._lock:
+                self._open()
+                return StoneGame(variant, start, moves, rules,
+                                 self._placement_policy if variant in self._placement else None)
         config = {"schema": 1, "variant": variant, "start": start, "moves": list(moves)}
         if rules is not None:
             config["rules"] = rules
         return Game(self, config)
+
+    def _placement_policy(self, variant, planes):
+        data = (C.c_float * len(planes))(*planes)
+        return self._read(self._dll.ca_placement_policy, variant.encode(), data, len(data), capacity=131072)
 
     def selfplay(self, variant, output, *, request_id, **options):
         with self._lock:

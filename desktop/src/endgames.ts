@@ -2,6 +2,16 @@ import type { Variant } from "./model"
 
 export type Ending = { title: string; fen: string; goal: string; line?: string[] }
 export const puzzles: Record<Variant, Ending[]> = {
+  gomoku: [
+    { title: "补断成五", fen: [...Array(7).fill("15"), "5XX1XX5", "5xxxx6", ...Array(6).fill("15")].join("/") + " w - - 0 1",
+      goal: "一步取胜", line: ["h8"] },
+    { title: "斜线连五", fen: [...Array(5).fill("15"), "5X9", "6X8", "5x1X7", "6x1X6", "7x7", ...Array(5).fill("15")].join("/") + " w - - 0 1",
+      goal: "一步取胜", line: ["j6"] },
+  ],
+  go: [
+    { title: "边上提子", fen: ["1X17", "XxX16", ...Array(17).fill("19")].join("/") + " w - - 0 1",
+      goal: "找出白子的最后一气，提子后自由练习" },
+  ],
   xiangqi: [
     {
       title: "双车封门",

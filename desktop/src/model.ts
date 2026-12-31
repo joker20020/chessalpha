@@ -1,4 +1,9 @@
-export type Variant = "chess" | "xiangqi"
+export const variants = { xiangqi: "中国象棋", chess: "国际象棋", go: "围棋", gomoku: "五子棋" }
+export type Variant = keyof typeof variants
+export const intersection = (v?: Variant) => v === "go" || v === "gomoku"
+export const size = (v: Variant) => ({ go: 19, gomoku: 15, chess: 8, xiangqi: 9 })[v]
+export const sidesFor = (v?: Variant) => intersection(v) ? ["黑方", "白方"] :
+  [v === "chess" ? "白方" : "红方", "黑方"]
 export type MatchTarget = { variant: Variant; key?: string; job?: string; round?: number }
 export type Config = {
   [key: string]: number | boolean | string | undefined
@@ -61,8 +66,13 @@ export type Report = Prediction & {
   request_id: string
   config: Config
 }
+type ReviewAlgorithm = import("./routes").Route | "hybrid" | "ab" | "pattern" | "direct"
 export type MoveReview = {
-  model_id: string
+  model_id: string | null
+  policy_id?: string | null
+  algorithm: ReviewAlgorithm
+  source: "root_scores" | "tree" | "verify" | "action_wdl" | "child" | "terminal" | "pattern"
+  simulations: number
   grade: "best" | "good" | "normal" | "mistake" | "blunder"
   best: string
   depth: number
@@ -72,7 +82,7 @@ export type MoveReview = {
 }
 export type Snapshot = {
   review_id: number
-  review_config: { depth: number; nnue: string; name: string; warning?: string; nnue_int8?: boolean }
+  review_config: { algorithm: ReviewAlgorithm; depth: number; nnue: string; name: string; warning?: string; nnue_int8?: boolean }
   nnue?: {
     architecture: Record<string, number | boolean>
     breakdown: { head: number; relations: number; fp32: ScoreParts; int8: ScoreParts }
@@ -95,6 +105,8 @@ export type Snapshot = {
   legal_moves: string[]
   last_move: string
   result: string
+  points?: [number, number] | null
+  life?: { alive: string[]; dead: string[]; unsettled: string[] } | null
   reason: string
   ply: number
   cursor: number

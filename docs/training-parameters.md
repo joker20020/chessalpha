@@ -2,6 +2,29 @@
 
 先按 [README](../README.md) 编译 ABI 7 并安装训练依赖。桌面端在「训练与模型」选棋种和任务，再展开「高级设置与预设」。悬停或聚焦高级参数可查看用途。每个棋种和任务可分别保存多份命名预设，包含起始局面和设备。填写名称点「另存为新预设」，选中已有条目后可载入、重命名、覆盖或删除。覆盖和删除都要确认。旧版单槽预设会在首次访问对应任务时迁移。载入时请另选数据集。新保存的自博弈预设会恢复初始策略与评估器，旧预设中未记录的选择保持不变。恢复已创建的任务会使用原配置，调整参数后请新建任务。
 
+## 围棋与五子棋的自博弈
+
+两种落子棋支持单轨迹、PUCT、Gumbel AlphaZero 和 Gumbel + RGSC，按棋种分别保存权重。在训练页可选择设备、轮数、每轮局数、步限、策略改进步长和网络参数。每轮结束后保存恢复点，末轮发布模型。导入外部 ONNX 可用于对弈。继续训练需要本地版本中的 PyTorch 权重。
+
+在「训练与模型」选择路线。PUCT 使用根访问占比作为策略目标。Gumbel 在温度采样阶段给根先验加噪声，分轮均衡访问并淘汰候选，用补全 Q 改进策略。对弈时关闭探索噪声。两条路线都按行棋方视角回传价值。五子棋遇到一步胜着会优先连五，否则优先封堵对手的一步胜着。围棋若对方刚停手且连续停手可获胜，会直接停手结算。
+
+勾选 RGSC 后，在 Gumbel 搜索中对各局面的遗憾值和排序分建模。标签为从该步到终局的实走 Q 与实际回报之差的均方值。首次从已结束对局挑选误差最高的非初始局面。排序头学到有效样本后，可从搜索树内挑选候选局面。遗憾池保存完整走子历史，按优先级采样重开，并用新结果修正优先级。恢复点包含遗憾池、模型、优化器和随机数状态。RGSC 不参与对弈选招。
+
+树搜索采用 Python 单树串行模拟，训练时跨对局合并叶节点评估。每棵树最多评估 4096 个局面，对弈还受每手限时约束。每轮训练一遍本轮结束的对局，未结束的对局不产生标签。仅末轮发布候选，手动选用。单轨迹与两条树搜索路线之间可继承本地权重。
+
+以下命令在各自棋种目录创建小规模 CPU 训练任务。通过 `--candidate` 指定同棋种的本地版本编号可继承权重。
+
+```sh
+python -m chessalpha.training.league --variant go --kind rounds --algorithm gumbel --rgsc --candidate scratch --device cpu --games 2 --rounds 2 --simulations 8 --gumbel-candidates 4 --model-channels 16 --model-blocks 2
+python -m chessalpha.training.league --variant gomoku --kind rounds --algorithm puct --candidate scratch --device cpu --games 2 --rounds 1 --simulations 8 --model-channels 16 --model-blocks 2
+python -m chessalpha.training.league --variant gomoku --kind trajectory --device cpu --games 2 --rounds 1 --plies 225 --model-channels 16 --model-blocks 2
+python -m chessalpha.training.league --variant go --kind trajectory --device cpu --games 2 --rounds 1 --plies 1024 --model-channels 16 --model-blocks 2
+```
+
+网络输入的六个平面依次为己方棋子、对方棋子、合法交叉点、上一手位置、当前是否执黑、上一手是否停手。训练与推理共享局面编码，完整历史用于过滤围棋全局同形。动作按从上到下、从左到右的行序编号。五子棋共 225 个动作，围棋共 362 个动作，最后一个表示停手。策略头和逐着胜和负头分别对每个交叉点输出预测，围棋额外对全局池化特征预测停手。模型同时输出局面胜和负与剩余步数。
+
+其余搜索路线、NNUE 和实战棋谱训练适用于中国象棋和国际象棋。
+
 ## 五条独立搜索路线
 
 在「训练与模型 → 自博弈训练」选择路线，点击「载入本路线起步预设」会替换当前表单、起始局面、设备和初始模型选择，仍需手动开始训练。点击路线本身会调整搜索预算和相关损失参数，保留网络结构和模型选择。完整预设列表还包括 Px0 的强化、精调两档。RCAS 的效果验证目前限于中国象棋。
@@ -104,7 +127,7 @@ python -m chessalpha.training export runs/pika.pt runs/pika.nnue
 
 ## NNUE 教师标注与全量入口
 
-**仅生成数据**可使用「训练记录 → 数据集」的「NNUE 自博弈」与「生成教师评分」。两者都支持指定同棋种的 NNUE 版本，包括导入的权重。任务创建后固定该版本，生成过程中不会切换模型。生成结果保存在 `runs/league/<棋种>/datasets/<任务ID>/samples.cashard`，任务记录与输出数据集可以分别管理。
+**仅生成数据**可使用「数据管理 → 数据集」的「NNUE 自博弈」与「生成教师评分」。两者都支持指定同棋种的 NNUE 版本，包括导入的权重。任务创建后固定该版本，生成过程中不会切换模型。生成结果保存在 `runs/league/<棋种>/datasets/<任务ID>/samples.cashard`，任务记录与输出数据集可以分别管理。
 
 命令行示例如下。把 `MODEL_KEY` 替换为完整 NNUE 版本号，把 `DATASET_ID` 替换为已有数据集编号或第一条命令的任务 ID。省略 `--teacher-key` 默认用基础评估，加 `--use-teacher` 可以使用当前选用的 NNUE。
 

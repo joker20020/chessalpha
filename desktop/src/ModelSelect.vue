@@ -74,7 +74,7 @@ function option(m: Model) {
 
 <style scoped>
 .model-select { display: grid; gap: 4px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.model-select select { width: 100%; min-width: 0; text-overflow: ellipsis; height: 37px; }
+.model-select select { width: 100%; min-width: 0; text-overflow: ellipsis; min-height: 37px; }
 .model-select small {
   font-size: 12px;
   font-weight: 400;

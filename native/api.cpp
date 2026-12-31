@@ -23,7 +23,7 @@ static Board fork_board(const Board& b) {
 struct ca_runtime {
     std::atomic<unsigned> games{0}, jobs{0}, datasets{0};
     ca::nnue::Model chess,xiangqi;
-    ca::pv::Service policy[2];
+    ca::pv::Service policy[2],go,gomoku;
     Json batching=Json::object();
     ca::Scheduler scheduler;
     explicit ca_runtime(int threads):scheduler(threads) {}
@@ -151,13 +151,13 @@ int32_t CA_CALL ca_runtime_create(const char* raw,ca_runtime** out) {
             // Replica count is runtime placement, not part of the replay contract.
             // An interrupted generation may resume with fewer visible cards.
             for (auto& [name,path]:j.at("policies").items()) {
-                require(name=="chess" || name=="xiangqi","unknown policy variant");
-                bool xq=name=="xiangqi";
+                require(name=="chess" || name=="xiangqi" || name=="go" || name=="gomoku","unknown policy variant");
+                auto& service=name=="go"?r->go:name=="gomoku"?r->gomoku:r->policy[name=="xiangqi"];
                 std::vector<std::shared_ptr<ca::pv::Backend>> models;
                 for (int i=0;i<devices;++i)
                     models.push_back(std::make_shared<ca::pv::Onnx>(j.at("ort").get<std::string>(),
-                                                        path.get<std::string>(),xq,gpu+i,batch));
-                r->policy[xq]=std::make_shared<ca::pv::Batcher>(std::move(models),
+                                                        path.get<std::string>(),name,gpu+i,batch));
+                service=std::make_shared<ca::pv::Batcher>(std::move(models),
                     batch,limit(j,"queue_size",64,1,4096),
                     limit(j,"batch_us",500,0,100000));
             }
@@ -308,6 +308,32 @@ int32_t CA_CALL ca_game_encode(const ca_game* g,ca_tensor* out,uint32_t check_wi
             if (check_wins) write_json(Json::array({actions,wins}),dst,size,needed);
             else write_json(actions,dst,size,needed);
         },board);
+    });
+}
+
+int32_t CA_CALL ca_placement_policy(const ca_runtime* r,const char* variant,const float* planes,
+                                    uint64_t length,char* dst,uint64_t size,uint64_t* needed) {
+    return protect([&] {
+        require(r && variant && planes && needed && (dst || !size),"invalid placement argument");
+        std::string_view name(variant);
+        require((name=="go" && length==6*361) || (name=="gomoku" && length==6*225),
+                "incorrect placement input");
+        auto service=name=="go"?r->go:r->gomoku;
+        require(bool(service),"no placement policy");
+        auto d=service->get(ca::pv::Input(planes,planes+length),0,0,ca::pv::Time::max(),{},true,true);
+        auto& p=d.result;
+        Json data={{"policy_id",service->id()},{"logits",p.logits},{"value",p.value}};
+        if (p.draw>=0) {
+            data["draw"]=p.draw;
+            data["wdl"]=p.wdl();
+        }
+        if (!p.action_wdl.empty()) data["action_wdl"]=p.action_wdl;
+        if (p.regret>=0) {
+            data["rgsc"]={p.regret,p.rank};
+            data["rgsc_ready"]=p.ranked;
+        }
+        if (p.moves_left>=0) data["moves_left"]=p.moves_left;
+        write_json(data,dst,size,needed);
     });
 }
 

@@ -59,12 +59,28 @@ def validate(config):
             raise ValueError(f'{spec["label"]} 范围为 {spec["min"]}–{spec["max"]}')
 
 
-def options(config, has_policy):
-    """Resolve auto mode at search time. Never forward another engine's options."""
+def resolve_mode(config, has_policy):
     mode = config.get("mode", "auto")
-    auto = mode == "auto"
-    if auto:
-        mode = "hybrid" if has_policy else "ab"
+    return ("hybrid" if has_policy else "ab") if mode == "auto" else mode
+
+
+def stone_route(config):
+    route = config.get("algorithm", "puct") if config.get("mode") == "puct" else "auto"
+    return route if route in ("puct", "gumbel") else "auto"
+
+
+def options(config, has_policy, variant=None):
+    """Resolve auto mode at search time. Never forward another engine's options."""
+    if variant in ("go", "gomoku"):
+        route = stone_route(config)
+        if route == "auto":
+            return {}
+        return dict(mode="puct", algorithm=route, bootstrap=not has_policy, threads=1,
+                    time_ms=config["time_ms"], simulations=config.get("simulations", 32),
+                    **{k: config.get(k, FIELDS[k]["default"])
+                       for k in ("cpuct", "gumbel_candidates", "gumbel_scale")})
+    mode = resolve_mode(config, has_policy)
+    auto = config.get("mode", "auto") == "auto"
     opts = {k: config[k] for k in ("threads", "time_ms", "depth")}
     opts["mode"] = mode
     values = {key: config.get(key, spec["default"]) for key, spec in FIELDS.items()}

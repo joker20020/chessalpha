@@ -17,11 +17,13 @@ const emit = defineEmits<{ apply: [fen: string, flipped: boolean]; cancel: []; n
 type Preview = Pick<Snapshot, "fen" | "in_check" | "result" | "legal_moves">
 const { variant, fen: original } = props.game
 const xq = variant === "xiangqi"
-const light = xq ? "红方" : "白方"
+const placement = variant === "go" || variant === "gomoku"
+const light = placement ? "黑方" : xq ? "红方" : "白方"
+const second = placement ? "白方" : "黑方"
 const chessNames: Record<string, string> = { K: "王", Q: "后", R: "车", B: "象", N: "马", P: "兵" }
-const pieceName = (piece: string) => xq ? stones[piece] : chessNames[piece.toUpperCase()]
-const types = xq ? "KABNRCP" : "KQRBNP"
-const trays = [{ side: light, pieces: types }, { side: "黑方", pieces: types.toLowerCase() }]
+const pieceName = (piece: string) => placement ? "棋子" : xq ? stones[piece] : chessNames[piece.toUpperCase()]
+const types = placement ? "X" : xq ? "KABNRCP" : "KQRBNP"
+const trays = [{ side: light, pieces: types }, { side: second, pieces: types.toLowerCase() }]
 const history = ref([original])
 const index = ref(0)
 const fen = computed(() => history.value[index.value])
@@ -45,7 +47,7 @@ const tip = computed(() => {
   if (selected.value) return "已选 " + selected.value + "，点击目标位置移动，再点原位取消。"
   if (tool.value === "erase") return "点击要移除的棋子。也可以右键直接移除。"
   if (tool.value === "move") return "拖动棋子，或依次点击起点和落点。右键可移除。"
-  return "点击棋盘连续摆放" + (tool.value === tool.value.toUpperCase() ? light : "黑方") +
+  return "点击棋盘连续摆放" + (tool.value === tool.value.toUpperCase() ? light : second) +
     pieceName(tool.value) + "，再点同一棋子切回移动。"
 })
 const status = computed(() => {
@@ -53,7 +55,7 @@ const status = computed(() => {
   if (unapplied.value) return "点击「读取 FEN」预览输入的局面，或撤回输入。"
   if (!preview.value) return "正在检查局面…"
   if (preview.value.result !== "*") return "已终局，可以保存棋谱或继续调整。"
-  return (preview.value.in_check ? "将军" : "局面有效") + " · " + (turn.value === "w" ? light : "黑方") +
+  return (preview.value.in_check ? "将军" : "局面有效") + " · " + (turn.value === "w" ? light : second) +
     "有 " + preview.value.legal_moves.length + " 种合法着法"
 })
 const messages: Record<string, string> = {
@@ -229,6 +231,7 @@ onUnmounted(() => {
             :aria-label="tray.side + pieceName(piece)" :title="tray.side + pieceName(piece)"
             :aria-pressed="tool === piece" @click="selectTool(tool === piece ? 'move' : piece)">
             <span v-if="xq" class="disk" :class="{ red: tray.side === light }">{{ stones[piece] }}</span>
+            <span v-else-if="placement" class="pebble" :class="{ white: piece === 'x' }"/>
             <svg v-else viewBox="-36 -36 72 72" aria-hidden="true">
               <ChessPiece :piece="piece.toLowerCase()" :white="tray.side === light" />
             </svg>
@@ -244,10 +247,10 @@ onUnmounted(() => {
         <strong>行棋方</strong>
         <div class="segments" role="group" aria-label="行棋方">
           <button id="setup-turn-w" :aria-pressed="turn === 'w'" @click="chooseTurn('w')">{{ light }}先行</button>
-          <button id="setup-turn-b" :aria-pressed="turn === 'b'" @click="chooseTurn('b')">黑方先行</button>
+          <button id="setup-turn-b" :aria-pressed="turn === 'b'" @click="chooseTurn('b')">{{ second }}先行</button>
         </div>
       </div>
-      <div v-if="!xq" class="castling" role="group" aria-label="易位权">
+      <div v-if="variant === 'chess'" class="castling" role="group" aria-label="易位权">
         <strong>易位权</strong>
         <label v-for="(label, key) in { K: '白短', Q: '白长', k: '黑短', q: '黑长' }" :key="key">
           <input :id="'setup-castle-' + key" type="checkbox" :disabled="!rights.includes(key)"
@@ -257,7 +260,7 @@ onUnmounted(() => {
       <details class="fen-box" :open="unapplied || undefined">
         <summary>导入或复制 FEN</summary>
         <textarea id="setup-fen" ref="input" :value="text" aria-label="摆谱 FEN" spellcheck="false"
-          rows="3" maxlength="256" @input="typeFen" />
+          rows="3" maxlength="512" @input="typeFen" />
         <div class="row">
           <button id="setup-read" @click="check(text.trim(), true)">读取 FEN</button>
           <button v-if="unapplied" @click="edit(fen)">撤回输入</button>
@@ -279,6 +282,7 @@ onUnmounted(() => {
     </div>
     <div v-if="dragging" class="ghost" :style="{ left: dragging.x + 'px', top: dragging.y + 'px' }">
       <span v-if="xq" class="disk" :class="{ red: dragging.piece === dragging.piece.toUpperCase() }">{{ stones[dragging.piece] }}</span>
+      <span v-else-if="placement" class="pebble" :class="{ white: dragging.piece === 'x' }"/>
       <svg v-else viewBox="-36 -36 72 72">
         <ChessPiece :piece="dragging.piece.toLowerCase()" :white="dragging.piece === dragging.piece.toUpperCase()" />
       </svg>
@@ -287,6 +291,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.pebble { display:block; width:100%; aspect-ratio:1; border-radius:50%; background:radial-gradient(at 36% 30%,#595e65,#101216 72%); box-shadow:0 1px 3px #0005 }
+.pebble.white { background:radial-gradient(at 36% 30%,white,#d7e0df) }
 #position-editor {
   outline: none;
   display: grid;

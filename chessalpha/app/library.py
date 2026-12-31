@@ -88,6 +88,8 @@ def model_catalog(home, meta, *, include_trash=False):
                 route = "Gumbel + RGSC"
             if m.get("training_method") == "trajectory":
                 route = "单轨迹成对策略改进"
+            if m.get("training_method") == "supervised" and home.name == "go":
+                route = "棋谱预训练"
             task = meta.get("job." + uid, {}).get("name")
             family = "NNUE" if m["kind"] == "nnue" else route or "策略与价值"
             group = " · ".join(filter(None, (task, family, short)))

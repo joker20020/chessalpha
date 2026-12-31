@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue"
 import { ArrowRight } from "lucide-vue-next"
 import Board from "./Board.vue"
 import { puzzles, type Ending } from "./endgames"
-import type { Snapshot, Variant } from "./model"
+import { intersection, variants, sidesFor, type Snapshot, type Variant } from "./model"
 
 const props = defineProps<{ game: Snapshot; rpc: <T>(action: string, params: object) => Promise<T> }>()
 const emit = defineEmits<{ open: [v: Variant, e: Ending]; training: [] }>()
@@ -64,6 +64,10 @@ async function change() {
   live.value = []
   key.value = ""
   sources.value = []
+  if (intersection(variant)) {
+    if (tab.value === "实战残局") chooseTab("入门题库")
+    return
+  }
   try {
     const s = await props.rpc<{ datasets: typeof sources.value }>("training.status", { variant })
     if (v.value !== variant) return
@@ -83,7 +87,7 @@ async function check() {
     if (start === fen.value.trim() && variant === v.value)
       custom.value = { title: "自定义残局", goal: "自由练习", fen: pos.fen }
   } catch {
-    error.value = "局面无效或已终局。请检查棋种、双方将帅或王的位置及 FEN 六个字段。"
+    error.value = "局面无效或已终局，请检查棋种和局面编码。"
   }
 }
 onMounted(change)
@@ -95,7 +99,7 @@ watch(v, change)
     <div class="row">
       <div class="switch">
         <button
-          v-for="name in ['入门题库', '实战残局', '自定义']"
+          v-for="name in (intersection(v) ? ['入门题库', '自定义'] : ['入门题库', '实战残局', '自定义'])"
           :key="name"
           :class="{ active: tab === name }"
           @click="chooseTab(name)"
@@ -104,8 +108,7 @@ watch(v, change)
         </button>
       </div>
       <select v-model="v" aria-label="残局棋种">
-        <option value="xiangqi">中国象棋</option>
-        <option value="chess">国际象棋</option>
+        <option v-for="(name, key) in variants" :key="key" :value="key">{{ name }}</option>
       </select>
     </div>
     <div class="columns">
@@ -147,7 +150,7 @@ watch(v, change)
         <p>
           {{
             tab === "入门题库"
-              ? v === "xiangqi"
+              ? v === "go" ? "黑先。被围住的白子只剩一气，点击交叉点提子。" : v === "gomoku" ? "横、竖或斜线连成五子即胜。" : v === "xiangqi"
                 ? "将死或困毙均可取胜，步数只计算你自己的落子。"
                 : "将死对方的王即可过关。注意逼和，步数只计算你自己的落子。"
               : "你执先行方，AI 陪练至终局。实战局面未必有必胜解，FEN 不含此前的重复记录。"
@@ -157,7 +160,7 @@ watch(v, change)
       <div class="preview">
         <template v-if="current">
           <Board :game="preview" :locked="true" :flipped="black" />
-          <strong>你执{{ black ? "黑" : v === "chess" ? "白" : "红" }} · {{ current.goal }}</strong>
+          <strong>你执{{ sidesFor(v)[Number(black)] }} · {{ current.goal }}</strong>
           <button class="primary" id="start-ending" @click="emit('open', v, current)">
             开始练习<ArrowRight />
           </button>

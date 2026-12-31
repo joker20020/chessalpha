@@ -38,6 +38,7 @@ type Model = {
   created: number
 }
 type Data = {
+  splits?: { train: { games: number; rows: number } }
   id: string
   name: string
   games: number
@@ -136,12 +137,14 @@ type Status = {
 }
 const props = defineProps<{
   history?: boolean
+  datasets?: boolean
   variant: Variant
   rpc: <T>(action: string, params: object) => Promise<T>
 }>()
-const emit = defineEmits<{ view: [boolean]; preview: [record: object]; play: [v: Variant]; test: [MatchTarget] }>()
+const emit = defineEmits<{ view: ["training" | "history" | "data"]; preview: [record: object]; play: [v: Variant]; test: [MatchTarget] }>()
 const variant = ref(props.variant)
-const names = { xiangqi: "中国象棋", chess: "国际象棋" }
+import { variants as names, intersection } from "./model"
+const placement = computed(() => intersection(variant.value))
 const tasks = { nnue: "局面评估", policy: "策略与价值", generate: "只生成棋谱", rounds: "自博弈训练" }
 const help = {
   nnue: "推荐入门。用棋谱训练 NNUE，让引擎判断哪一方占优。",
@@ -167,7 +170,7 @@ const phases: Record<string, string> = {
   failed: "失败",
   cancelled: "已停止",
 }
-const kind = ref<keyof typeof tasks>("nnue")
+const kind = ref<keyof typeof tasks>(placement.value ? "rounds" : "nnue")
 const info = ref<Status>()
 const modelQuery = ref("")
 const { category: modelCategory, source: modelSource, rows: filteredModels, counts: modelCounts, reset: resetFilters } =
@@ -252,16 +255,30 @@ type Schema = {
 }
 const schema = ref<Schema>()
 const trajectorySelected = ref(false)
-const trajectory = computed(() => kind.value === "rounds" && trajectorySelected.value)
+const trajectory = computed(() => kind.value === "rounds" && (placement.value || trajectorySelected.value))
 const trajectoryForm = ref<Form>({})
 const trajectorySource = ref("scratch")
 const localPolicies = computed(() => info.value?.versions.filter(m => m.kind === "policy" && !m.imported) ?? [])
-const trajectoryKeys = computed(() => (schema.value?.trajectory_fields ?? []).filter(k =>
-  trajectorySource.value === "scratch" || schema.value!.fields[k].group !== "策略网络结构"))
+const stoneRoute = ref<"trajectory" | "puct" | "gumbel" | "pretrain">("trajectory")
+const pretraining = computed(() => variant.value === "go" && stoneRoute.value === "pretrain")
+const goDatasets = computed(() => datasets.value.filter(d => d.splits?.train.games && !d.shard))
+const treeTraining = computed(() => placement.value && ["puct", "gumbel"].includes(stoneRoute.value))
+const trajectoryKeys = computed(() => {
+  const keys = (schema.value?.trajectory_fields ?? []).filter(k =>
+    trajectorySource.value === "scratch" || schema.value!.fields[k].group !== "策略网络结构")
+  if (pretraining.value)
+    return ["epochs", "limit", ...keys.filter(k => !["games", "rounds", "plies", "check_wins", "trajectory_step"].includes(k))]
+  if (!treeTraining.value) return keys
+  const search = stoneRoute.value === "puct" ? ["cpuct", "noise", "alpha"] : ["gumbel_candidates", "gumbel_scale"]
+  if (stoneRoute.value === "gumbel" && trajectoryForm.value.rgsc)
+    search.push("rgsc_probability", "rgsc_capacity", "rgsc_temperature", "rgsc_alpha")
+  return [...keys.filter(k => !["check_wins", "trajectory_step"].includes(k)),
+    "simulations", "temperature", "temperature_plies", ...search]
+})
 const trajectoryShape = computed(() => trajectorySource.value === "scratch" ? trajectoryForm.value
   : localPolicies.value.find(m => m.key === trajectorySource.value)?.architecture)
-const trajectoryBasic = ["rounds", "games", "plies", "trajectory_step"]
-const trajectoryAdvanced = computed(() => trajectoryKeys.value.filter(k => !trajectoryBasic.includes(k) && k !== "check_wins"))
+const trajectoryBasic = computed(() => pretraining.value ? ["epochs", "limit"] : ["rounds", "games", "plies", treeTraining.value ? "simulations" : "trajectory_step"])
+const trajectoryAdvanced = computed(() => trajectoryKeys.value.filter(k => !trajectoryBasic.value.includes(k) && k !== "check_wins"))
 const px0Stages = computed(() => {
   if (kind.value !== "rounds") return
   const presets = schema.value && [...schema.value.px0_stages, ...schema.value.algorithm_presets]
@@ -319,7 +336,7 @@ function px0Preset() {
 }
 function policyHeads(shape: Form, published = false, outputs?: string[]) {
   return [shape.rcas_heads && "RCAS 预测头", (shape.rgsc_heads || (!published && route.value === "gumbel" && shape.rgsc)) && "RGSC 遗憾值与排序",
-    shape.compact_policy ? "着法注意力" : "全连接策略头",
+    placement.value ? "交叉点策略" : shape.compact_policy ? "着法注意力" : "全连接策略头",
     outputs?.includes("action_wdl") && "逐着胜和负",
     shape.wdl ? "胜和负 WDL" : "标量价值",
     shape.moves_left && (published && !outputs?.includes("moves_left") ? "剩余步数仅在训练权重中" : "剩余步数")
@@ -458,9 +475,10 @@ const ids: Record<string, string> = { eval_plies: "eval-plies", active: "train-a
 const manager = ref(!!props.history),
   replayKey = ref("")
 const openPlay = ref(false)
+watch(() => props.history, value => { manager.value = !!value })
 watch(manager, (value) => {
   if (!value) openPlay.value = false
-  emit("view", value)
+  if (value !== props.history) emit("view", value ? (openPlay.value ? "data" : "history") : "training")
 })
 watch(generating, enabled => {
   if (!enabled && candidate.value === "scratch") candidate.value = ""
@@ -563,6 +581,7 @@ const groups = computed(() => {
 const problem = computed(() => {
   const f = trajectory.value ? trajectoryForm.value : fields.value
   if (!schema.value) return "正在加载参数…"
+  if (pretraining.value && !selected.value?.splits?.train.games) return "请选择已准备的围棋棋谱数据集。"
   if (trajectory.value && trajectorySource.value !== "scratch" && !localPolicies.value.some(m => m.key === trajectorySource.value))
     return "所选初始权重不可用，请重新选择本地策略或从零开始。"
   if (!trajectory.value) {
@@ -626,10 +645,19 @@ watch(
     labelDefaults()
   },
 )
+function newTrajectory() {
+  if (!schema.value) return
+  stoneRoute.value = "trajectory"
+  trajectoryForm.value = { ...schema.value.defaults.trajectory }
+  if (placement.value) Object.assign(trajectoryForm.value, {
+    epochs: 1, limit: 0, games: 8, rounds: 3, batch: 64, model_blocks: 4, model_channels: 64, simulations: 16, gumbel_candidates: 8,
+    plies: variant.value === "go" ? 1024 : 225,
+  })
+}
 async function loadParameters() {
   try {
     schema.value = await props.rpc<Schema>("training.parameters", { variant: variant.value })
-    trajectoryForm.value = { ...schema.value.defaults.trajectory }
+    newTrajectory()
     resetForm()
   } catch (e) {
     error.value = String(e)
@@ -638,7 +666,7 @@ async function loadParameters() {
 const modelOnly = computed(() => info.value?.component === "missing")
 const modelBusy = computed(() => !info.value || pending.value || info.value.busy ||
   info.value.installing || upload.value != null)
-const locked = computed(() => modelOnly.value || modelBusy.value)
+const locked = computed(() => !schema.value || modelOnly.value || modelBusy.value)
 const ready = computed(() =>
   generating.value
     ? trajectory.value || !!(fields.value.bootstrap || candidate.value || info.value?.selected.policy)
@@ -648,7 +676,9 @@ const ready = computed(() =>
       !!(info.value?.replay && source.value === "replay"),
 )
 const jobNames: Record<string, string> = { ...tasks, trajectory: "单轨迹成对策略改进", import: "棋谱导入", label: "生成教师评分", nnue_play: "NNUE 自博弈" }
-const taskName = computed(() => jobNames[job.value?.kind ?? ""])
+const taskName = computed(() => placement.value && job.value?.kind === "policy" ? "棋谱预训练"
+  : placement.value && job.value?.kind === "rounds" && job.value.algorithm
+  ? routes[job.value.algorithm].name + (job.value.rgsc_stats ? " + RGSC" : "") : jobNames[job.value?.kind ?? ""])
 const label = (m: Model) => (m.kind === "nnue" ? "局面评估 · NNUE" : "策略与价值")
 let timer: number | undefined,
   seq = 0,
@@ -714,6 +744,8 @@ async function request(action = "status", args: object = {}) {
   }
 }
 function change() {
+  if (placement.value) kind.value = "rounds"
+  newTrajectory()
   resetModels()
   trajectorySource.value = "scratch"
   candidate.value = ""
@@ -752,6 +784,17 @@ async function fromLibrary(action: string, key: string) {
     await request(action, { key })
     return
   }
+  if (action === "import") {
+    if (generating.value) kind.value = "policy"
+    await nextTick()
+    showImport()
+    return
+  }
+  if (variant.value === "go" && action === "policy") {
+    stoneRoute.value = "pretrain"
+    source.value = key
+    return
+  }
   kind.value = action === "nnue" ? "nnue" : "policy"
   await nextTick()
   if (action === "replay") {
@@ -762,14 +805,17 @@ async function fromLibrary(action: string, key: string) {
 async function reuse(type: string, options: Record<string, unknown>) {
   manager.value = false
   trajectorySelected.value = type === "trajectory"
-  if (type === "trajectory") {
+  if (type === "trajectory" || (placement.value && type === "rounds") || (variant.value === "go" && type === "policy")) {
     kind.value = "rounds"
-    trajectoryForm.value = { ...schema.value!.defaults.trajectory }
-    for (const key of schema.value!.trajectory_fields) {
+    newTrajectory()
+    if (type === "policy") source.value = String(options.dataset ?? "")
+    stoneRoute.value = type === "policy" ? "pretrain" : type === "trajectory" ? "trajectory" : options.algorithm === "gumbel" ? "gumbel" : "puct"
+    trajectoryForm.value.rgsc = !!options.rgsc
+    trajectorySource.value = String(options.candidate ?? "scratch")
+    for (const key of trajectoryKeys.value) {
       const value = options[key]
       if (typeof value === "number" || typeof value === "boolean") trajectoryForm.value[key] = value
     }
-    trajectorySource.value = String(options.candidate ?? "scratch")
     device.value = String(options.device ?? "auto")
     error.value = ""
     return
@@ -800,10 +846,15 @@ async function reuse(type: string, options: Record<string, unknown>) {
   if (advanced.value) advanced.value.open = true
   error.value = ""
 }
+function jumpTo(id: string) {
+  document.getElementById(id)?.scrollIntoView({ block: "start" })
+}
 function start() {
   if (importOpen.value) return
   if (trajectory.value) {
-    request("start", { kind: "trajectory", options: {
+    request("start", { kind: pretraining.value ? "policy" : treeTraining.value ? "rounds" : "trajectory", options: {
+      ...(pretraining.value ? { dataset: selected.value?.id } : {}),
+      ...(treeTraining.value ? { algorithm: stoneRoute.value, rgsc: stoneRoute.value === "gumbel" && !!trajectoryForm.value.rgsc } : {}),
       ...Object.fromEntries(trajectoryKeys.value.map(k => [k, trajectoryForm.value[k]])),
       device: device.value, candidate: trajectorySource.value,
     } })
@@ -907,12 +958,14 @@ onUnmounted(() => {
     hidden
     type="file"
     id="model-file"
-    accept=".onnx,.nnue"
+    :accept="placement ? '.onnx' : '.onnx,.nnue'"
     @change="add(modelFile?.files?.[0])"
   />
   <DataManager
     v-if="manager"
     :key="variant"
+    :datasets-first="props.datasets"
+    @section="emit('view', $event)"
     @variant="switchHistory"
     :variant="variant"
     :locked="!!locked"
@@ -945,9 +998,13 @@ onUnmounted(() => {
         @click="request('install')">{{ info.component === 'missing' ? '安装训练组件' : '更换训练组件' }}</button>
     </div>
     <div class="row">
-      <h4 v-if="!modelOnly"><b>1</b> 选择训练目标</h4>
+      <h4 v-if="!modelOnly"><b>1</b>{{ placement ? "选择训练方式" : "选择训练目标" }}</h4>
+      <button v-if="job && !modelOnly" class="source-action" @click="jumpTo('train-job')">
+        {{ job.state === "running" ? "查看进度" : "最近任务" }}
+      </button>
+      <button v-if="info?.versions.length && !modelOnly" class="source-action" @click="jumpTo('versions')">已存模型</button>
       <button id="data-manager" :disabled="pending || upload != null" @click="manager = true">
-        <Database />训练记录与数据管理
+        <Database />查看训练记录
       </button>
       <select
         id="train-variant"
@@ -959,7 +1016,7 @@ onUnmounted(() => {
       </select>
     </div>
     <fieldset v-if="!modelOnly" :disabled="locked">
-      <div class="tabs">
+      <div v-if="!placement" class="tabs">
         <button
           v-for="(name, k) in tasks"
           :id="'task-' + k"
@@ -971,7 +1028,31 @@ onUnmounted(() => {
           {{ name }}
         </button>
       </div>
-      <p>{{ trajectory ? "根据自博弈的终局胜负更新策略。训练完成后，可直接测试网络或加上搜索进行对局。" : help[kind] }}</p>
+      <template v-if="placement">
+        <div class="tabs">
+          <button v-for="(title, id) in { trajectory: '单轨迹', puct: 'PUCT', gumbel: 'Gumbel AlphaZero' }"
+            :key="id" :id="'route-' + id" :aria-pressed="stoneRoute === id" :class="{ picked: stoneRoute === id }"
+            @click="stoneRoute = id">{{ title }}</button>
+          <button v-if="variant === 'go'" id="route-pretrain" :aria-pressed="pretraining"
+            :class="{ picked: pretraining }" @click="stoneRoute = 'pretrain'">棋谱预训练</button>
+        </div>
+        <template v-if="pretraining">
+          <label>围棋棋谱
+            <select id="go-dataset" v-model="source">
+              <option v-for="d in goDatasets" :key="d.id" :value="d.id">{{ d.name }}</option>
+            </select>
+          </label>
+          <small v-if="selected?.splits">训练集 {{ selected.splits.train.games.toLocaleString() }} 局 · {{ selected.splits.train.rows.toLocaleString() }} 手。验证集和测试集不参与训练。</small>
+        </template>
+        <p v-else>{{ stoneRoute === 'trajectory' ? '按终局回报更新策略，每手采样一次。' :
+          stoneRoute === 'puct' ? '按访问次数生成策略目标，使用终局结果训练价值。' :
+          '逐轮淘汰根候选，用搜索改进后的分布训练策略。' }}截断对局不参与训练。</p>
+        <template v-if="stoneRoute === 'gumbel'">
+          <label class="flags"><input id="param-rgsc" type="checkbox" v-model="trajectoryForm.rgsc"/>RGSC 遗憾引导自博弈</label>
+          <small v-if="trajectoryForm.rgsc">训练遗憾值和排序预测头，优先从容易误判的局面重开。可在训练参数中调整重开概率及容量。</small>
+        </template>
+      </template>
+      <p v-else>{{ trajectory ? "根据自博弈的终局胜负更新策略。训练完成后，可直接测试网络或加上搜索进行对局。" : help[kind] }}</p>
       <div class="row">
         <h4><b>2</b>{{ generating ? "设置自博弈" : importOpen ? "导入新数据" : "选择训练数据" }}</h4>
         <button v-if="importOpen" id="cancel-import" class="source-action" @click="importOpen = false">
@@ -1073,7 +1154,7 @@ onUnmounted(() => {
         <small v-else-if="source === 'replay'">使用最近完成的自博弈批次，读取已保存的搜索目标。</small>
         <small v-else-if="!selected">可导入实战棋谱，或先用「只生成棋谱」生成自博弈数据。</small>
       </div>
-      <section v-if="generating" class="route-panel">
+      <section v-if="generating && !placement" class="route-panel">
         <div class="row">
           <strong>{{ kind === "rounds" ? "训练路线" : "搜索路线" }}</strong>
           <button v-if="!trajectory && routePreset" id="route-preset" class="source-action"
@@ -1121,18 +1202,18 @@ onUnmounted(() => {
         </div>
         <small>可继承本地策略网络继续训练。外部 ONNX 仅供对局测试。</small>
         <div class="fields">
-          <label v-for="k in trajectoryBasic" :key="k">{{ schema.fields[k].label }}
+          <label v-for="k in trajectoryBasic" :key="k">{{ k === 'limit' ? '每遍最多局数 · 0 为全部' : schema.fields[k].label }}
             <input :id="k === 'trajectory_step' ? 'param-' + k : 'train-' + k" type="number"
               v-model.number="trajectoryForm[k]" :min="schema.fields[k].min" :max="schema.fields[k].max"
               :step="schema.fields[k].integer ? 1 : 'any'" />
           </label>
         </div>
         <div class="flags">
-          <label><input id="param-check_wins" type="checkbox" v-model="trajectoryForm.check_wins" />优先走一步胜着</label>
+          <label v-if="!treeTraining && !pretraining"><input id="param-check_wins" type="checkbox" v-model="trajectoryForm.check_wins" />优先走一步胜着</label>
         </div>
         <div class="nnue-preview" v-if="trajectoryShape">
           <b>{{ trajectoryShape.se_ratio ? "SE-ResNet" : "ResNet" }} · {{ trajectoryShape.model_channels }} 通道 × {{ trajectoryShape.model_blocks }} 块</b>
-          <small>{{ trajectoryShape.compact_policy ? "着法注意力" : "全连接策略" }} · 局面胜和负 · 剩余步数 · 逐着胜和负</small>
+          <small>{{ placement ? "交叉点策略" : trajectoryShape.compact_policy ? "着法注意力" : "全连接策略" }} · 局面胜和负 · 剩余步数 · 逐着胜和负<template v-if="treeTraining && stoneRoute === 'gumbel' && trajectoryForm.rgsc"> · RGSC 遗憾值与排序</template></small>
           <small v-if="variant === 'xiangqi'">中国象棋还输出条件应答、风险和收益。当前用实走应答训练，没有深搜标签时保留风险和收益参数。</small>
         </div>
         <details>
@@ -1400,7 +1481,8 @@ onUnmounted(() => {
       </details>
       </template>
       <small v-if="problem" class="error">{{ problem }}</small>
-      <small v-else-if="trajectory">计划 {{ +trajectoryForm.games * +trajectoryForm.rounds }} 局，每轮并行采样 {{ trajectoryForm.games }} 局并训练一遍。仅发布末轮模型，完成后可点击「对局测试」。</small>
+      <small v-else-if="pretraining">学习棋谱实战落子和终局胜负。完成后可用预训练模型继续自博弈。</small>
+      <small v-else-if="trajectory">计划 {{ +trajectoryForm.games * +trajectoryForm.rounds }} 局，每轮采样 {{ trajectoryForm.games }} 局并训练一遍。仅发布末轮模型，完成后可点击「对局测试」。</small>
       <small v-else-if="kind === 'rounds'"
         >计划 {{ +fields.games * +fields.rounds }} 局 · 每轮
         {{ updates ? updates + " 次更新" : fields.epochs + " 遍" }} · 训练批 {{ fields.batch }} ·
@@ -1457,10 +1539,10 @@ onUnmounted(() => {
     <div v-if="job && !modelOnly" id="train-job" :data-state="job.state" class="summary">
       <div class="row">
         <strong>{{ taskName }} · {{ phases[job.state === "running" ? job.phase : job.state] }}</strong>
-        <button v-if="(job.kind === 'trajectory' || job.rgsc_stats) && job.state === 'done' && job.candidate"
-          :id="job.kind === 'trajectory' ? 'test-trajectory' : 'test-rgsc'"
+        <button v-if="(placement || job.kind === 'trajectory' || job.rgsc_stats) && job.state === 'done' && job.candidate"
+          :id="job.kind === 'trajectory' ? 'test-trajectory' : job.rgsc_stats ? 'test-rgsc' : 'test-stone-tree'"
           :disabled="pending" @click="emit('test', { variant, key: job.candidate })">对局测试</button>
-        <button v-if="['rounds', 'nnue', 'policy'].includes(job.kind)" id="test-checkpoint"
+        <button v-if="!placement && ['rounds', 'nnue', 'policy'].includes(job.kind)" id="test-checkpoint"
           :disabled="pending" @click="emit('test', { variant, job: job.uid })">测试最新检查点</button>
         <span v-if="job.round"
           >{{ job.rounds! > 1 ? "第 " + job.round + " / " + job.rounds + " 轮" : "" }}　{{
@@ -1503,7 +1585,7 @@ onUnmounted(() => {
         {{ job.teacher_depth ? "教师深度 " + job.teacher_depth : "胜负和" }} · 已处理 {{ job.processed }} / {{ job.target }} 局 · 复用 {{ job.cached ?? 0 }} 局
       </small>
       <small v-if="job.replay_rows != null"
-        >经验回放 {{ job.replay_rows }} 个局面<span v-if="job.warming_up">
+        > {{ placement && job.kind === "policy" ? "本遍棋谱" : "经验回放" }} {{ job.replay_rows }} 个局面<span v-if="job.warming_up">
           · 未达到 {{ job.warmup_samples }} 个局面的预热门槛，本轮只生成数据</span
         ></small
       >
@@ -1526,7 +1608,8 @@ onUnmounted(() => {
           >
         </template>
         <template v-else>
-          <span v-if="job.kind === 'trajectory'">采样推理局面<b>{{ job.requests ?? 0 }}</b></span>
+          <span v-if="placement && job.kind === 'policy'">本遍已训练<b>{{ job.seen ?? 0 }} / {{ job.replay_rows ?? 0 }}</b></span>
+          <span v-else-if="job.kind === 'trajectory' || placement">采样推理局面<b>{{ job.requests ?? 0 }}</b></span>
           <span v-else>已知结果占比<b>{{ percent(job.valid_rate) }}</b></span>
           <span v-if="job.truncated_rate != null"
             >截断率<b>{{ percent(job.truncated_rate) }}</b></span
@@ -1537,7 +1620,7 @@ onUnmounted(() => {
         </template>
       </div>
       <small v-if="job.kind === 'trajectory'">本轮一步胜着 {{ job.proofs ?? 0 }} 次 · 有胜负且可选多着的局面 {{ job.informative_rows ?? 0 }} 个</small>
-      <small v-if="job.kind === 'trajectory' && job.action_ce != null">逐着胜和负交叉熵 {{ job.action_ce.toFixed(4) }}<template v-if="job.rcas_reply_rows != null"> · 应答样本 {{ job.rcas_reply_rows }}</template></small>
+      <small v-if="(placement || job.kind === 'trajectory') && job.action_ce != null">逐着胜和负交叉熵 {{ job.action_ce.toFixed(4) }}<template v-if="job.rcas_reply_rows != null"> · 应答样本 {{ job.rcas_reply_rows }}</template></small>
       <small v-if="job.policy_id">生成策略 {{ job.policy_id }}
         <template v-if="job.selfplay_eval === 'pure'"> · {{ routes[job.algorithm || "puct"].name }}</template>
         <template v-else-if="job.model_id"> · {{ job.model_id === "classical-v1" ? "基础评估" : "NNUE " + job.model_id }}</template>
@@ -1574,13 +1657,14 @@ onUnmounted(() => {
     </div>
     <p class="error" v-if="error || job?.error">{{ explain(error || job?.error || "") }}</p>
     <div class="row">
-      <h4><b v-if="!modelOnly">3</b>选用模型</h4>
+      <h4 id="versions"><b v-if="!modelOnly">3</b>选用模型</h4>
       <button id="add-model" :disabled="modelBusy" @click="modelFile?.click()">
         <Upload />导入模型
       </button>
     </div>
     <small v-if="modelOnly && upload != null" role="status">正在导入模型 {{ upload }}%</small>
-    <small>
+    <small v-if="placement">选用模型后可在搜索设置中切换策略直出、PUCT 或 Gumbel AlphaZero。仅导入本棋种可信的 ONNX 文件。</small>
+    <small v-else>
       策略模型和 NNUE 可各选一个版本，改选或取消后新开一局生效。
       仅导入可信的{{ names[variant] }} ONNX 或 CA-NNUE 文件（最大 512 MiB）。
     </small>
@@ -1655,6 +1739,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+#train-job, #versions { scroll-margin-top: 16px; }
+
 .lab,
 fieldset,
 .summary {

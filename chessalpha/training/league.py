@@ -56,6 +56,27 @@ def create(home, kind, *, source=None, **options):
 
 
 def _create(home, kind, source, options):
+    stones = home.name in ("go", "gomoku")
+    supervised = home.name == "go" and kind == "policy"
+    if supervised:
+        if not options.get("dataset"):
+            raise ValueError("围棋预训练需要选择棋谱数据集")
+        options = dict({"epochs": 1, "model_channels": 64, "model_blocks": 4, "batch": 64,
+                        "lr": .0005}, **options)
+        if options.get("fresh_policy") or not options.get("candidate"):
+            options["candidate"] = "scratch"
+    elif stones and kind not in ("trajectory", "rounds"):
+        raise ValueError("围棋与五子棋支持单轨迹、PUCT 和 Gumbel 自博弈训练")
+    if stones and kind == "rounds":
+        options = dict({"simulations": 16, "gumbel_candidates": 8, "rounds": 3, "games": 8,
+                        "model_channels": 64, "model_blocks": 4, "batch": 64,
+                        "plies": 1024 if home.name == "go" else 225, "warmup_samples": 0}, **options)
+        if options.get("dataset") or options.get("replay"):
+            raise ValueError("落子棋搜索训练仅使用本轮自博弈数据")
+        if options.get("algorithm", "puct") not in ("puct", "gumbel"):
+            raise ValueError("落子棋搜索训练仅支持 PUCT 和 Gumbel")
+        if options.get("rgsc") and options.get("starts", ["startpos"]) != ["startpos"]:
+            raise ValueError("落子棋遗憾池重开需要标准起始局面")
     if kind not in KINDS:
         raise ValueError("训练任务类型无效")
     cfg = settings.normalize(kind, options)
@@ -72,19 +93,22 @@ def _create(home, kind, source, options):
                     if game.snapshot()["result"] != "*":
                         raise ValueError("自博弈起始局面不能是终局")
     baseline = current(home)["selected"]
-    if kind == "trajectory":
+    if kind == "trajectory" or stones:
         if source:
-            raise ValueError("单轨迹自博弈无需棋谱")
-        key = cfg["candidate"]
+            raise ValueError("自博弈训练无需棋谱")
+        key = cfg["candidate"] or baseline["policy"] or "scratch"
+        cfg["candidate"] = key
         baseline = {"policy": None if key == "scratch" else key, "nnue": None}
         if baseline["policy"]:
             info = verify(home, key, "policy")
             if info.get("imported"):
-                raise ValueError("单轨迹续训需要本地策略权重，外部 ONNX 仅支持推理")
+                raise ValueError("续训需要本地策略权重，外部 ONNX 仅支持推理")
             shape = settings.architecture(info.get("architecture") or {})
             for name in settings.MODEL_KEYS:
                 cfg[name] = shape.get(name, settings.FIELDS[name]["default"])
         cfg.update(full_heads=True, wdl=True, moves_left=True, rcas_heads=home.name == "xiangqi")
+        if stones:
+            cfg.update(selfplay_eval="pure", skip_eval=True, auto_promote=False, compact_policy=True)
     if kind in settings.DATA_JOBS and source:
         raise ValueError("数据任务只接受数据集编号")
     if kind in ("nnue", *settings.DATA_JOBS):
@@ -109,7 +133,7 @@ def _create(home, kind, source, options):
         initial = None
     else:
         initial = cfg["candidate"] or baseline["policy"]
-    if initial and kind in settings.TREE:
+    if initial and kind in settings.TREE and not stones:
         info = verify(home, initial, "policy")
         if kind in settings.POLICY and not cfg["fresh_policy"]:
             if info.get("imported"):
@@ -145,7 +169,10 @@ def _create(home, kind, source, options):
         if kind not in ("nnue", "policy", "label") or source or cfg["replay"]:
             raise ValueError("只能选择一种训练数据")
         directory = corpus.locate(home, cfg["dataset"])
-        if read(directory / "summary.json").get("shard"):
+        summary = read(directory / "summary.json")
+        if supervised and not summary.get("splits", {}).get("train", {}).get("games"):
+            raise ValueError("请选择包含训练集的围棋棋谱")
+        if summary.get("shard"):
             if kind not in ("nnue", "label"):
                 raise ValueError("已标注的 NNUE 数据集只能用于 NNUE 训练")
             source = directory / "samples.cashard"
@@ -165,7 +192,7 @@ def _create(home, kind, source, options):
             if cfg["label_games"] or cfg["use_teacher"]:
                 raise ValueError("请开启重新生成教师评分后设置标注参数")
     if kind not in settings.PLAY and kind != "trajectory":
-        cfg["rounds"] = 1
+        cfg["rounds"] = cfg["epochs"] if supervised else 1
     uid = uuid4().hex
     folder = job_dir(home, uid)
     write(
@@ -663,7 +690,7 @@ def execute(home, uid):
         window = ReplayWindow(cfg)
         actor = ReplayActor(home, job, cfg, progress, stop)
         try:
-            if cfg["kind"] == "trajectory":
+            if cfg["kind"] == "trajectory" or home.name in ("go", "gomoku"):
                 from .trajectory import run_job
                 run_job(home, job, cfg, progress, stop)
                 progress(state="done", phase="complete")
@@ -858,7 +885,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=default_root())
-    parser.add_argument("--variant", choices=("chess", "xiangqi"), required=True)
+    parser.add_argument("--variant", choices=("chess", "xiangqi", "go", "gomoku"), required=True)
     parser.add_argument("--kind", choices=KINDS, default="rounds")
     parser.add_argument("--resume")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)

@@ -18,19 +18,21 @@ const modes = {
   ab: "Alpha-Beta", hybrid: "MCTS · B+D", puct: "独立算法 · 五条路线",
   fast_mcts: "快速 MCTS · 基线", random: "随机走子 · 基线",
 }
-const variants = { xiangqi: "中国象棋", chess: "国际象棋" }
+import { variants, intersection, sidesFor } from "./model"
+const stoneModes = { puct: "树搜索 · PUCT / Gumbel", pattern: "棋形评估", direct: modes.direct, random: modes.random }
+const modeName = (p: Player) => p.mode === "pattern" ? stoneModes.pattern : modes[p.mode]
 const phases = {
   preparing: "正在转换检查点",
   running: "对局中", paused: "已暂停", stopping: "正在停止", stopped: "已停止",
   done: "对局结束", failed: "对局失败",
 }
 const reasons: Record<string, string> = {
-  checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
+  five: "连五", area: "数子", full: "满盘", checkmate: "将死", stalemate: "无合法着法", threefold: "三次重复", move_limit: "无进展",
   perpetual_check: "长将判负", insufficient_material: "子力不足", truncated: "达到步限",
 }
 type Model = { algorithm?: Route; training_method?: string; architecture?: NetworkShape; outputs?: string[]; key: string; name: string; kind: "policy" | "nnue"; job?: string; round?: number }
 type Player = typeof rcasDefaults & {
-  mode: keyof typeof modes
+  mode: keyof typeof modes | "pattern"
   seed: number | ""
   algorithm: Route
   dual_mode: string
@@ -61,7 +63,7 @@ type Series = {
     time_ms: number
   }
   error?: string
-  board: Pick<Snapshot, "variant" | "turn" | "fen" | "legal_moves" | "last_move" | "ply">
+  board: Pick<Snapshot, "variant" | "turn" | "fen" | "legal_moves" | "last_move" | "ply" | "life" | "points">
   game: number
   first: number
   wins: number[]
@@ -71,7 +73,7 @@ type Series = {
   results: { first: number; winner: number | null; reason: string; plies: number }[]
 }
 const letter = (index: number) => index === 0 ? "A" : "B"
-const colour = (v: Variant) => v === "chess" ? "白" : "红"
+const colour = (v: Variant, i = 0) => sidesFor(v)[i][0]
 const defaults = (mode: Player["mode"]): Player => ({
   mode, seed: "", policy: null, nnue: null, nnue_int8: true, depth: 5, simulations: 128,
   ...rcasDefaults, moves_left_bonus: .03, draw_bias: 0, algorithm: "puct", dual_mode: "parallel",
@@ -96,13 +98,13 @@ const review = ref<number>()
 const active = computed(() => ["preparing", "running", "paused", "stopping"].includes(series.value?.state ?? ""))
 const turn = computed(() => series.value!.first ^ Number(series.value!.board.turn === "b"))
 const score = computed(() => series.value?.wins.map(w => w + series.value!.draws / 2).join(" : "))
-const usesSharedLimits = (p: Player) => p.mode !== "random" && p.mode !== "direct"
+const usesSharedLimits = (p: Player) => p.mode !== "random" && p.mode !== "direct" && p.mode !== "pattern"
 const usesPolicy = (p: Player) => p.mode === "hybrid" || p.mode === "puct" || p.mode === "direct"
 const usesModels = (p: Player) => p.mode === "ab" || usesPolicy(p)
-const usesNNUE = (p: Player) => p.mode === "ab" || p.mode === "hybrid" || (p.mode === "puct" && !p.policy)
+const usesNNUE = (p: Player) => !intersection(form.value.variant) && (p.mode === "ab" || p.mode === "hybrid" || (p.mode === "puct" && !p.policy))
 const route = (p: Player) => p.mode === "puct" ? p.algorithm : "puct"
 function supports(p: Player, output: string) {
-  if (p.mode === "direct" || route(p) !== "puct") return false
+  if (intersection(form.value.variant) || p.mode === "direct" || route(p) !== "puct") return false
   const names = models.value.find(m => m.key === p.policy)?.outputs
   return usesPolicy(p) && !!p.policy && (!names || names.includes(output))
 }
@@ -128,6 +130,7 @@ const identical = computed(() => {
   return JSON.stringify(compare(form.value.players[0], 0)) === JSON.stringify(compare(form.value.players[1], 1))
 })
 function describe(p: Player) {
+  if (p.mode === "pattern") return "单步棋形评估"
   if (p.mode === "direct") return p.names?.policy
   if (p.mode === "random") return "等概率抽取合法着法 · 种子 " + p.seed
   if (p.mode === "fast_mcts") return "基础评估 · " + (p.simulations ? p.simulations + " 次模拟上限" : "不限模拟次数")
@@ -170,8 +173,12 @@ async function refreshModels(changeVariant = false) {
     for (const p of form.value.players) p.policy = p.nnue = null
   }
   if (variant !== props.game.variant && position.value === "current") position.value = "standard"
-  loading.value = true
   error.value = ""
+  if (intersection(variant)) {
+    if (changeVariant || form.value.players.some(p => !(p.mode in stoneModes)))
+      form.value.players = [defaults("pattern"), defaults("random")]
+  } else if (form.value.players.some(p => p.mode === "pattern")) form.value.players = [defaults("ab"), defaults("hybrid")]
+  loading.value = true
   try {
     const rows = await props.rpc<Model[]>("match.models", { variant, checkpoints: true })
     if (form.value.variant !== variant) return
@@ -183,14 +190,14 @@ async function refreshModels(changeVariant = false) {
         error.value = t.job ? "该任务尚无可用检查点，保存后请刷新模型。" : "该版本已不可用，请重新选择模型。"
         return
       }
-      const a = defaults(model.kind === "policy" ? "puct" : "ab")
+      const a = defaults(intersection(variant) && !model.algorithm ? "direct" : model.kind === "policy" ? "puct" : "ab")
       if (model.training_method === "trajectory") a.moves_left_bonus = 0
       if (model.algorithm && routes[model.algorithm]) {
         a.algorithm = model.algorithm
         a.simulations = routes[a.algorithm].budget
       }
       a[model.kind] = model.key
-      form.value.players = [a, defaults("ab")]
+      form.value.players = [a, defaults(intersection(variant) ? "pattern" : "ab")]
       target.value = undefined
     }
   } catch (e) {
@@ -282,20 +289,22 @@ onUnmounted(() => {
     </div>
     <textarea v-if="position === 'custom'" id="match-fen" aria-label="起始 FEN"
       v-model="fen" required rows="2" spellcheck="false" />
-    <small v-if="form.players.some(p => !usesSharedLimits(p) || !usesModels(p))">搜索限时和线程数不影响策略直出或随机走子。建议多局换边，并关注截断局数。</small>
+    <small v-if="intersection(form.variant)">黑方先行，棋形评估逐一比较合法落点。可与随机落子换边测试。</small>
+    <small v-else-if="form.players.some(p => !usesSharedLimits(p) || !usesModels(p))">搜索限时和线程数不影响策略直出或随机走子。建议多局换边，并关注截断局数。</small>
     <small v-else>比较搜索算法时可选同一权重，交换先后手。每次扩展会评估全部合法后续，建议统一限时并查看实际用时。</small>
     <div class="contestants">
       <section v-for="(player, i) in form.players" :key="i">
         <div class="row">
           <h3><b class="badge" :class="{ bronze: i }">{{ letter(i) }}</b>AI {{ letter(i) }}</h3>
-          <small>首局执{{ i ? "黑" : colour(form.variant) }}</small>
+          <small>首局执{{ colour(form.variant, i) }}</small>
         </div>
         <label>走子方式
           <select :id="'match-mode-' + i" v-model="player.mode">
-            <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
+            <option v-for="(name, key) in (intersection(form.variant) ? stoneModes : modes)" :key="key" :value="key">{{ name }}</option>
           </select>
         </label>
-        <template v-if="player.mode === 'random'">
+        <small v-if="player.mode === 'pattern'">{{ form.variant === "go" ? "优先提子和救子，避免自紧气。" : "比较各方向的连线机会，优先取胜或阻止对手连五。" }}</small>
+        <template v-else-if="player.mode === 'random'">
           <small>每步从所有合法着法中等概率抽取，不使用模型或搜索。</small>
           <label>随机种子（可选）
             <input :id="'match-seed-' + i" type="number" v-model.number="player.seed"
@@ -315,7 +324,7 @@ onUnmounted(() => {
           <label>算法路线
             <select :id="'match-route-' + i" v-model="player.algorithm"
               @change="player.simulations = routes[player.algorithm].budget">
-              <option v-for="(r, key) in routes" :key="key" :value="key">{{ r.name }}</option>
+              <option v-for="(r, key) in (intersection(form.variant) ? { puct: routes.puct, gumbel: routes.gumbel } : routes)" :key="key" :value="key">{{ r.name }}</option>
             </select>
           </label>
           <small>{{ routes[player.algorithm].hint }}</small>
@@ -382,7 +391,7 @@ onUnmounted(() => {
     <div class="row">
       <template v-if="form.players.some(usesSharedLimits)">
         <label>每步搜索限时（毫秒）<input type="number" id="match-ms" v-model.number="form.time_ms" min="10" max="60000" required /></label>
-        <label>每方搜索线程<input type="number" id="match-threads" v-model.number="form.threads" min="1" max="8" required /></label>
+        <label v-if="!intersection(form.variant)">每方搜索线程<input type="number" id="match-threads" v-model.number="form.threads" min="1" max="8" required /></label>
       </template>
       <label>每局步限（半回合）<input type="number" id="match-plies" v-model.number="form.plies" min="1" max="1024" required /></label>
     </div>
@@ -391,7 +400,7 @@ onUnmounted(() => {
     <p v-else-if="missing" class="warning">所选模型或检查点已更新，请重新选择。</p>
     <p v-else-if="converting">开始时锁定检查点，在 CPU 上临时转换。训练继续运行，测试不会新增模型版本。</p>
     <p v-else-if="identical" class="warning">两方配置相同。选择不同模型、搜索方式或深度可比较效果。</p>
-    <p v-else>每组两局使用相同开局并交换执色。达到步限仍未结束的对局单独统计。可在「训练」中导入模型。</p>
+    <p v-else>每组两局使用相同开局并交换执色。达到步限仍未结束的对局单独统计。</p>
     <div class="row">
       <button id="match-refresh" type="button" :disabled="busy || loading" @click="refreshModels()"><RefreshCw />刷新模型</button>
       <button v-if="series" type="button" @click="editing = false">返回比分</button>
@@ -408,7 +417,7 @@ onUnmounted(() => {
   <div v-else-if="series" id="match-live" :data-state="series.state">
     <div class="scoreboard">
       <div v-for="(p, i) in series.config.players" :key="i" :class="{ right: i }">
-        <h3>AI {{ letter(i) }} · {{ p.mode === "puct" ? routes[p.algorithm].name : modes[p.mode] }}</h3>
+        <h3>AI {{ letter(i) }} · {{ p.mode === "puct" ? routes[p.algorithm].name : modeName(p) }}</h3>
         <small :title="describe(p)">{{ describe(p) }}</small>
       </div>
       <strong id="match-score">{{ score }}</strong>
@@ -420,9 +429,13 @@ onUnmounted(() => {
           <button class="icon" @click="flipped = !flipped"><RefreshCw />翻转</button>
         </div>
         <Board :game="series.board" :flipped="flipped" locked />
+        <small v-if="series.board.points && series.board.life">
+          黑 {{ series.board.points[0] }} · 白 {{ series.board.points[1] }}（含贴目） · 判死 {{ series.board.life.dead.length }} 子 · 未定保留 {{ series.board.life.unsettled.length }} 子
+        </small>
         <div class="row">
-          <span>{{ colour(series.config.variant) }}方 AI {{ letter(series.first) }}　黑方 AI {{ letter(1 - series.first) }}</span>
-          <span>{{ series.board.ply }} 手　<template v-if="series.board.last_move">{{ series.board.last_move.slice(0, 2) }} → {{ series.board.last_move.slice(2) }}</template></span>
+          <span>{{ colour(series.config.variant) }}方 AI {{ letter(series.first) }}　{{ colour(series.config.variant,1) }}方 AI {{ letter(1 - series.first) }}</span>
+          <span>{{ series.board.ply }} 手　<template v-if="intersection(series.config.variant)">{{ series.board.last_move === "pass" ? "停一手" : series.board.last_move }}</template>
+            <template v-else-if="series.board.last_move">{{ series.board.last_move.slice(0, 2) }} → {{ series.board.last_move.slice(2) }}</template></span>
         </div>
       </div>
       <div class="results">
@@ -439,7 +452,7 @@ onUnmounted(() => {
           <span v-for="(stat, i) in series.stats" :key="i">
             {{ letter(i) }} 平均用时 {{ stat.moves ? (stat.elapsed_ms / stat.moves).toFixed(series.config.players[i].mode === 'fast_mcts' ? 2 : 1) + " ms" : "—" }}
             <small v-if="stat.moves && stat.simulations"><br />每步 {{ (stat.simulations / stat.moves).toFixed(1) }}
-              {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次网络估值</small>
+              {{ minimax(route(series.config.players[i])) ? "扩展" : "模拟" }} · {{ ((stat.requests || 0) / stat.moves).toFixed(1) }} 次估值</small>
             <small v-else-if="stat.moves && series.config.players[i].mode === 'direct'"><br />{{ stat.requests }} 次网络预测 · 无搜索</small>
           </span>
         </div>

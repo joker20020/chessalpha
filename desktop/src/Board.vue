@@ -2,10 +2,10 @@
 import { computed, ref, useId, watch } from "vue"
 import ChessPiece from "./ChessPiece.vue"
 import { boardCells, stones as names } from "./position"
-import type { Snapshot } from "./model"
+import { intersection, size, variants, type Snapshot } from "./model"
 
 const props = defineProps<{
-  game: Pick<Snapshot, "variant" | "fen" | "legal_moves" | "last_move" | "ply" | "turn"> &
+  game: Pick<Snapshot, "variant" | "fen" | "legal_moves" | "last_move" | "ply" | "turn" | "life"> &
     { version?: number; in_check?: boolean }
   flipped: boolean
   locked: boolean
@@ -19,6 +19,15 @@ const animate = ref(false)
 const promotions = ref<string[]>([])
 const id = useId()
 const xq = computed(() => props.game.variant === "xiangqi")
+const placement = computed(() => intersection(props.game.variant))
+const n = computed(() => size(props.game.variant))
+const pitch = computed(() => 580 / (n.value - 1))
+const stars = computed(() => {
+  const last = n.value - 1, mid = last / 2
+  const dots = [3, mid, last - 3]
+  return dots.flatMap(x => dots.filter(y => n.value === 19 || (x === mid) === (y === mid))
+    .map(y => ({ x: 32 + pitch.value * x, y: 32 + pitch.value * y })))
+})
 const glyphs: Record<string, string> = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" }
 watch(
   [() => props.game.version, () => props.flipped],
@@ -35,13 +44,13 @@ watch(() => props.game, (now, before) => {
 })
 watch(() => props.flipped, () => { animate.value = false })
 const squares = computed(() => {
-  const width = xq.value ? 9 : 8,
-    height = xq.value ? 10 : 8,
-    unit = xq.value ? 64 : 76
+  const width = n.value,
+    height = xq.value ? 10 : width,
+    unit = placement.value ? pitch.value : xq.value ? 64 : 76
   return boardCells(props.game.variant, props.game.fen).map(({ name, piece, x, y }) => ({
     name, piece,
-    x: (xq.value ? 54 : 56) + (props.flipped ? width - 1 - x : x) * unit,
-    y: (xq.value ? 54 : 56) + (props.flipped ? height - 1 - y : y) * unit,
+    x: (placement.value ? 32 : xq.value ? 54 : 56) + (props.flipped ? width - 1 - x : x) * unit,
+    y: (placement.value ? 32 : xq.value ? 54 : 56) + (props.flipped ? height - 1 - y : y) * unit,
     light: (x + y) % 2 === 0,
     white: piece === piece.toUpperCase(),
   }))
@@ -54,7 +63,7 @@ const targets = computed(() =>
 )
 const trace = computed(() => {
   const move = props.game.last_move
-  if (!move) return
+  if (!move || placement.value) return
   const from = squares.value.find((s) => s.name === move.slice(0, 2))
   const to = squares.value.find((s) => s.name === move.slice(2, 4))
   if (!from || !to) return
@@ -87,8 +96,8 @@ const marks = [
   ]),
 ]
 function arrow(event: KeyboardEvent, name: string) {
-  if (!editing.value) return
-  const width = xq.value ? 9 : 8
+  if (!editing.value && !placement.value) return
+  const width = n.value
   const delta: Record<string, number> = { ArrowUp: -width, ArrowDown: width, ArrowLeft: -1, ArrowRight: 1 }
   if (!(event.key in delta)) return
   event.preventDefault()
@@ -107,6 +116,10 @@ function erase(event: Event, name: string) {
 function click(name: string) {
   if (props.locked) return
   if (editing.value) return emit("edit", name)
+  if (placement.value) {
+    if (props.game.legal_moves.includes(name)) emit("play", name)
+    return
+  }
   if (targets.value.includes(name)) {
     const moves = props.game.legal_moves.filter((m) => m.startsWith(selected.value + name))
     if (moves.length > 1) promotions.value = moves
@@ -122,7 +135,7 @@ function click(name: string) {
     <svg
       :viewBox="xq ? '0 0 620 684' : '0 0 644 644'"
       role="group"
-      :aria-label="xq ? '中国象棋棋盘' : '国际象棋棋盘'"
+      :aria-label="variants[game.variant] + '棋盘'"
     >
       <defs>
         <linearGradient :id="id + '-jade'" x1="0" y1="0" x2=".75" y2="1">
@@ -135,8 +148,24 @@ function click(name: string) {
           <stop offset=".76" stop-color="#fafcfb" />
           <stop offset="1" stop-color="#d1e0dd" />
         </radialGradient>
+        <radialGradient :id="id + '-black'" cx=".33" cy=".24" r=".76">
+          <stop stop-color="#555961"/><stop offset=".65" stop-color="#1a1c21"/><stop offset="1" stop-color="#090a0e"/>
+        </radialGradient>
+        <linearGradient :id="id + '-wood'" x2=".35" y2="1">
+          <stop stop-color="#f6dba0"/><stop offset=".48" stop-color="#edc784"/><stop offset="1" stop-color="#dba964"/>
+        </linearGradient>
       </defs>
-      <g v-if="xq">
+      <g v-if="placement">
+        <rect width="644" height="644" rx="11" :fill="'url(#' + id + '-wood)'" />
+        <rect x="1" y="1" width="642" height="642" rx="10" fill="none" stroke="#b68a50" stroke-width="2"/>
+        <g v-for="i in n" :key="i" fill="#614022" font-size="12" text-anchor="middle">
+          <path :d="'M32 '+(32+(i-1)*pitch)+'h580 M'+(32+(i-1)*pitch)+' 32v580'" stroke="#604323" stroke-width="1"/>
+          <text :x="32+(i-1)*pitch" y="636">{{ String.fromCharCode(97+(flipped ? n-i : i-1)) }}</text>
+          <text x="12" :y="36+(i-1)*pitch">{{ flipped ? i : n+1-i }}</text>
+        </g>
+        <circle v-for="(star,i) in stars" :key="'star'+i" :cx="star.x" :cy="star.y" r="3.6" fill="#49321d"/>
+      </g>
+      <g v-else-if="xq">
         <rect width="620" height="684" rx="15" fill="#1e4944" />
         <rect x="22" y="22" width="576" height="640" rx="5" :fill="'url(#' + id + '-jade)'" />
         <rect x="19" y="19" width="582" height="646" rx="7" stroke="#8cb4a9" fill="none" />
@@ -208,7 +237,12 @@ function click(name: string) {
         <g :class="{ arrive: animate && s === trace?.to, lifted: s.name === highlighted }"
           :style="s === trace?.to ? trace.offset : undefined">
           <circle v-if="s.piece === checkedKing" r="32" fill="#ffccce" stroke="#cd3242" stroke-width="4" />
-          <g v-if="xq" :color="s.white ? '#bd3540' : '#1c373e'">
+          <g v-if="placement">
+            <circle cy="1.6" :r="pitch*.48" fill="#56340c" opacity=".4"/>
+            <circle :r="pitch*.47" :fill="'url(#' + id + (s.piece === 'X' ? '-black)' : '-disk)')" />
+            <circle v-if="game.last_move === s.name" :r="pitch*.19" stroke="#ed5443" stroke-width="3" fill="none"/>
+          </g>
+          <g v-else-if="xq" :color="s.white ? '#bd3540' : '#1c373e'">
             <circle cy="3.5" r="28.5" fill="#123f3b" opacity=".18" />
             <circle cy="2" r="27.5" fill="#9bb8b1" stroke="#597d75" />
             <circle cy="-1" r="27" :fill="'url(#' + id + '-disk)'" stroke="#fff" />
@@ -222,18 +256,25 @@ function click(name: string) {
         v-for="s in squares"
         :key="s.name"
         :data-square="s.name"
-        :data-last="s === trace?.from ? 'from' : s === trace?.to ? 'to' : undefined"
+        :data-last="placement && game.last_move === s.name ? 'to' : s === trace?.from ? 'from' : s === trace?.to ? 'to' : undefined"
         :transform="'translate(' + s.x + ' ' + s.y + ')'"
-        :class="{ pick: !locked && (editing || movable.has(s.name) || targets.includes(s.name)) }"
-        :tabindex="editing ? (s.name === focusSquare ? 0 : -1) : undefined" :role="editing ? 'button' : undefined"
+        :class="{ pick: !locked && (editing || (placement ? game.legal_moves.includes(s.name) : movable.has(s.name) || targets.includes(s.name))) }"
+        :tabindex="editing || placement ? (s.name === focusSquare ? 0 : -1) : undefined" :role="editing || placement ? 'button' : undefined"
         @focus="focusSquare = s.name" @keydown="arrow($event, s.name)"
         @keydown.enter.prevent="click(s.name)" @keydown.space.prevent="click(s.name)"
         @keydown.delete="erase($event, s.name)" @contextmenu="erase($event, s.name)"
-        :aria-label="s.name + ' ' + (xq ? names[s.piece] ?? '' : s.piece) +
+        :aria-label="s.name + ' ' + (placement ? (s.piece === 'X' ? '黑子' : s.piece ? '白子' : '空') : xq ? names[s.piece] ?? '' : s.piece) +
           (s === trace?.from ? ' 上一步起点' : s === trace?.to ? ' 上一步落点' : '')"
         @click="click(s.name)"
       >
-        <rect :x="xq ? -32 : -38" :y="xq ? -32 : -38"
+        <template v-if="placement">
+          <rect :x="-pitch/2" :y="-pitch/2" :width="pitch" :height="pitch" fill="transparent" />
+          <path v-if="!editing && game.life?.dead.includes(s.name)" :data-dead="s.name"
+            d="M-6 -6L6 6M6 -6L-6 6" stroke="#e04434" stroke-width="3.4" stroke-linecap="round" pointer-events="none"/>
+          <circle v-if="!s.piece" class="hover-stone" :r="pitch*.43" :fill="game.turn === 'w' ? '#151820' : '#fff'"/>
+          <circle v-if="editSelection === s.name" :r="pitch*.41" fill="none" stroke="#00864a" stroke-width="3"/>
+        </template>
+        <rect v-else :x="xq ? -32 : -38" :y="xq ? -32 : -38"
           :width="xq ? 64 : 76" :height="xq ? 64 : 76" fill="transparent" />
         <g v-if="s === trace?.to" class="landing" :transform="xq ? undefined : 'scale(1.12)'">
           <path v-for="angle in [0,90,180,270]" :key="angle" :transform="'rotate(' + angle + ')'"
@@ -241,7 +282,7 @@ function click(name: string) {
         </g>
         <circle v-if="targets.includes(s.name) && !s.piece"
           r="8.5" fill="#047a58" stroke="#f6fffc" stroke-width="2.5" />
-        <circle v-if="highlighted === s.name || (targets.includes(s.name) && s.piece)"
+        <circle v-if="!placement && (highlighted === s.name || (targets.includes(s.name) && s.piece))"
           :r="xq ? 30 : 32" fill="none" :stroke="highlighted === s.name ? '#008258' : '#cc3446'"
           stroke-width="4" />
       </g>
@@ -255,6 +296,10 @@ function click(name: string) {
 </template>
 
 <style scoped>
+.hover-stone { opacity: 0; pointer-events: none; }
+.pick:hover .hover-stone, .pick:focus-visible .hover-stone { opacity: .5; }
+.pick:has(.hover-stone):hover > rect { fill: transparent; }
+[data-square]:focus-visible > rect { stroke: var(--green); stroke-width: 2; }
 .move-path,
 .landing {
   color: #176aca;

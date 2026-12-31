@@ -47,6 +47,8 @@ class Studio:
         self.watchers = set()
         self.closed = False
         self.config = {"depth": 6, "time_ms": 1500, "threads": 4, "lmr": True}
+        # Keep the two engine families independent when changing boards.
+        self.play_configs = {False: self.config, True: dict(self.config, mode="auto", simulations=32, threads=1)}
         self._new("xiangqi")
 
     def _invalidate(self):
@@ -86,7 +88,9 @@ class Studio:
             if key is None:
                 continue
             defaults = self.default_models if kind == "nnue" else self.default_policies
-            if (key == "external" and variant in defaults) or (kind == "nnue" and key == "classical"):
+            if kind == "policy" and variant in ("go", "gomoku") and key == "pattern":
+                selection[kind] = None
+            elif (key == "external" and variant in defaults) or (kind == "nnue" and key == "classical"):
                 selection[kind] = None
             elif any(m["kind"] == kind and m["key"] == key for m in available):
                 selection[kind] = key
@@ -124,12 +128,13 @@ class Studio:
         if self.game:
             self.game.close()
         self.game = game
+        self.config = self.play_configs[variant in ("go", "gomoku")]
         if self.config.get("mode") in (None, "auto"):
             self.config.update(mode="auto", bootstrap=False)
             self.config.setdefault("simulations", 256)
         self.start = game.snapshot()["fen"]
         self.tree = [{"parent": None, "move": "", "analysis": None}]
-        self.review.reset(variant)
+        self._reset_review()
         self.cursor = 0
         self.record_id = None
         self.title = ""
@@ -156,11 +161,12 @@ class Studio:
         )
         self._invalidate()
         self.game.close()
-        if tree is not self.tree:
-            self.review.reset(data["variant"])
+        replaced = tree is not self.tree
         self.game, self.cursor, self.tree = game, cursor, tree
         self.start, self.record_id, self.title = data["start"], data["id"], data["title"]
         self.config = data["config"]
+        if replaced:
+            self._reset_review()
 
     def _data(self):
         snap = self.game.snapshot()
@@ -217,7 +223,7 @@ class Studio:
                 "rules": record["rules"],
                 "title": title,
                 "id": None,
-                "config": self.config,
+                "config": self.play_configs[record["variant"] in ("go", "gomoku")],
             },
             record["cursor"],
         )
@@ -253,18 +259,28 @@ class Studio:
             running=self.active is not None,
         )
 
+    def _reset_review(self):
+        snap = self.game.snapshot()
+        self.play_configs[snap["variant"] in ("go", "gomoku")] = self.config
+        self.review.reset(snap, self.config, self.runtime, snap["variant"] in self.policies)
+
     def _configure(self, config, *, nnue=None, policy=None):
         search.validate(config)
         if nnue is not None or policy is not None:
             self._switch_models(nnue, policy)
-        self.config = dict(config)
+        if config != self.config or self.runtime is not self.review.live:
+            self.config = dict(config)
+            self._reset_review()
 
     def _search(self, apply, config):
         if self.game.snapshot()["result"] != "*":
             raise ValueError("对局已结束")
         self._configure(config)
         self._invalidate()
-        options = search.options(config, self.game.snapshot()["variant"] in self.policies)
+        variant = self.game.snapshot()["variant"]
+        options = search.options(config, variant in self.policies, variant)
+        if options and options["threads"] + self.review.threads > 8:
+            self.review.cancel()
         job = self.game.search(request_id=uuid4().hex, **options)
         self.active = job
         self.progress = {**job.poll(), "config": self.config}
@@ -285,6 +301,8 @@ class Studio:
                         self.active = None
                         if result["state"] == "done":
                             self.tree[self.cursor]["analysis"] = self.progress
+                            if result.get("visits"):
+                                self.review.reports[self.cursor] = result
                             if apply and result["bestmove"] in self.game.snapshot()["legal_moves"]:
                                 self._play(result["bestmove"])
                     snapshot = self._snapshot()
@@ -303,6 +321,8 @@ class Studio:
             if action == "search.parameters":
                 return search.FIELDS
             if action.startswith("validation."):
+                if params["variant"] in ("go", "gomoku"):
+                    raise ValueError("请使用 AI 对局验证落子棋模型")
                 home = registry.namespace(self.trainer.root, params["variant"])
                 job = self.validations.get(home)
                 if action == "validation.history":
@@ -349,7 +369,7 @@ class Studio:
             if action.startswith("training."):
                 return self.trainer.dispatch(action.removeprefix("training."), params)
             if action in ("endgame.check", "position.check"):
-                if not isinstance(params.get("start"), str) or not 1 <= len(params["start"]) <= 256:
+                if not isinstance(params.get("start"), str) or not 1 <= len(params["start"]) <= 512:
                     raise ValueError("请填写完整的起始局面")
                 with self.runtime.game(params["variant"], start=params["start"]) as preview:
                     snap = preview.snapshot()
@@ -366,6 +386,8 @@ class Studio:
                     or not 0 <= leaf < len(self.tree)
                 ):
                     raise ValueError("棋谱分支已变化")
+                if self.active and self.config["threads"] + self.review.threads > 8:
+                    return []
                 return self.review.request(
                     leaf, path(self.tree, leaf), self.game, self.start, self.tree, params.get("offset", 0)
                 )

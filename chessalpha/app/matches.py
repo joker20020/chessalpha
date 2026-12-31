@@ -51,7 +51,16 @@ def baseline_budget(value):
     return int(digits) if len(digits) < 16 else digits
 
 
-def player(data, available):
+def player(data, available, stones=False):
+    if stones and isinstance(data, dict) and data.get("mode") == "pattern":
+        if data.get("nnue") or data.get("policy"):
+            raise ValueError("棋形评估不使用模型")
+        return dict(mode="pattern", nnue=None, policy=None, names={})
+    if stones and isinstance(data, dict):
+        if data.get("mode") not in ("random", "direct", "puct") or data.get("nnue"):
+            raise ValueError("请选择棋形评估、策略直出、树搜索或随机落子")
+        if data.get("mode") == "puct" and data.get("algorithm", "puct") not in ("puct", "gumbel"):
+            raise ValueError("落子棋搜索只支持 PUCT 和 Gumbel")
     if not isinstance(data, dict) or data.get("mode") not in ("ab", "puct", "hybrid", "direct", *BASELINES):
         raise ValueError("请选择搜索方式")
     mode = data["mode"]
@@ -122,8 +131,9 @@ def player(data, available):
 class Match:
     def __init__(self, root, params, interpreter=None):
         self.home = registry.namespace(root, params["variant"])
+        stones = self.home.name in ("gomoku", "go")
         start = params.get("start", "startpos")
-        if not isinstance(start, str) or not 1 <= len(start) <= 256:
+        if not isinstance(start, str) or not 1 <= len(start) <= 512:
             raise ValueError("无效起始局面")
         games = number(params, "games", 1, 40)
         if games > 1 and games % 2:
@@ -131,8 +141,8 @@ class Match:
         players = params.get("players")
         if not isinstance(players, list) or len(players) != 2:
             raise ValueError("请配置两位 AI")
-        searches = any(isinstance(p, dict) and p.get("mode") not in ("random", "direct") for p in players)
-        model_players = [p for p in players if isinstance(p, dict) and p.get("mode") not in BASELINES]
+        searches = any(isinstance(p, dict) and p.get("mode") not in ("random", "direct", "pattern") for p in players)
+        model_players = [p for p in players if isinstance(p, dict) and p.get("mode") not in (*BASELINES, "pattern")]
         available = {m["key"]: m for m in catalog(self.home)} if model_players else {}
         needs_export = any(
             isinstance(p.get(k), str) and p[k].startswith("pt:")
@@ -145,10 +155,10 @@ class Match:
             "variant": self.home.name,
             "start": start,
             "games": games,
-            "threads": number(params, "threads", 1, 8) if searches else 1,
+            "threads": number(params, "threads", 1, 8) if searches and not stones else 1,
             "time_ms": number(params, "time_ms", 10, 60000) if searches else 250,
             "plies": number(params, "plies", 1, 1024),
-            "players": [player(p, available) for p in players],
+            "players": [player(p, available, stones) for p in players],
         }
         self.condition = Condition()
         self.records = []
@@ -369,7 +379,7 @@ class Match:
                 count = int(count) if len(count) <= 19 and int(count) < 2**63 else 0
             options.update(mode="puct", profile="eval", bootstrap=True, ab_nodes=0, simulations=count,
                            fusion={"tree": {"fpu_reduction": 0.05}})
-        elif p["mode"] != "ab":
+        elif p["mode"] not in ("ab", "pattern"):
             options["bootstrap"] = p["policy"] is None
             if p.get("algorithm", "puct") != "puct":
                 options["fusion"] = {"tree": settings.tree_options(p)}
@@ -388,6 +398,8 @@ class Match:
                             break  # Closing the job cancels it. Resume restarts this turn.
                 else:
                     report = job.poll()
+                    if report["state"] == "failed":
+                        raise RuntimeError(report.get("error", "搜索失败"))
                     if fast:
                         # For equal visits, ordering by the value sum is equivalent to mean Q.
                         if report.get("simulations") and report.get("visits"):
@@ -416,7 +428,7 @@ class Match:
                 "reason": "truncated" if result == "*" else board["reason"],
             }
         )
-        colour = "红" if self.home.name == "xiangqi" else "白"
+        colour = {"xiangqi": "红", "chess": "白"}.get(self.home.name, "黑")
         self.records.append(
             {
                 "schema": 1,

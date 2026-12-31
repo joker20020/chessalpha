@@ -77,6 +77,9 @@ CA_API int32_t CA_CALL ca_game_snapshot(const ca_game *game, char *dst,
 /* Diagnostic feature indices and full / incremental FP32 scores. */
 CA_API int32_t CA_CALL ca_game_evaluate(const ca_game*, char*, uint64_t, uint64_t*);
 /* Policy planes, legal actions and optional diagnostic model output. */
+/* Six row-major planes supplied by the intersection rules adapter. */
+CA_API int32_t CA_CALL ca_placement_policy(const ca_runtime*, const char*, const float*, uint64_t,
+                                           char*, uint64_t, uint64_t*);
 CA_API int32_t CA_CALL ca_game_policy(const ca_game*, char*, uint64_t, uint64_t*);
 /* Optional ABI 7 extension. Write one [C,H,W] float32 observation and return
  * the legal move-to-action map as JSON. With check_wins, also list moves

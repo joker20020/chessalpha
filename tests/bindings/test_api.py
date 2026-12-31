@@ -51,7 +51,7 @@ class ApiTests(unittest.TestCase):
 
     def test_bad_positions(self):
         for config in (
-            {"variant": "go"}, {"rules": "xiangqi-casual-v1"},
+            {"variant": "unknown"}, {"rules": "xiangqi-casual-v1"},
             {"moves": ["e2e4", "e2e4"]}, {"moves": [42]},
             {"start": "8/8/8/8/8/8/8/8 w - - 0 1"},
             {"start": "8/8/8/8/8/8/4k3/4K3 w - - 0 1"},

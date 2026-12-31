@@ -19,7 +19,7 @@ const models = ref<Model[]>([])
 const ready = ref(false)
 const error = ref("")
 const valid = computed(() => Number.isInteger(depth.value) && depth.value >= 1 && depth.value <= 32)
-const missing = computed(() => ready.value && !["classical", "external"].includes(nnue.value) &&
+const missing = computed(() => ready.value && !["follow", "classical", "external"].includes(nnue.value) &&
   !models.value.some(m => m.key === nnue.value))
 onMounted(async () => {
   try {
@@ -33,22 +33,23 @@ onMounted(async () => {
 })
 function reset() {
   depth.value = 3
-  nnue.value = "classical"
+  nnue.value = "follow"
   fast.value = true
 }
 </script>
 
 <template>
   <div class="review-form">
-    <p>{{ variant === "chess" ? "国际象棋" : "中国象棋" }} · 双方共用同一套复盘设置。应用后重新计算当前分支的着法评级和胜率曲线，对战设置保持不变。</p>
+    <p>{{ variant === "chess" ? "国际象棋" : "中国象棋" }} · Alpha-Beta 默认跟随对局模型与推理精度。手动指定的模型只用于本棋种的 Alpha-Beta 复盘。</p>
     <label>复盘模型
       <ModelSelect :models="models" id="review-nnue" v-model="nnue" :disabled="!ready">
+        <option value="follow">跟随对局 · {{ game.model_id === "classical-v1" ? "基础评估" : game.model_id }}</option>
         <option value="classical">基础评估</option>
         <option v-if="game.external_nnue_variants.includes(variant)" value="external">外部 NNUE</option>
         <option v-if="missing" disabled :value="nnue">原模型不可用，请重新选择</option>
       </ModelSelect>
     </label>
-    <label v-if="nnue !== 'classical'"><input id="review-int8" type="checkbox" v-model="fast" /> 复盘使用 NNUE 隐藏层 INT8 推理</label>
+    <label v-if="nnue !== 'classical' && nnue !== 'follow'"><input id="review-int8" type="checkbox" v-model="fast" /> 复盘使用 NNUE 隐藏层 INT8 推理</label>
     <p v-if="error" class="error">{{ error }}</p>
     <p v-else-if="ready && !models.length && !game.external_nnue_variants.includes(variant)">
       可在「训练与模型」导入或训练本棋种的 NNUE。

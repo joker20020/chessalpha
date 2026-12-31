@@ -76,15 +76,25 @@ class Onnx final:public Backend {
         throw nnue::ModelError(error);
     }
 public:
-    Onnx(const std::string& library,const std::string& file,bool xq,int gpu,int batch):
-        api(ort_api(library)),channels(xq?66:60),height(xq?10:8),width(xq?9:8),
-        actions(xq?8100:4184),cuda_batch(gpu>=0?batch:0) {
+    Onnx(const std::string& library,const std::string& file,const std::string& variant,int gpu,int batch):
+        api(ort_api(library)),cuda_batch(gpu>=0?batch:0) {
+        const bool xq=variant=="xiangqi";
+        if (variant=="go" || variant=="gomoku") {
+            channels=6;
+            height=width=variant=="go"?19:15;
+            actions=height*width+(variant=="go");
+        } else {
+            channels=xq?66:60;
+            height=xq?10:8;
+            width=xq?9:8;
+            actions=xq?8100:4184;
+        }
         std::ifstream stream(nnue::utf8_path(file),std::ios::binary|std::ios::ate);
         auto size=stream.tellg();
         if (size<=0 || size>512*1024*1024) throw nnue::ModelError("invalid ONNX model size");
         std::vector<char> data(static_cast<size_t>(size));
         if (!stream.seekg(0).read(data.data(),size)) throw nnue::ModelError("cannot read ONNX model");
-        std::string format=std::string("ca-pv-v1-")+(xq?"xiangqi":"chess");
+        std::string format=std::string("ca-pv-v1-")+variant;
         identity=format+"-"+std::to_string(nnue::crc32(data.data(),data.size()));
         check(api.CreateEnv(ORT_LOGGING_LEVEL_ERROR,"ChessAlpha",&env.ptr));
         Owned<OrtSessionOptions> opt(api.ReleaseSessionOptions);
